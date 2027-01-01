@@ -6,11 +6,12 @@ pub enum Error { Configuration }
 @derive(Copy)
 pub struct Limits {
     pub executions: u64 = 32,
+    /// Zero disables revision waits (no notification flag allocation).
     pub watchers: u64 = 8,
     pub watch_ms: u32 = MAX_WATCH_MS
 }
 priv fn valid_limits(limits: Limits) -> bool {
-    limits.executions > 0 && limits.executions <= 1024 && limits.watchers > 0 && limits.watchers <= 64 && limits.watch_ms > 0 && limits.watch_ms <= MAX_WATCH_MS
+    limits.executions > 0 && limits.executions <= 1024 && limits.watchers <= 64 && limits.watch_ms > 0 && limits.watch_ms <= MAX_WATCH_MS
 }
 
 /// Application-selected binding ownership; no execution or message model.
@@ -32,14 +33,17 @@ priv linear struct Bound<B> { generation: u64, value: B }
 priv linear struct RegistryState<B> {
     registry: vasweft_identity.endpoint.Registry,
     bindings: Vec<Bound<B>>,
-    changed: std.sync.Shared<std.sync.WaitFlag>
+    changed: Option<std.sync.Shared<std.sync.WaitFlag>>
 }
-priv fn advance<B: ?Discard + std.Portable + std.Storable + Binding>(mut state: RegistryState<B>) -> std.sync.Shared<std.sync.WaitFlag> {
-    std.mem.replace(mut state.changed, std.sync.Shared.new(std.sync.WaitFlag.new()))
+priv fn advance<B: ?Discard + std.Portable + std.Storable + Binding>(mut state: RegistryState<B>) -> Option<std.sync.Shared<std.sync.WaitFlag>> {
+    if state.changed.is_none() { return .None }
+    std.mem.replace(mut state.changed, .Some(std.sync.Shared.new(std.sync.WaitFlag.new())))
 }
-priv fn notify(move flag: std.sync.Shared<std.sync.WaitFlag>) {
-    flag.with(|f| f.notify_all())
-    std.sync.Shared.release_with(move flag, std.sync.WaitFlag.close)
+priv fn notify(move changed: Option<std.sync.Shared<std.sync.WaitFlag>>) {
+    if (move changed) is .Some(flag) {
+        flag.with(|f| f.notify_all())
+        std.sync.Shared.release_with(move flag, std.sync.WaitFlag.close)
+    }
 }
 /// Catalog and optional execution bindings are one atomic owner-local state.
 /// Watches have their own permits and one-shot revision notifications.
@@ -54,7 +58,8 @@ pub fn node<B: ?Discard + std.Portable + std.Storable + Binding>(name: str, capa
     if !vasweft_service.reference.valid_name(name) || !valid_limits(limits) || capacity > vasweft_service.MAX_SERVICES { fail .Configuration }
     let identity = vasweft_service.reference.Identity { name: name.clone(), incarnation: vasweft_service.reference.incarnation()? }
     let registry = vasweft_identity.endpoint.registry(capacity)?
-    Node<B> { identity, names: std.sync.Shared.new_mutex(RegistryState<B> { registry, bindings: Vec.new<Bound<B>>(), changed: std.sync.Shared.new(std.sync.WaitFlag.new()) }), permits: std.sync.Semaphore.new(limits.executions), watchers: std.sync.Semaphore.new(limits.watchers), limits }
+    let changed: Option<std.sync.Shared<std.sync.WaitFlag>> = if limits.watchers == 0 { .None } else { .Some(std.sync.Shared.new(std.sync.WaitFlag.new())) }
+    Node<B> { identity, names: std.sync.Shared.new_mutex(RegistryState<B> { registry, bindings: Vec.new<Bound<B>>(), changed }), permits: std.sync.Semaphore.new(limits.executions), watchers: std.sync.Semaphore.new(limits.watchers), limits }
 }
 /// Linear owner-issued registration token. A remote reference is not a lease.
 /// Owners must consume the lease, normally with a scoped deferred retirement.
@@ -85,7 +90,7 @@ pub fn Node.resolve<B: ?Discard + std.Portable + std.Storable + Binding>(n: Node
 pub fn EndpointLease.retire<B: ?Discard + std.Portable + std.Storable + Binding>(move lease: EndpointLease<B>) -> bool {
     let EndpointLease { node: _, name, generation, owner } = move lease
     defer std.sync.Shared.release_mutex_with(move owner, |move state| { close_registry(move state) })
-    let retired: Option<(Option<Bound<B>>, std.sync.Shared<std.sync.WaitFlag>)> = owner.with_mutex { mut state =>
+    let retired: Option<(Option<Bound<B>>, Option<std.sync.Shared<std.sync.WaitFlag>>)> = owner.with_mutex { mut state =>
         if !state.registry.release(name, generation) { return .None }
         let removed: Option<Bound<B>> = if state.bindings.find_index(|b| { b.generation == generation }) is .Some(i) {
             try state.bindings.swap_remove(i)
@@ -148,10 +153,14 @@ pub enum CatalogChange { Changed(vasweft_identity.endpoint.Snapshot), Unchanged(
 /// No polling: share the current revision flag atomically with the snapshot.
 /// A mutation rotates the flag under the lock and signals the old flag outside it.
 pub fn Node.watch<B: ?Discard + std.Portable + std.Storable + Binding>(n: Node<B>, since: u64, wait_ms: u32) -> CatalogChange {
-    if wait_ms == 0 || wait_ms > n.limits.watch_ms { return .Invalid }
+    if n.limits.watchers == 0 || wait_ms == 0 || wait_ms > n.limits.watch_ms { return .Invalid }
     if !n.watchers.try_acquire_one() { return .Busy }
     defer n.watchers.release(1)
-    let (snapshot, flag) = n.names.with_mutex { mut state => (state.registry.snapshot(), state.changed.share()) }
+    let (snapshot, changed) = n.names.with_mutex { mut state =>
+        let flag: Option<std.sync.Shared<std.sync.WaitFlag>> = if state.changed is .Some(f) { .Some(f.share()) } else { .None }
+        (state.registry.snapshot(), flag)
+    }
+    let .Some(flag) = move changed else { return .Invalid }
     defer std.sync.Shared.release_with(move flag, std.sync.WaitFlag.close)
     if snapshot.revision < since { return .Invalid }
     if snapshot.revision > since { return .Changed(snapshot) }
@@ -288,5 +297,59 @@ test "retirement fences new admission while the old resource remains owned" {
 test "native typed admission retains exact retired resources" {
     provide { std.sys.Random.Live, std.tasks.PoolTasks } {
         assert admitted_retirement()?
+    }
+}
+
+priv fn cancelled_admission() -> bool needs { std.sys.Random, std.tasks.Tasks } fails { Error, vasweft_identity.endpoint.Error, std.os.Errno } {
+    let released = std.sync.Channel.new<str>(2)
+    defer { released.close(); std.sync.Channel.release(move released) }
+    let entered = std.sync.Channel.new<bool>(1)
+    defer { entered.close(); std.sync.Channel.release(move entered) }
+    let gate = std.sync.Channel.new<bool>(1)
+    defer { gate.close(); std.sync.Channel.release(move gate) }
+    let n = node<ProbeBinding>("cancel-test", 2, Limits { executions: 1, watchers: 0 })?
+    defer Node.close(move n)
+    let initial = probe("cancelled", released)
+    let registered: Option<EndpointLease<ProbeBinding>> = try n.register("first", initial)
+    Binding.release(move initial)
+    let .Some(lease) = move registered else { return false }
+    let old = lease.reference()
+    let sibling = probe("sibling", released)
+    let registered_sibling: Option<EndpointLease<ProbeBinding>> = try n.register("second", sibling)
+    Binding.release(move sibling)
+    let .Some(other) = move registered_sibling else { let _ = EndpointLease.retire(move lease); return false }
+    defer EndpointLease.retire(move other)
+    let second = other.reference()
+    let result = scope {
+        let active = fork { n.admit(old, |binding| {
+            let _ = entered.try_send(true)
+            let _ = gate.recv_timeout(5000000000)
+            marker(binding)
+        }) }
+        let started = entered.recv_timeout(2000000000) is .Ok(true)
+        let busy = n.admit(second, marker) is .Err(.Busy)
+        let retired = EndpointLease.retire(move lease)
+        let retained = released.try_recv().is_err()
+        std.tasks.Task.cancel(move active)
+        started && busy && retired && retained
+    }
+    // Cancellation is scoped: after joining the cancelled callback, its
+    // retained resource and permit must be gone; the sibling is still live.
+    result && released.recv_timeout(2000000000) is .Ok("cancelled") &&
+        n.admit(old, marker) is .Err(.Stale) && n.admit(second, marker) is .Ok("sibling") &&
+        n.watch(0, 1) is .Invalid
+}
+
+@tag("runtime_contract")
+test "cancelled admission joins and releases its retired binding and permit" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, std.tasks.Tasks.Deterministic } {
+        std.sim.Env.seed(75)
+        assert cancelled_admission()?
+    }
+}
+@tag("local_execution")
+test "native cancellation does not consume sibling admission capacity" {
+    provide { std.sys.Random.Live, std.tasks.PoolTasks } {
+        assert cancelled_admission()?
     }
 }

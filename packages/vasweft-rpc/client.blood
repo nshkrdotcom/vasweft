@@ -1,5 +1,8 @@
 namespace vasweft_rpc.client
 
+// All millisecond budgets must be representable as Blood's signed duration.
+priv fn valid_budget(ms: i64) -> bool { ms > 0 && ms <= std.i64.MAX / 1000000 }
+
 /// A persistent, bounded request stream. One task owns reads, one owns writes;
 /// independent callers enqueue requests without holding locks across I/O.
 priv linear struct Pending {
@@ -22,7 +25,7 @@ pub struct Session {
 }
 
 pub fn connect(address: std.sys.SocketAddr, local: vasweft_service.reference.Identity, expected: str, budget_ms: i64, capacity: u64 = vasweft_rpc.message.MAX_IN_FLIGHT) -> Session needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, vasweft.Error, std.Malformed, vasweft_rpc.Error, std.tasks.Timeout } {
-    if budget_ms <= 0 || !vasweft_service.reference.valid_name(expected) || capacity == 0 || capacity > vasweft_rpc.message.MAX_IN_FLIGHT { fail vasweft_rpc.Error.Configuration }
+    if !valid_budget(budget_ms) || !vasweft_service.reference.valid_name(expected) || capacity == 0 || capacity > vasweft_rpc.message.MAX_IN_FLIGHT { fail vasweft_rpc.Error.Configuration }
     let dial = std.os.Timespec { sec: budget_ms / 1000, nsec: (budget_ms % 1000) * 1000000 }
     let fd = std.sys.Net.connect(address, .Some(dial))?
     errdefer std.sys.Net.close_quiet(move fd)
@@ -147,11 +150,16 @@ priv fn write_requests(fd: std.os.Fd, outgoing: std.sync.Channel<Vec<std.bytes.B
 /// transport direction cancels the other and resolves pending calls as Unknown.
 pub fn Session.run(s: Session) needs { std.sys.Net, std.tasks.Tasks } {
     defer s.stop()
-    let _result: Option<()> = try { race { read_responses(s.fd, s.state)?, write_requests(s.fd, s.outgoing)? } }
+    let _ = race {
+        { let _result: Option<()> = try read_responses(s.fd, s.state) },
+        { let _result: Option<()> = try write_requests(s.fd, s.outgoing) }
+    }
 }
 
 /// A single independently admitted operation, with a privately owned reply.
 /// Abandoning a ticket is not remote cancellation or evidence of non-execution.
+/// Its correlation slot remains reserved until the reply arrives or the
+/// session stops; otherwise a legitimate late reply would corrupt the stream.
 pub linear struct Ticket {
     pub id: u64,
     priv response: std.sync.Channel<vasweft_rpc.message.Response>
@@ -199,7 +207,7 @@ priv fn collect(completions: std.sync.Channel<vasweft_rpc.message.Response>, cou
 /// Convenience for grouped requests on the same live stream. No wave marker,
 /// barriers or global synchronization are part of the wire protocol.
 pub fn Session.batch(s: Session, ops: Vec<Operation>, budget_ms: i64) -> BatchResult needs { std.tasks.Tasks } fails { vasweft.Error, vasweft_rpc.Error } {
-    if budget_ms <= 0 { fail vasweft_rpc.Error.Configuration }
+    if !valid_budget(budget_ms) { fail vasweft_rpc.Error.Configuration }
     let count = ops.len()
     let completions = std.sync.Channel.new<vasweft_rpc.message.Response>(s.capacity)
     defer { completions.close(); std.sync.Channel.release(move completions) }
@@ -226,7 +234,7 @@ pub fn endpoint(s: Session, name: str, response: vasweft_rpc.message.Response) -
 }
 
 pub fn Session.invoke(s: Session, endpoint_ref: vasweft_service.reference.Endpoint, move payload: std.bytes.Bytes, budget_ms: i64) -> vasweft_service.Outcome {
-    if budget_ms <= 0 || budget_ms.to_u64() > std.u64.MAX / 1000000 { return vasweft_service.rejected(.Invalid) }
+    if !valid_budget(budget_ms) { return vasweft_service.rejected(.Invalid) }
     if endpoint_ref.node.name != s.remote.name || endpoint_ref.node.incarnation != s.remote.incarnation { return vasweft_service.rejected(.Stale) }
     let ticket = s.submit(call(endpoint_ref, move payload)) catch {
         vasweft_rpc.Error.Busy => { return vasweft_service.rejected(.Busy) },
@@ -244,7 +252,7 @@ pub struct Peer { pub name: str, pub address: std.sys.SocketAddr }
 /// during discovery; failure in that phase is definitively before admission.
 /// The budget applies to each phase. No automatic retry is performed.
 pub fn invoke_named(peer: Peer, local: vasweft_service.reference.Identity, service: str, payload: [u8], budget_ms: i64) -> vasweft_service.Outcome needs { std.sys.Net, std.tasks.Tasks } {
-    if budget_ms <= 0 || budget_ms.to_u64() > std.u64.MAX / 1000000 || !vasweft_service.reference.valid_name(service) || payload.len() > vasweft_service.MAX_PAYLOAD { return vasweft_service.rejected(.Invalid) }
+    if !valid_budget(budget_ms) || !vasweft_service.reference.valid_name(service) || payload.len() > vasweft_service.MAX_PAYLOAD { return vasweft_service.rejected(.Invalid) }
     let connected: Option<Session> = try connect(peer.address, local, peer.name, budget_ms)
     let .Some(session) = move connected else { return vasweft_service.rejected(.Unavailable) }
     defer Session.close(move session)
@@ -268,7 +276,7 @@ pub fn invoke_named(peer: Peer, local: vasweft_service.reference.Identity, servi
 /// The catalog is a read-only control operation on the existing multiplexed
 /// session. It neither invokes a handler nor spends an application permit.
 pub fn Session.catalog(s: Session, budget_ms: i64) -> Option<vasweft_identity.endpoint.Snapshot> {
-    if budget_ms <= 0 || budget_ms.to_u64() > std.u64.MAX / 1000000 { return .None }
+    if !valid_budget(budget_ms) { return .None }
     let op = Operation { name: "catalog", target: s.remote.name.clone(), incarnation: s.remote.incarnation, generation: 0, kind: .Catalog, payload: std.bytes.Bytes.new() }
     let submitted: Option<Ticket> = try s.submit(move op)
     let .Some(ticket) = move submitted else { return .None }
@@ -280,7 +288,7 @@ pub fn Session.catalog(s: Session, budget_ms: i64) -> Option<vasweft_identity.en
 /// Never silently rediscover or redirect an exact reference. A different
 /// incarnation at this address is rejected before any application submission.
 pub fn invoke_exact(peer: Peer, local: vasweft_service.reference.Identity, endpoint: vasweft_service.reference.Endpoint, payload: [u8], budget_ms: i64) -> vasweft_service.Outcome needs { std.sys.Net, std.tasks.Tasks } {
-    if peer.name != endpoint.node.name || budget_ms <= 0 || budget_ms.to_u64() > std.u64.MAX / 1000000 || payload.len() > vasweft_service.MAX_PAYLOAD { return vasweft_service.rejected(.Invalid) }
+    if peer.name != endpoint.node.name || !valid_budget(budget_ms) || payload.len() > vasweft_service.MAX_PAYLOAD { return vasweft_service.rejected(.Invalid) }
     let connected: Option<Session> = try connect(peer.address, local, peer.name, budget_ms)
     let .Some(session) = move connected else { return vasweft_service.rejected(.Unavailable) }
     defer Session.close(move session)
@@ -296,7 +304,7 @@ pub fn invoke_exact(peer: Peer, local: vasweft_service.reference.Identity, endpo
 /// A read-only catalog watch with a distinct unchanged response. The caller
 /// owns the connection and may issue ordinary RPC concurrently with this wait.
 pub fn Session.watch(s: Session, since_revision: u64, wait_ms: u32, budget_ms: i64) -> vasweft_service.CatalogChange {
-    if wait_ms == 0 || wait_ms > vasweft_service.MAX_WATCH_MS || budget_ms <= wait_ms.to_i64() || budget_ms.to_u64() > std.u64.MAX / 1000000 { return .Invalid }
+    if wait_ms == 0 || wait_ms > vasweft_service.MAX_WATCH_MS || budget_ms <= wait_ms.to_i64() || !valid_budget(budget_ms) { return .Invalid }
     let op = Operation { name: "catalog", target: s.remote.name.clone(), incarnation: s.remote.incarnation, generation: 0, kind: .Watch { since_revision, wait_ms }, payload: std.bytes.Bytes.new() }
     let submitted: Option<Ticket> = try s.submit(move op)
     let .Some(ticket) = move submitted else { return .Busy }

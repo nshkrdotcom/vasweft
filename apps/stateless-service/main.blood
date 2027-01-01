@@ -17,15 +17,13 @@ priv fn statistics(_binding: vasweft_service.Direct, name: str, _generation: u64
 pub layer Statistics(n: vasweft_service.Node<vasweft_service.Direct>): vasweft_service.Remote needs { std.tasks.Tasks } {
     fn identity() -> vasweft_service.reference.Identity { n.identity.clone() }
     fn resolve(name: str) -> Option<vasweft_service.reference.Endpoint> { n.resolve(name) }
-    fn catalog() -> vasweft_identity.endpoint.Snapshot { n.catalog() }
-    fn watch(since: u64, wait_ms: u32) -> vasweft_service.CatalogChange { n.watch(since, wait_ms) }
     fn invoke(endpoint: vasweft_service.reference.Endpoint, payload: [u8]) -> vasweft_service.Outcome { n.invoke(endpoint, payload, statistics) }
 }
 pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.os.Errno, vasweft_service.Error, vasweft_rpc.Error, vasweft_identity.endpoint.Error } {
     let args = std.os.args()
     if args.len() != 2 { return 2 }
     let address = std.sys.SocketAddr.parse(args[1])?
-    let n = vasweft_service.node<vasweft_service.Direct>(args[0], 2)?
+    let n = vasweft_service.node<vasweft_service.Direct>(args[0], 2, vasweft_service.Limits { watchers: 0 })?
     defer vasweft_service.Node.close(move n)
     let echo = n.register("echo", vasweft_service.Direct {})?
     defer vasweft_service.EndpointLease.retire(move echo)
@@ -39,5 +37,5 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.
     0
 }
 priv fn run(listener: std.os.Fd, n: vasweft_service.Node<vasweft_service.Direct>) needs { std.sys.Net, std.tasks.Tasks } fails { vasweft_rpc.Error } {
-    provide { Statistics(n) } { vasweft_rpc.serve(listener, vasweft_rpc.Limits {})? }
+    provide { Statistics(n), vasweft_service.Catalog.Disabled } { vasweft_rpc.serve(listener, vasweft_rpc.Limits {})? }
 }

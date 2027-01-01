@@ -8,7 +8,7 @@ priv fn run(listener: std.os.Fd, n: vasweft_service.Node<worker_projection.Bindi
     defer { ready.close(); std.sync.Channel.release(move ready) }
     provide { NoDirect, worker_projection.Host(n, false) } {
         scope {
-            let worker = fork { worker_projection.ledger_owner(n, ready, false) }
+            let worker = fork { { let _ = worker_projection.ledger_incarnation(n, ready, true) } }
             defer std.tasks.Task.cancel(move worker)
             if !(ready.recv_timeout(5000000000) is .Ok(true)) { fail vasweft_service.Error.Configuration }
             federated_worker.federation.serve(listener, config, port)?
@@ -21,7 +21,7 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.
     let .Some(config) = federated_worker.federation.config(args[2], args[3]) else { return 2 }
     let address = std.sys.SocketAddr.parse(args[1])?
     if address.ip().text() != "127.0.0.1" { return 2 }
-    let n = vasweft_service.node<worker_projection.Binding>(args[0], 1)?
+    let n = vasweft_service.node<worker_projection.Binding>(args[0], 1, vasweft_service.Limits { watchers: 0 })?
     defer vasweft_service.Node.close(move n)
     let listener = std.sys.Net.listen(address, std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)

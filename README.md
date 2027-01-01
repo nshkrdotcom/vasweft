@@ -28,7 +28,7 @@ networking, supervision or persistence is required for every application.
 | `vasweft_identity` | None | Named owner-local registry, generations and revisions |
 | `vasweft_execution` | Scheduler | Bounded replacement policy over joined typed incarnations |
 | `vasweft` | Net | Bounded framing, byte cursor and sequential native protocol |
-| `vasweft_service` | Random, Scheduler | Exact references, typed binding ownership, admission, catalog watches and remote outcomes; no Net |
+| `vasweft_service` | Random, Scheduler | Exact references, typed binding ownership, admission, remote outcomes and optional catalog observation; no Net |
 | `vasweft_rpc` | Net, Random, Scheduler | Native wire envelopes, TCP connection ownership, concurrent sessions and correlation |
 | `vasweft_topology` | Net, Random, Scheduler | Optional stamped observations, discovery, event journal and subscribers |
 | `shunt` | Net, Random | EPMD, cookie authentication, ETF and supported Erlang distribution |
@@ -76,7 +76,8 @@ platform results rather than inferring Windows behavior from Linux.
 ```
 
 The server registers `echo` and `analyze`, and evaluates both directly. There
-is no actor, supervisor, topology, Shunt or durability dependency. Its ordinary
+is no actor, supervisor, topology, Shunt or durability dependency. Catalog
+observation is disabled. Its ordinary
 `stateless_service.summarize` computation has no remote effects.
 
 ### Local supervised typed worker
@@ -124,7 +125,8 @@ SHUNT_COOKIE=development-only ./build/federated-worker federated 127.0.0.1:19002
 The `worker_projection` application library translates bytes into the same typed
 operations used by the local app. Native TCP and Shunt share one exact registry
 binding and worker. Neither changes the worker implementation. EPMD loss retires
-only the Shunt projection. `tests/live_federated.exs` is the stock OTP consumer;
+only the Shunt projection. This application selects one joined worker
+incarnation, not automatic replacement or catalog observation. `tests/live_federated.exs` is the stock OTP consumer;
 `FederatedRuntime` in the independent wire suite also verifies shared state.
 
 ### Optional topology example
@@ -139,8 +141,10 @@ only the Shunt projection. `tests/live_federated.exs` is the stock OTP consumer;
 ```
 
 `host-services NAME ADDRESS echo,analyze` selects a subset. The loopback-only
-`host-managed NAME ADDRESS ledger,echo` exposes explicit example replacement
-and retirement commands. `watch` and `discover` observe configured peers.
+`host-managed NAME ADDRESS ledger,echo` selects bounded replacement with
+`vasweft_execution.supervise` and explicit replacement and retirement commands.
+The topology application enables the catalog service; `watch` and `discover`
+observe configured peers.
 Topology is not a membership authority: unreachable is not retired; missing,
 ambiguous and incomplete observations remain distinct. Journal gaps require a
 new coherent baseline. The cluster tests establish real process lifetimes,
@@ -156,9 +160,14 @@ registry lock, then runs an application-selected typed callback outside that
 lock under a scoped admission permit. Retain must be nonblocking and must not
 reenter the node; release runs outside the lock. Retirement fences future
 admission, but the old resource remains owned until admitted callbacks end.
+Cancellation of an admitted callback releases its retained binding and execution
+permit when the scope unwinds. It does not undo work already performed.
 Admission does not itself promise acceptance by a worker. A heterogeneous host uses its own linear enum of
 binding choices. `Remote` is a shareable effect service consumed by TCP and Shunt;
-it does not select an execution engine. `Node.invoke` is the optional byte
+it does not select an execution engine. `Catalog` is a separate effect selected
+by native RPC listeners. `Catalog.Disabled` explicitly rejects observation;
+`Node` with zero watchers allocates no revision notification flags. Shunt
+requires only `Remote`. `Node.invoke` is the optional byte
 projection built on typed admission; `invoke_remote` applies the caller's work
 deadline. Remote projections
 encode outcomes; typed local computation never constructs one.
@@ -166,11 +175,15 @@ encode outcomes; typed local computation never constructs one.
 Native protocol v1 uses a four-byte bounded length frame, `VW` version 1,
 128-bit process incarnations and 1--128 byte ASCII names. Requests have strictly
 increasing nonzero connection-local IDs and calls target exact generations.
-Payloads are at most 64 KiB. Catalog revisions and separate bounded watches
-identify registration changes. Session clients own pending tickets; `wait` or
-`abandon` consumes each one. Arrival order is not operation order. Default
+Payloads are at most 64 KiB. When enabled, catalog revisions and separate
+bounded watches identify registration changes. Disabled observation is a
+rejection, not an empty catalog. Session clients own pending tickets; `wait` or
+`abandon` consumes each one. Abandoning a ticket does not cancel remote work
+or free its correlation slot until the reply arrives or the session closes.
+Arrival order is not operation order. The client validates millisecond budgets
+before converting to signed nanoseconds. Default
 limits: 16 connection owners, 8 workers per connection, 32 global execution
-permits, 32 pending requests, 8 watchers, 30 s idle and 10 s work/write budgets.
+permits, 32 pending requests, 8 watchers when selected, 30 s idle and 10 s work/write budgets.
 The caller owns listeners, session pumps and leases and joins their scopes.
 
 Known pre-admission rejection, completed application failure and uncertainty are
@@ -336,11 +349,11 @@ IPv4 loopback-only.
 
 `blood test` executes Vasweft's actual framing and native responder through the standard library's `std.sim.SimHost`. Tests cover split/coalesced frames, a partition with no delivery followed by healing and a fresh connection, and strict replay of a nonempty jitter tape across two native exchanges. New native
 simulator cases cover coalesced batches and full-reply validation. A further simulated TCP test exercises two Shunt requests on one socket and
-rejects a stale creation identifier and a reply to the previous synthetic PID. No separate simulation networking stack is maintained.
+rejects a stale creation identifier and a reply to the previous synthetic PID. No separate simulation networking stack is maintained. Concurrent production RPC session simulation remains unqualified: the Turn 038 production SimHost reproducer reached execution after a layer borrow correction but failed an assertion. The controlled same-session overlap contract uses real native TCP.
 
 ## Limits / safety
 
-- Legacy peer and Shunt use IPv4 loopback only. The new runtime node accepts explicit bind/connect addresses for controlled development; there is no native authentication or TLS. Do not expose ports to unrelated networks, connect to production clusters, or reuse a real Erlang cookie.
+- Legacy peer and Shunt use IPv4 loopback only. The native RPC reference applications accept explicit bind/connect addresses for controlled development; there is no native authentication or TLS. Do not expose ports to unrelated networks, connect to production clusters, or reuse a real Erlang cookie.
 - Four fixed session workers, one owned socket each, no application-level admission queue. Further connections wait in the OS listen backlog. The separate outbound client supports one loopback connection through EPMD; it does not accept connections or share the echo server's workers.
 - Each accepted socket has two handshake-stage deadlines (name, then challenge/reply), both `SHUNT_HANDSHAKE_MS` (default 5000). The complete connected-frame read has `SHUNT_RECEIVE_MS` (default 120000); writes use the handshake budget. Both settings accept 50-600000 ms. These are task cancellation deadlines, not a full OTP tick scheduler or hard real-time guarantees. Echo EPMD startup uses the handshake budget separately for the TCP dial and the complete registration exchange. No readiness is announced before a successful registration. The outbound client has one total `SHUNT_PROBE_MS` deadline (default 5000, range 50-600000), covering registration, lookup, handshake, and all responses.
 - The echo server keeps one registration watcher alongside its four workers. EOF, I/O failure or unexpected data on the registered EPMD socket fails the scope and cancels and joins the workers before closing the listener and registration. There is no automatic reconnect, heartbeat, or guarantee of prompt detection of a silently partitioned TCP connection. This is a cooperative shutdown, not preemption of arbitrary handler code. The outbound probe races the same watcher against lookup, authentication and the batch under its original total deadline. The first completed result wins; this is not an atomic guarantee against remote registration loss concurrent with successful completion. Cancellation checks guard phase and reply-frame progress once native cancellation is observed. The owner closes the listener and registration after joining both arms. The one-shot lookup socket closes before the peer dial.
@@ -350,7 +363,6 @@ rejects a stale creation identifier and a reply to the previous synthetic PID. N
 - ETF is a structural scanner with raw payload preservation, not a complete typed term model or canonicalizing encoder. UTF-8 atoms are length-bounded but not fully semantically validated. Unsupported fun/compressed/record/cache terms are rejected on the echo path. Mandatory flags are advertised to attempt modern OTP negotiation despite this subset; full compatibility is not claimed.
 - The outbound client accepts a matching `SEND` reply for the current synthetic PID and expected application payload (exact binary for echo, fixed description tuple for describe). At most 32 sequential requests per connection; no pipelining, mailbox, arbitrary remote calls, or remote process creation. Wrong-PID and unrelated control traffic is ignored; a malformed or wrong-payload reply to the current PID aborts the batch. The deadline cannot be extended by ticks, unrelated messages, or a successful earlier exchange. PID correlation is not cryptographic authentication of an application response.
 - The demo handles named echo/ping and `vasweft_info`; unknown destination/control operations are ignored. Modern control PIDs for handled names must identify the authenticated node and creation; the echo-specific embedded reply PID must exactly match the sender. Handlers run synchronously on a session worker and are not separately deadline-bounded; long/blocking application code can occupy that slot. The service contract does not bound arbitrary handler allocations or confer an independent security sandbox. No actual Erlang processes, links, monitors, aliases, remote spawn, fragments, atom caches, or Erlang supervision are provided. Node-down detection in the live test is performed by stock OTP when the socket closes.
-- The runtime demo has an in-process scripted one-restart mode, a finite local request mode and a one-connection loopback remote request mode, and a bounded sequential multi-connection host with stateful and stateless endpoints. It does not recover from traps, OS process loss or arbitrary user-code failure; remote sessions do not restart workers. Host state is volatile and only survives between connections of the same process. It does not promise delivery after disconnect or persistence. Blood ownership checking is pre-alpha.
 - MD5 is used only because Erlang distribution requires it; it is not a modern security protocol. `std.Redacted` avoids accidental logging; no memory-zeroization promise.
 
 ## References

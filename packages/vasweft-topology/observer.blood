@@ -118,7 +118,7 @@ priv fn await_observed(t: Topology) -> bool {
     false
 }
 pub fn Topology.await_initial(t: Topology, budget_ms: i64) -> bool needs { std.tasks.Tasks } {
-    if budget_ms <= 0 { return false }
+    if budget_ms <= 0 || budget_ms > std.i64.MAX / 1000000 { return false }
     let result: Option<bool> = try { with_timeout(std.time.millis(budget_ms)) { await_observed(t) } }
     result ?? false
 }

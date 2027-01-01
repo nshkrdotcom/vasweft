@@ -12,6 +12,7 @@ printf 'Blood build: BLOOD_JOBS=%s; BLOOD_THREADS=%s\n' "${BLOOD_JOBS:-auto}" "$
 "$BLOOD" test
 # Also exercise the new local call/cleanup tests on real native threads.
 "$BLOOD" test --tag local_execution --engine native
+"$BLOOD" test --tag rpc_contract --engine native
 "$BLOOD" lint
 # Check the standalone process-fixture package without running its real sockets.
 BLOOD_ABS=$(realpath "$(command -v "$BLOOD")")

@@ -1304,7 +1304,7 @@ class RuntimeEnvelope(unittest.TestCase):
     """Independent v1 bytes against the actual generic node listener."""
 
     def test_binary_correlation_and_stale_incarnation(self):
-        proc = subprocess.Popen([str(BIN / "stateless-service"), "oracle-node", "127.0.0.1:0"],
+        proc = subprocess.Popen([str(BIN / "cluster-example"), "host-services", "oracle-node", "127.0.0.1:0", "echo,analyze"],
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.addCleanup(stop, proc)
         import select
@@ -1381,6 +1381,52 @@ class RuntimeEnvelope(unittest.TestCase):
         # A duplicate request id is a protocol violation, not re-execution.
         sock.sendall(request(4, 9, b"echo", generation, b"duplicate"))
         assert_socket_closed(self, sock)
+
+    def test_direct_service_without_catalog_and_partial_frame_isolation(self):
+        proc = subprocess.Popen([str(BIN / "stateless-service"), "oracle-node", "127.0.0.1:0"],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(stop, proc)
+        import select
+        self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
+        port = int(proc.stdout.readline().split(b":", 1)[1])
+
+        def session():
+            sock = connect(port)
+            self.addCleanup(sock.close)
+            sock.sendall(frame(b"VW\x01\x01" + bytes(range(16)) + u16(6) + b"oracle", 4))
+            hello = recv_frame(sock, 4)
+            self.assertEqual(hello[:4], b"VW\x01\x01")
+            self.assertEqual(hello[20:], u16(11) + b"oracle-node")
+            return sock, hello[4:20]
+
+        def request(kind, ident, inc, name, generation=0, payload=b""):
+            return frame(b"VW\x01" + bytes([kind]) + u64(ident) + inc + u64(generation) + u16(len(name)) + name + payload, 4)
+
+        def response(ident, status, generation=0, payload=b""):
+            return b"VW\x01\x05" + u64(ident) + bytes([status]) + u64(generation) + payload
+
+        healthy, inc = session()
+        # Disabled disclosure is a rejection, not an authoritative empty view.
+        healthy.sendall(request(7, 1, inc, b"catalog") +
+                        request(9, 2, inc, b"catalog", payload=u64(0) + struct.pack(">I", 1000)))
+        self.assertEqual({recv_frame(healthy, 4), recv_frame(healthy, 4)},
+                         {response(1, 2), response(2, 2)})
+        healthy.sendall(request(3, 3, inc, b"analyze"))
+        reply = recv_frame(healthy, 4)
+        gen = int.from_bytes(reply[13:21], "big")
+        self.assertGreater(gen, 0)
+        self.assertEqual(reply, response(3, 0, gen))
+
+        # End one session midway through a call frame. A partial request
+        # cannot be executed and the other session remains available.
+        broken, broken_inc = session()
+        self.assertEqual(broken_inc, inc)
+        partial = request(4, 1, inc, b"analyze", gen, b"truncated")
+        broken.sendall(partial[:-3])
+        broken.shutdown(socket.SHUT_WR)
+        assert_socket_closed(self, broken)
+        healthy.sendall(request(4, 4, inc, b"analyze", gen, b"a\x00b"))
+        self.assertEqual(recv_frame(healthy, 4), response(4, 0, gen, b"bytes=3 sum=195 zeros=1"))
 
 
 class ProjectionFixture(EchoFixture):

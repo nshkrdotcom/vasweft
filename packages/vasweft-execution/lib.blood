@@ -3,7 +3,7 @@ namespace vasweft_execution
 /// Observation of a completed, joined incarnation, not of a process-fatal trap.
 /// The owner must retire admission and reclaim admitted messages before returning
 /// this result from the incarnation function. Restart never replays messages.
-pub enum Exit<E> { Stopped, Failed(E), Cancelled }
+pub enum Exit<E> { Stopped, Failed(E), ReplacementRequested, Cancelled }
 @derive(Copy, std.Eq)
 pub enum Decision { Stop, Restart }
 
@@ -17,7 +17,7 @@ pub fn supervise<E>(max_restarts: u64, run: || -> Exit<E> from { run }, policy: 
     loop {
         if std.tasks.scope_cancelled() { return .Cancelled }
         let exit = run()
-        if std.tasks.scope_cancelled() { return .Cancelled }
+        if std.tasks.scope_cancelled() || exit is .Cancelled { return .Cancelled }
         if restarts == max_restarts || policy(exit, restarts) == .Stop { return exit }
         restarts += 1
     }
@@ -35,4 +35,10 @@ test "stop policy does not restart even on a typed failure" {
     let runs = 0u64
     let exit = supervise<u64>(4, || { runs += 1; Exit<u64>.Failed(7) }, { _reason, _ => Decision.Stop })
     assert runs == 1 && exit is .Failed(7u64)
+}
+
+test "explicit cancellation cannot be turned into replacement by policy" {
+    let runs = 0u64
+    let exit = supervise<u64>(4, || { runs += 1; Exit<u64>.Cancelled }, { _reason, _ => Decision.Restart })
+    assert runs == 1 && exit is .Cancelled
 }

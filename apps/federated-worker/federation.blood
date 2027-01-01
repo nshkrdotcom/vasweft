@@ -33,6 +33,6 @@ pub fn serve(listener: std.os.Fd, config: Config, port: u16) needs { std.sys.Net
     scope {
         let pump = fork { projection(dist, config.cookie) }
         defer std.tasks.Task.cancel(move pump)
-        vasweft_rpc.serve(listener, vasweft_rpc.Limits {})?
+        provide { vasweft_service.Catalog.Disabled } { vasweft_rpc.serve(listener, vasweft_rpc.Limits {})? }
     }
 }

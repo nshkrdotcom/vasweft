@@ -21,12 +21,12 @@ priv fn valid_limits(limits: Limits) -> bool {
 }
 
 /// Native transport projection; admission lives in vasweft_service.
-priv fn respond(req: vasweft_rpc.message.Request, limits: Limits) -> std.bytes.Bytes needs { vasweft_service.Remote, std.tasks.Tasks } fails { vasweft.Error } {
+priv fn respond(req: vasweft_rpc.message.Request, limits: Limits) -> std.bytes.Bytes needs { vasweft_service.Remote, vasweft_service.Catalog, std.tasks.Tasks } fails { vasweft.Error } {
     let id = req.id
     if req.incarnation != vasweft_service.Remote.identity().incarnation { return vasweft_rpc.message.response(id, .Stale, 0, [])? }
     if req.kind is .Watch { since_revision, wait_ms } {
         if wait_ms.to_i64() >= limits.idle_ms { return vasweft_rpc.message.response(id, .Rejected, 0, [])? }
-        let change = vasweft_service.Remote.watch(since_revision, wait_ms)
+        let change = vasweft_service.Catalog.watch(since_revision, wait_ms)
         match change {
             .Changed(snapshot) => {
                 let data = vasweft_rpc.message.encode_catalog(snapshot)?
@@ -41,7 +41,7 @@ priv fn respond(req: vasweft_rpc.message.Request, limits: Limits) -> std.bytes.B
         }
     }
     if req.kind is .Catalog {
-        let snapshot = vasweft_service.Remote.catalog()
+        let .Some(snapshot) = vasweft_service.Catalog.snapshot() else { return vasweft_rpc.message.response(id, .Rejected, 0, [])? }
         let data = vasweft_rpc.message.encode_catalog(snapshot)?
         return vasweft_rpc.message.response(id, .Completed, 0, data.view_of())?
     }
@@ -84,7 +84,7 @@ priv fn write_responses(fd: std.os.Fd, limits: Limits, replies: std.sync.Channel
         with_timeout(std.time.millis(limits.work_ms)) { vasweft.send_frame(fd, .Long, packet.view_of())? }
     }
 }
-priv fn execute_requests(limits: Limits, jobs: std.sync.Channel<vasweft_rpc.message.Request>, replies: std.sync.Channel<std.bytes.Bytes>) needs { std.tasks.Tasks, vasweft_service.Remote } {
+priv fn execute_requests(limits: Limits, jobs: std.sync.Channel<vasweft_rpc.message.Request>, replies: std.sync.Channel<std.bytes.Bytes>) needs { std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } {
     while !std.tasks.scope_cancelled() {
         let next: Option<vasweft_rpc.message.Request> = try jobs.recv()
         let .Some(req) = next else { return }
@@ -94,7 +94,7 @@ priv fn execute_requests(limits: Limits, jobs: std.sync.Channel<vasweft_rpc.mess
     }
 }
 
-priv fn connection(fd: std.os.Fd, limits: Limits) needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote } fails { std.sys.IoError, vasweft.Error, std.Malformed, std.tasks.Timeout } {
+priv fn connection(fd: std.os.Fd, limits: Limits) needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } fails { std.sys.IoError, vasweft.Error, std.Malformed, std.tasks.Timeout } {
     with_timeout(std.time.millis(limits.idle_ms)) {
         let packet = vasweft.recv_frame_range(fd, .Long, 23, 22 + vasweft_service.reference.MAX_NAME)?
         let _ = vasweft_rpc.message.decode_hello(packet.view_of())?
@@ -119,7 +119,7 @@ priv fn connection(fd: std.os.Fd, limits: Limits) needs { std.sys.Net, std.tasks
     }
 }
 
-priv fn accept_loop(listener: std.os.Fd, limits: Limits) needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote } {
+priv fn accept_loop(listener: std.os.Fd, limits: Limits) needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } {
     while !std.tasks.scope_cancelled() {
         let accepted: Option<std.os.Fd> = try std.sys.Net.accept(listener)
         let .Some(fd) = move accepted else { return }
@@ -133,14 +133,14 @@ priv fn accept_loop(listener: std.os.Fd, limits: Limits) needs { std.sys.Net, st
 
 /// Accept until the owning scope is cancelled. Blood owns all scheduling.
 /// The caller owns the listener and Node and must keep both until this joins.
-priv fn workers(listener: std.os.Fd, limits: Limits) needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote } {
+priv fn workers(listener: std.os.Fd, limits: Limits) needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } {
     std.tasks.for_n_unordered(limits.connections, limits.connections, |_i| { accept_loop(listener, limits) })
 }
-pub fn serve(listener: std.os.Fd, limits: Limits) needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote } fails { Error } {
+pub fn serve(listener: std.os.Fd, limits: Limits) needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } fails { Error } {
     if !valid_limits(limits) { fail .Configuration }
     workers(listener, limits)
 }
-pub fn serve_connection(fd: std.os.Fd, limits: Limits) needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote } fails { std.sys.IoError, vasweft.Error, std.Malformed, std.tasks.Timeout, Error } {
+pub fn serve_connection(fd: std.os.Fd, limits: Limits) needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } fails { std.sys.IoError, vasweft.Error, std.Malformed, std.tasks.Timeout, Error } {
     if !valid_limits(limits) { fail .Configuration }
     connection(fd, limits)?
 }

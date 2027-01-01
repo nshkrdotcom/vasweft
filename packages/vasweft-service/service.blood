@@ -38,9 +38,19 @@ pub fn Outcome.payload(result: Outcome) -> std.bytes.Bytes {
 pub shareable service Remote {
     fn identity() -> vasweft_service.reference.Identity;
     fn resolve(name: str) -> Option<vasweft_service.reference.Endpoint>;
-    fn catalog() -> vasweft_identity.endpoint.Snapshot;
-    fn watch(since: u64, wait_ms: u32) -> CatalogChange;
     fn invoke(endpoint: vasweft_service.reference.Endpoint, payload: [u8]) -> Outcome;
+}
+
+/// Independent disclosure policy. An exact reference can be resolved and
+/// invoked without publishing the entire catalog or permitting subscriptions.
+/// None means observation is not offered, never an authoritative empty view.
+pub shareable service Catalog {
+    fn snapshot() -> Option<vasweft_identity.endpoint.Snapshot>;
+    fn watch(since: u64, wait_ms: u32) -> CatalogChange;
+}
+pub layer Catalog.Disabled: Catalog {
+    fn snapshot() -> Option<vasweft_identity.endpoint.Snapshot> { .None }
+    fn watch(_since: u64, _wait_ms: u32) -> CatalogChange { .Invalid }
 }
 
 /// Apply a remote caller's execution budget at the projection boundary.

@@ -8,9 +8,11 @@ standard source and dependency implementations before writing abstractions.
 - Keep `vasweft_identity` capability-free. Keep `vasweft_execution` independent
   of networking, serialization, actors and application messages.
 - `vasweft_service` owns exact-reference typed admission, generic bindings,
-  remote outcomes and catalog watches, independently of Net. `vasweft_rpc` owns
+  remote outcomes and optional catalog observation, independently of Net. `vasweft_rpc` owns
   native wire mapping and TCP sessions. Never require byte mailboxes for typed
-  local execution. Use application-owned bindings and `Remote` layers.
+  local execution. Use application-owned bindings and `Remote` layers. Select
+  `Catalog` independently; disabled observation rejects requests and zero
+  watchers avoids revision notification allocation. Shunt needs no `Catalog`.
 - `vasweft_topology` is optional observation, not authority. Shunt is optional
   Erlang interoperability. Keep the native and Shunt projections independent in
   lifetime; do not embed either in worker logic.
@@ -24,7 +26,10 @@ standard source and dependency implementations before writing abstractions.
 
 Keep application work and network I/O outside registry locks. Retain exact
 bindings under synchronization, release owned handles, bound admissions and
-join task scopes. Separate pre-admission rejection, completion and uncertainty;
+join task scopes. Cancellation releases admitted ownership, but is not rollback.
+Abandoned tickets retain correlation until reply or session closure. Select
+replacement policy independently; explicit cancellation does not restart.
+Separate pre-admission rejection, completion and uncertainty;
 never retry potentially completed mutations automatically. No promise of native
 process-fatal trap isolation, authenticated native identity or exactly-once.
 
