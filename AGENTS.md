@@ -14,7 +14,10 @@ standard source and dependency implementations before writing abstractions.
   local execution. Use application-owned bindings and `Remote` layers. Select
   `Catalog` independently; disabled observation rejects requests and zero
   watchers avoids revision notification allocation. Shunt needs no `Catalog`.
-- `vasweft_topology` is optional observation, not authority. Shunt is optional
+- `vasweft_topology` is optional observation, not authority; generic locators,
+  owner-fenced attempts, journal and scoped drivers have no Net/Random/RPC
+  dependency. `vasweft_topology_rpc` selects native TCP observation and
+  retry policy. Native RPC must not import topology. Shunt is optional
   Erlang interoperability. Keep the native and Shunt projections independent in
   lifetime; do not embed either in worker logic.
 - `vendor/pulse` is the audited optional upstream snapshot. Preserve provenance

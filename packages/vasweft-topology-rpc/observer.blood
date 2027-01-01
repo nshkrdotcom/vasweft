@@ -1,0 +1,87 @@
+namespace vasweft_topology_rpc
+
+/// One owned observation loop per configured slot. Address changes wake and
+/// cancel the old slot's scope, which joins its reader and writer before
+/// dialing again. The reducer's epoch fence also excludes delayed results.
+@derive(Copy)
+pub struct ObserveLimits {
+    pub connect_ms: i64 = 2000,
+    pub watch_ms: u32 = 1000,
+    pub budget_ms: i64 = 3000,
+    pub min_retry_ms: u64 = 100,
+    pub max_retry_ms: u64 = 3000
+}
+priv fn valid(l: ObserveLimits) -> bool {
+    l.connect_ms > 0 && l.connect_ms <= 30000 && l.watch_ms > 0 && l.watch_ms <= vasweft_service.MAX_WATCH_MS &&
+    l.budget_ms > l.watch_ms.to_i64() && l.budget_ms <= 30000 && l.min_retry_ms > 0 && l.min_retry_ms <= l.max_retry_ms && l.max_retry_ms <= 60000
+}
+priv fn report(t: vasweft_topology.Topology<std.sys.SocketAddr>, slot: u64, epoch: u64, health: vasweft_topology.Health) -> bool {
+    let .Some(probe) = t.issue(slot, epoch) else { return false }
+    t.apply(probe, health)
+    true
+}
+/// A successful connection retains its own watch revision. Reconnection must
+/// obtain a full catalog before comparing revisions; a reboot may reset them.
+priv fn watch_session(t: vasweft_topology.Topology<std.sys.SocketAddr>, slot: u64, epoch: u64, session: vasweft_rpc.client.Session, limits: ObserveLimits) -> bool {
+    let .Some(initial) = session.catalog(limits.budget_ms) else {
+        let _ = report(t, slot, epoch, .NoCatalog)
+        return false
+    }
+    if !report(t, slot, epoch, .Observed(vasweft_topology.Catalog { owner: session.remote.clone(), snapshot: initial.clone() })) { return false }
+    let revision = initial.revision
+    while !std.tasks.scope_cancelled() {
+        let .Some(probe) = t.issue(slot, epoch) else { return true }
+        match session.watch(revision, limits.watch_ms, limits.budget_ms) {
+            .Changed(snapshot) => {
+                revision = snapshot.revision
+                t.apply(probe, .Observed(vasweft_topology.Catalog { owner: session.remote.clone(), snapshot }))
+            },
+            .Unchanged(_) => {},
+            .Busy => {
+                // Watch saturation is not application admission failure.
+                // Yield this connection to another observer before retrying.
+                t.apply(probe, .NoCatalog)
+                return true
+            },
+            .Invalid => {
+                t.apply(probe, .NoCatalog)
+                return true
+            }
+        }
+    }
+    true
+}
+
+priv fn connect_and_watch(t: vasweft_topology.Topology<std.sys.SocketAddr>, slot: u64, view: vasweft_topology.View<std.sys.SocketAddr>, local: vasweft_identity.reference.Identity, limits: ObserveLimits) -> bool needs { std.tasks.Tasks, std.sys.Net } {
+    let session = match move connect_peer(view.peer, local, limits.connect_ms) {
+        .Ok(s) => move s,
+        .Err(health) => { let _ = report(t, slot, view.epoch, health); return false }
+    }
+    vasweft_rpc.client.Session.with_running(move session) { running => watch_session(t, slot, view.epoch, running, limits) }
+}
+/// Deterministic, bounded backoff. This is observer policy, not a scheduler.
+/// The per-node incarnation and attempt ordinal desynchronize retrying peers.
+priv fn retry(t: vasweft_topology.Topology<std.sys.SocketAddr>, slot: u64, view: vasweft_topology.View<std.sys.SocketAddr>, local: vasweft_identity.reference.Identity, limits: ObserveLimits) needs { std.tasks.Tasks, std.sys.Net } {
+    let delay = limits.min_retry_ms
+    let attempt = 0u64
+    while !std.tasks.scope_cancelled() {
+        if connect_and_watch(t, slot, view, local, limits) { delay = limits.min_retry_ms }
+        let slack = limits.max_retry_ms - delay
+        let spread = std.num.min(delay / 4, slack)
+        let jitter = (local.incarnation.low % 65521 + view.epoch % 65521 + slot * 37 + attempt % 65521) % (spread + 1)
+        let slept: Option<()> = try std.tasks.sleep(std.time.millis((delay + jitter).to_i64()))
+        if slept.is_none() { return }
+        if delay < limits.max_retry_ms { delay = std.num.min(limits.max_retry_ms, delay * 2) }
+        attempt = (attempt + 1) % 65521
+    }
+}
+/// Select native TCP for continuous observation; the topology itself does not
+/// require this transport. The caller owns both the topology and this scope.
+pub fn run(t: vasweft_topology.Topology<std.sys.SocketAddr>, local: vasweft_identity.reference.Identity, limits: ObserveLimits = ObserveLimits {}) needs { std.tasks.Tasks, std.sys.Net } fails { vasweft_topology.Error } {
+    if !valid(limits) { fail vasweft_topology.Error.Configuration }
+    t.with_driver { driver =>
+        std.tasks.for_n_unordered(driver.capacity, driver.capacity, |i| {
+            let _ = t.drive_slot(driver, i, { current, slot, view => retry(current, slot, view, local, limits) })
+        })
+    }?
+}

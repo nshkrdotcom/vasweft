@@ -18,14 +18,14 @@ priv fn show(event: vasweft_topology.Event) needs { std.sys.Stdio } fails { std.
 pub fn watch(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.os.Errno, std.sys.IoError, vasweft_topology.Error } {
     let .Some(peers) = cluster_example.discovery.peers(args, 2) else { return 2 }
     if peers.is_empty() || !vasweft_identity.reference.valid_name(args[1]) { return 2 }
-    let t = vasweft_topology.topology(peers.len())?
+    let t = vasweft_topology.topology<std.sys.SocketAddr>(peers.len())?
     defer vasweft_topology.Topology.close(move t)
     let (sub, _) = t.subscribe()
     defer vasweft_topology.Subscription.close(move sub)
     for peer in peers { t.configure(peer)? }
     let local = vasweft_identity.reference.Identity { name: args[1].clone(), incarnation: vasweft_service.fresh_incarnation()? }
     scope {
-        let observer = fork { t.run(local)? }
+        let observer = fork { vasweft_topology_rpc.run(t, local)? }
         defer std.tasks.Task.cancel(move observer)
         std.sys.Stdio.write_out("watch-ready\n")?
         while !std.tasks.scope_cancelled() {

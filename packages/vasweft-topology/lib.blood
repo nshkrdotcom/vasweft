@@ -5,31 +5,31 @@ namespace vasweft_topology
 /// snapshot. The producer never waits for subscribers or allocates per event
 /// per subscriber. Only concurrently waiting cursors consume waiter permits.
 pub const MAX_HISTORY: u64 = 4096
-priv linear struct SharedState {
-    state: State,
+priv linear struct SharedState<A> {
+    state: State<A>,
     journal: Vec<Event>,
     next: u64 = 0,
     exhausted: bool = false,
     changed: std.sync.Shared<std.sync.WaitFlag>
 }
-priv linear struct Control { changed: std.sync.Channel<u64> }
-pub struct Topology {
+priv linear struct Control { changed: std.sync.Channel<u64>, driving: bool = false }
+pub struct Topology<A> {
     priv id: u64,
     priv capacity: u64,
     priv history: u64,
-    priv shared: std.sync.Mutex<SharedState>,
+    priv shared: std.sync.Mutex<SharedState<A>>,
     priv controls: std.sync.Mutex<Vec<Control>>,
     priv wait_permits: std.sync.Semaphore,
     priv driver: std.sync.Semaphore
 }
-pub fn topology(capacity: u64 = MAX_PEERS, history: u64 = 1024, waiting: u64 = 32) -> Topology fails { Error } {
+pub fn topology<A: std.Clone + std.Eq + std.Portable + std.Storable>(capacity: u64 = MAX_PEERS, history: u64 = 1024, waiting: u64 = 32) -> Topology<A> fails { Error } {
     if history == 0 || history > MAX_HISTORY || waiting == 0 || waiting > 64 { fail .Configuration }
-    let initial = state(capacity)?
+    let initial = state<A>(capacity)?
     let controls = Vec.new<Control>()
     for _ in 0..capacity { controls.push(Control { changed: std.sync.Channel.new<u64>(1) }) }
-    Topology { id: std.sync.next_unique_id(), capacity, history, shared: std.sync.Mutex.new(SharedState { state: initial, journal: Vec.new<Event>(), changed: std.sync.Shared.new(std.sync.WaitFlag.new()) }), controls: std.sync.Mutex.new(move controls), wait_permits: std.sync.Semaphore.new(waiting), driver: std.sync.Semaphore.new(1) }
+    Topology<A> { id: std.sync.next_unique_id(), capacity, history, shared: std.sync.Mutex.new(SharedState<A> { state: initial, journal: Vec.new<Event>(), changed: std.sync.Shared.new(std.sync.WaitFlag.new()) }), controls: std.sync.Mutex.new(move controls), wait_permits: std.sync.Semaphore.new(waiting), driver: std.sync.Semaphore.new(1) }
 }
-priv fn append(mut shared: SharedState, events: Vec<Event>, history: u64) -> Option<std.sync.Shared<std.sync.WaitFlag>> {
+priv fn append<A: std.Clone + std.Eq + std.Portable + std.Storable>(mut shared: SharedState<A>, events: Vec<Event>, history: u64) -> Option<std.sync.Shared<std.sync.WaitFlag>> {
     if events.is_empty() { return .None }
     for event in events {
         if shared.next == std.u64.MAX { shared.exhausted = true; break }
@@ -45,7 +45,7 @@ priv fn notify(move changed: Option<std.sync.Shared<std.sync.WaitFlag>>) {
         std.sync.Shared.release_with(move flag, std.sync.WaitFlag.close)
     }
 }
-pub fn Topology.configure(t: Topology, peer: vasweft_rpc.client.Peer) fails { Error } {
+pub fn Topology.configure<A: std.Clone + std.Eq + std.Portable + std.Storable>(t: Topology<A>, peer: Peer<A>) fails { Error } {
     let (slot, changed, wake) = t.shared.with { mut shared =>
         let (slot, events) = shared.state.configure(peer)?
         let changed = !events.is_empty()
@@ -54,7 +54,7 @@ pub fn Topology.configure(t: Topology, peer: vasweft_rpc.client.Peer) fails { Er
     if changed { t.controls.with { mut c => let _ = c[slot].changed.try_send(1) } }
     notify(move wake)
 }
-pub fn Topology.remove(t: Topology, name: str) -> bool {
+pub fn Topology.remove<A: std.Clone + std.Eq + std.Portable + std.Storable>(t: Topology<A>, name: str) -> bool {
     let (slot, wake): (Option<u64>, Option<std.sync.Shared<std.sync.WaitFlag>>) = t.shared.with { mut shared =>
         let result = shared.state.remove(name)
         if result is .Some((slot, events)) { (.Some(slot), append(mut shared, events, t.history)) }
@@ -64,28 +64,35 @@ pub fn Topology.remove(t: Topology, name: str) -> bool {
     notify(move wake)
     slot.is_some()
 }
-pub fn Topology.snapshot(t: Topology) -> Vec<View> { t.shared.with { mut shared => shared.state.views() } }
-pub fn Topology.candidates(t: Topology, service: str) -> Vec<vasweft_rpc.discovery.Route> { candidates(t.snapshot(), service) }
-pub fn Topology.unique(t: Topology, service: str) -> vasweft_rpc.discovery.Selection { unique(t.snapshot(), service) }
-priv fn at(t: Topology, slot: u64) -> Option<View> { t.shared.with { mut shared => shared.state.at(slot) } }
-priv fn issue(t: Topology, slot: u64, epoch: u64) -> Option<Probe> { t.shared.with { mut shared => shared.state.issue(slot, epoch) } }
-priv fn apply(t: Topology, probe: Probe, health: vasweft_rpc.discovery.Health) {
+pub fn Topology.snapshot<A: std.Clone + std.Eq + std.Portable + std.Storable>(t: Topology<A>) -> Vec<View<A>> { t.shared.with { mut shared => shared.state.views() } }
+pub fn Topology.candidates<A: std.Clone + std.Eq + std.Portable + std.Storable>(t: Topology<A>, service: str) -> Vec<Route<A>> { candidates(t.snapshot(), service) }
+pub fn Topology.unique<A: std.Clone + std.Eq + std.Portable + std.Storable>(t: Topology<A>, service: str) -> Selection<A> { unique(t.snapshot(), service) }
+pub fn Topology.at<A: std.Clone + std.Eq + std.Portable + std.Storable>(t: Topology<A>, slot: u64) -> Option<View<A>> { t.shared.with { mut shared => shared.state.at(slot) } }
+pub fn Topology.issue<A: std.Clone + std.Eq + std.Portable + std.Storable>(t: Topology<A>, slot: u64, epoch: u64) -> Option<Attempt<A>> {
+    let .Some(probe) = t.shared.with { mut shared => shared.state.issue(slot, epoch) } else { return .None }
+    .Some(Attempt<A> { owner: t.id, probe })
+}
+pub fn Topology.apply<A: std.Clone + std.Eq + std.Portable + std.Storable>(t: Topology<A>, attempt: Attempt<A>, health: Health) {
+    if attempt.owner != t.id { return }
     let wake = t.shared.with { mut shared =>
-        let events = shared.state.apply(probe, health)
+        let events = shared.state.apply(attempt.probe, health)
         append(mut shared, events, t.history)
     }
     notify(move wake)
 }
 
+/// Exact observation attempt scoped to its originating topology.
+@sealed pub struct Attempt<A> { priv owner: u64, priv probe: Probe<A> }
+
 @sealed pub linear struct Subscription { priv owner: u64, priv cursor: u64 }
-pub enum Delivery { Events(Vec<Event>), ObservationGap(Vec<View>), Idle, Busy, Closed }
+pub enum Delivery<A> { Events(Vec<Event>), ObservationGap(Vec<View<A>>), Idle, Busy, Closed }
 /// Initial snapshot and cursor are taken atomically. The snapshot is the
 /// subscriber's baseline; every later event is either visible or a gap.
-pub fn Topology.subscribe(t: Topology) -> (Subscription, Vec<View>) {
+pub fn Topology.subscribe<A: std.Clone + std.Eq + std.Portable + std.Storable>(t: Topology<A>) -> (Subscription, Vec<View<A>>) {
     t.shared.with { mut shared => (Subscription { owner: t.id, cursor: shared.next }, shared.state.views()) }
 }
 pub fn Subscription.close(move s: Subscription) { let Subscription { owner: _, cursor: _ } = move s }
-priv fn read(mut s: Subscription, shared: SharedState, history: u64) -> Delivery {
+priv fn read<A: std.Clone + std.Eq + std.Portable + std.Storable>(mut s: Subscription, shared: SharedState<A>, history: u64) -> Delivery<A> {
     if shared.exhausted { return .Closed }
     if s.cursor < shared.next - shared.journal.len() {
         s.cursor = shared.next
@@ -99,14 +106,14 @@ priv fn read(mut s: Subscription, shared: SharedState, history: u64) -> Delivery
     }
     .Events(events)
 }
-pub fn Subscription.poll(mut s: Subscription, t: Topology) -> Delivery {
+pub fn Subscription.poll<A: std.Clone + std.Eq + std.Portable + std.Storable>(mut s: Subscription, t: Topology<A>) -> Delivery<A> {
     if s.owner != t.id { return .Closed }
     t.shared.with { mut shared => read(mut s, shared, t.history) }
 }
 /// Bounded wait sharing the current revision flag. A mutation rotates the flag
 /// under the same lock as the journal update and signals outside it.
 /// Overflow cannot lose a gap marker: the cursor detects a gap on every read.
-pub fn Subscription.next(mut s: Subscription, t: Topology, wait_ms: u32) -> Delivery {
+pub fn Subscription.next<A: std.Clone + std.Eq + std.Portable + std.Storable>(mut s: Subscription, t: Topology<A>, wait_ms: u32) -> Delivery<A> {
     if s.owner != t.id || wait_ms > 60000 { return .Closed }
     let initial = s.poll(t)
     if !(initial is .Idle) || wait_ms == 0 { return initial }
@@ -121,9 +128,9 @@ pub fn Subscription.next(mut s: Subscription, t: Topology, wait_ms: u32) -> Deli
     s.poll(t)
 }
 /// The owning scope must join the observer and subscription waiters first.
-pub fn Topology.close(move t: Topology) {
+pub fn Topology.close<A: std.Clone + std.Eq + std.Portable + std.Storable>(move t: Topology<A>) {
     let Topology { id: _, capacity: _, history: _, shared, controls, wait_permits: _, driver: _ } = move t
     let SharedState { state: _, journal: _, next: _, exhausted: _, changed } = std.sync.Mutex.into_inner(move shared)
     notify(.Some(move changed))
-    std.Vec.drain_with(std.sync.Mutex.into_inner(move controls), |move c| { let Control { changed } = move c; changed.close(); std.sync.Channel.release(move changed) })
+    std.Vec.drain_with(std.sync.Mutex.into_inner(move controls), |move c| { let Control { changed, driving: _ } = move c; changed.close(); std.sync.Channel.release(move changed) })
 }

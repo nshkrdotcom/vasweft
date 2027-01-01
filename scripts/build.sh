@@ -38,19 +38,18 @@ printf 'PASS pooled-worker: %s\n' "$pooled"
 # Demonstrate real package selection in a fresh independent workspace.
 consumer=$(mktemp -d)
 trap 'rm -rf -- "$consumer"' EXIT
-mkdir "$consumer/dispatch"
-cp -a examples/dispatch/. "$consumer/dispatch/"
-mkdir "$consumer/dispatch/deps"
-cp -a vendor/pulse packages/vasweft-execution "$consumer/dispatch/deps/"
-(cd "$consumer/dispatch" && "$BLOOD_ABS" check && "$BLOOD_ABS" build dispatch.main -o dispatch)
-independent=$(timeout 15s "$consumer/dispatch/dispatch")
-[[ "$independent" == 'independent dispatch: typed jobs; selected fresh replacement' ]]
-printf 'PASS independent consumer: %s\n' "$independent"
-mkdir "$consumer/bindings"
-cp -a examples/bindings/. "$consumer/bindings/"
-mkdir "$consumer/bindings/deps"
-cp -a packages/vasweft-identity packages/vasweft-service "$consumer/bindings/deps/"
-(cd "$consumer/bindings" && "$BLOOD_ABS" check && "$BLOOD_ABS" build bindings.main -o bindings)
-bindings=$(timeout 15s "$consumer/bindings/bindings")
-[[ "$bindings" == 'independent bindings: typed admission; scoped retirement; sibling retained' ]]
-printf 'PASS independent bindings: %s\n' "$bindings"
+check_consumer() {
+    local name=$1 expected=$2
+    shift 2
+    local root="$consumer/$name" output
+    mkdir -p "$root/deps"
+    cp -a "examples/$name/." "$root/"
+    cp -a "$@" "$root/deps/"
+    (cd "$root" && "$BLOOD_ABS" check && "$BLOOD_ABS" build "$name.main" -o "$name")
+    output=$(timeout 15s "$root/$name")
+    [[ "$output" == "$expected" ]]
+    printf 'PASS independent %s: %s\n' "$name" "$output"
+}
+check_consumer dispatch 'independent dispatch: typed jobs; selected fresh replacement' vendor/pulse packages/vasweft-execution
+check_consumer bindings 'independent bindings: typed admission; scoped retirement; sibling retained' packages/vasweft-identity packages/vasweft-service
+check_consumer observation 'independent observation: local catalogs; retarget; delayed result fenced' packages/vasweft-identity packages/vasweft-topology

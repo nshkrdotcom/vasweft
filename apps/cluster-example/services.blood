@@ -12,13 +12,13 @@ priv fn analyze(payload: [u8]) -> vasweft_service.Outcome {
 
 /// Resolve by logical service name, then call the exact incarnation. This is
 /// ordinary client API use from a handler, not a special server-side shortcut.
-priv fn remote(local: vasweft_identity.reference.Identity, peer: vasweft_rpc.client.Peer, service: str, payload: [u8]) -> vasweft_service.Outcome needs { std.sys.Net, std.tasks.Tasks } {
-    vasweft_rpc.client.invoke_named(peer, local, service, payload, 3000)
+priv fn remote(local: vasweft_identity.reference.Identity, peer: vasweft_topology.Peer<std.sys.SocketAddr>, service: str, payload: [u8]) -> vasweft_service.Outcome needs { std.sys.Net, std.tasks.Tasks } {
+    vasweft_rpc.client.invoke_named(vasweft_topology_rpc.native_peer(peer), local, service, payload, 3000)
 }
 
 /// The handler selects independent execution policies. The runtime has no
 /// dependency on these names, payloads, state or application topology.
-pub layer Services(move local: vasweft_identity.reference.Identity, move peers: Vec<vasweft_rpc.client.Peer>, topology: vasweft_topology.Topology): worker_projection.DirectHandler needs { std.sys.Net, std.tasks.Tasks, std.sys.Stdio } {
+pub layer Services(move local: vasweft_identity.reference.Identity, move peers: Vec<vasweft_topology.Peer<std.sys.SocketAddr>>, topology: vasweft_topology.Topology<std.sys.SocketAddr>): worker_projection.DirectHandler needs { std.sys.Net, std.tasks.Tasks, std.sys.Stdio } {
     fn handle(name: str, _generation: u64, payload: [u8]) -> vasweft_service.Outcome {
         if name == "echo" {
             let out = std.bytes.Bytes.new()

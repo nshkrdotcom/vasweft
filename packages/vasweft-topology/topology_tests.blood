@@ -1,15 +1,15 @@
 namespace vasweft_topology
 
-priv fn peer(port: u16) -> vasweft_rpc.client.Peer { vasweft_rpc.client.Peer { name: "worker", address: std.sys.SocketAddr.localhost(port) } }
-priv fn observation(inc: u64, revision: u64, generation: u64) -> vasweft_rpc.discovery.Health {
+priv fn peer(port: u64) -> Peer<u64> { Peer<u64> { name: "worker", locator: port } }
+priv fn observation(inc: u64, revision: u64, generation: u64) -> Health {
     let entries = Vec.new<vasweft_identity.endpoint.Entry>()
     if generation != 0 { entries.push(vasweft_identity.endpoint.Entry { name: "work", generation }) }
-    .Observed(vasweft_rpc.discovery.Catalog { owner: vasweft_identity.reference.Identity { name: "worker", incarnation: vasweft_identity.reference.Incarnation { high: 1, low: inc } }, snapshot: vasweft_identity.endpoint.Snapshot { revision, entries } })
+    .Observed(Catalog { owner: vasweft_identity.reference.Identity { name: "worker", incarnation: vasweft_identity.reference.Incarnation { high: 1, low: inc } }, snapshot: vasweft_identity.endpoint.Snapshot { revision, entries } })
 }
 
 @tag("topology_property")
 test "stamped topology rejects reordered observations and keeps uncertainty separate" (seed: u64, mut tape: std.Tape) {
-    let s = state(2)?
+    let s = state<u64>(2)?
     let (slot, _) = s.configure(peer(1001))?
     let .Some(view) = s.at(slot) else { assert false; return }
     let epoch = view.epoch
@@ -70,7 +70,7 @@ test "stamped topology rejects reordered observations and keeps uncertainty sepa
 
 @tag("topology_property")
 test "bounded journal never hides a gap and returns a coherent resync baseline" {
-    let t = topology(2, 2)?
+    let t = topology<u64>(2, 2)?
     defer Topology.close(move t)
     let (sub, baseline) = t.subscribe()
     defer Subscription.close(move sub)
@@ -80,11 +80,87 @@ test "bounded journal never hides a gap and returns a coherent resync baseline" 
     t.configure(peer(1003))?
     let gap = sub.poll(t)
     assert gap is .ObservationGap(_)
-    if gap is .ObservationGap(views) { assert views.len() == 1 && views[0].peer.address.port() == 1003 }
+    if gap is .ObservationGap(views) { assert views.len() == 1 && views[0].peer.locator == 1003 }
     assert sub.poll(t) is .Idle
     assert t.remove("worker")
     let next = sub.poll(t)
     assert next is .Events(_)
     if next is .Events(events) { assert events.len() == 1 && events[0].kind == .PeerRemoved }
     assert sub.poll(t) is .Idle
+}
+
+@tag("topology_property")
+test "observation attempts cannot cross topology owners" {
+    let a = topology<u64>(1, 8)?
+    defer Topology.close(move a)
+    let b = topology<u64>(1, 8)?
+    defer Topology.close(move b)
+    a.configure(peer(7))?
+    b.configure(peer(7))?
+    let .Some(va) = a.at(0) else { assert false; return }
+    let .Some(vb) = b.at(0) else { assert false; return }
+    let .Some(foreign) = a.issue(0, va.epoch) else { assert false; return }
+    let .Some(own) = b.issue(0, vb.epoch) else { assert false; return }
+    b.apply(foreign, observation(1, 1, 1))
+    assert b.candidates("work").is_empty() && b.unique("work") is .Incomplete
+    b.apply(own, observation(2, 1, 1))
+    assert b.candidates("work").len() == 1
+    assert b.candidates("work")[0].endpoint.node.incarnation.low == 2
+    assert a.candidates("work").is_empty()
+}
+
+test "one-shot selection does not trust a catalog for a different logical peer" {
+    let wrong = Observation<u64> { peer: Peer<u64> { name: "other", locator: 1 }, health: observation(1, 1, 1) }
+    let right = Observation<u64> { peer: peer(7), health: observation(1, 1, 1) }
+    assert routes([wrong.clone()], "work").is_empty()
+    assert select_unique([right.clone(), wrong], "work") is .Incomplete
+    assert select_unique([right], "work") is .Unique(_)
+}
+
+priv fn gated_retarget() -> bool needs { std.tasks.Tasks } fails { Error } {
+    let t = topology<u64>(1, 16)?
+    defer Topology.close(move t)
+    let entered = std.sync.Channel.new<u64>(2)
+    defer { entered.close(); std.sync.Channel.release(move entered) }
+    let retired = std.sync.Channel.new<u64>(2)
+    defer { retired.close(); std.sync.Channel.release(move retired) }
+    let hold = std.sync.Channel.new<bool>(1)
+    defer { hold.close(); std.sync.Channel.release(move hold) }
+    t.configure(peer(7))?
+    scope {
+        let task = fork {
+            t.with_driver { driver =>
+                let _ = t.drive_slot(driver, 0, { current, slot, view =>
+                    let address = view.peer.locator
+                    defer { let _ = retired.try_send(address) }
+                    if current.issue(slot, view.epoch) is .Some(attempt) {
+                        current.apply(attempt, observation(address, 1, 1))
+                    }
+                    let _ = entered.try_send(address)
+                    let _ = try hold.recv()
+                })
+            }?
+        }
+        defer std.tasks.Task.cancel(move task)
+        if !(entered.recv_timeout(2000000000) is .Ok(7u64)) { return false }
+        // A second scope cannot take the driver until the first scope joins.
+        let duplicate: Option<bool> = try t.with_driver { _driver => true }
+        if duplicate.is_some() { return false }
+        t.configure(peer(8))?
+        if !(entered.recv_timeout(2000000000) is .Ok(8u64)) { return false }
+        // Retarget joins the old callback and its cleanup before the new entry.
+        if !(retired.try_recv() is .Ok(7u64)) { return false }
+        let .Unique(route) = t.unique("work") else { return false }
+        route.peer.locator == 8 && route.endpoint.node.incarnation.low == 8
+    }
+}
+@tag("topology_property")
+@timeout(ms: 10000)
+test "retarget joins an active observer before replacing its locator" {
+    provide { std.tasks.Tasks.Deterministic } { assert gated_retarget()? }
+}
+@tag("local_execution")
+@timeout(ms: 10000)
+test "native retarget joins an active observer before replacing its locator" {
+    provide { std.tasks.PoolTasks } { assert gated_retarget()? }
 }

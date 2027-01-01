@@ -1,0 +1,8 @@
+Package {
+    name: "observation", version: "0.1.0", entry: "observation.main",
+    caps: [.Scheduler, .Stdio],
+    deps: [
+        Dep { name: "vasweft_identity", source: .Path { path: "../deps/vasweft-identity" }, caps: [] },
+        Dep { name: "vasweft_topology", source: .Path { path: "../deps/vasweft-topology" }, caps: [.Scheduler] }
+    ]
+}

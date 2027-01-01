@@ -1,0 +1,69 @@
+namespace observation
+
+// An application-local locator, not a socket, node address or wire value.
+@derive(Copy, std.Eq)
+enum Source { Original, Replacement }
+fn peer(source: Source) -> vasweft_topology.Peer<Source> {
+    vasweft_topology.Peer<Source> { name: "instrument", locator: source }
+}
+fn catalog(registry: vasweft_identity.endpoint.Registry, incarnation: u64) -> vasweft_topology.Health {
+    .Observed(vasweft_topology.Catalog {
+        owner: vasweft_identity.reference.Identity { name: "instrument", incarnation: vasweft_identity.reference.Incarnation { high: 0, low: incarnation } },
+        snapshot: registry.snapshot()
+    })
+}
+fn run() -> bool needs { std.tasks.Tasks } fails { vasweft_identity.endpoint.Error, vasweft_topology.Error } {
+    // These snapshots come from real named registries, independently owned.
+    let original = vasweft_identity.endpoint.registry(2)?
+    let generation = original.claim("measure")?
+    let replacement = vasweft_identity.endpoint.registry(2)?
+    let _ = replacement.claim("calibrate")?
+    let next = replacement.claim("measure")?
+    let t = vasweft_topology.topology<Source>(1, 16)?
+    defer vasweft_topology.Topology.close(move t)
+    let (sub, _) = t.subscribe()
+    defer vasweft_topology.Subscription.close(move sub)
+    t.configure(peer(.Original))?
+    let first = catalog(original, 1)
+    let second = catalog(replacement, 2)
+    scope {
+        let observer = fork {
+            t.with_driver { driver =>
+                // Finite observation: after a real catalog is submitted, wait
+                // for configuration change. There is no polling or networking.
+                let _ = t.drive_slot(driver, 0, { current, slot, view =>
+                    if current.issue(slot, view.epoch) is .Some(attempt) {
+                        let result = if view.peer.locator == .Original { first.clone() } else { second.clone() }
+                        current.apply(attempt, result)
+                    }
+                })
+            }?
+        }
+        defer std.tasks.Task.cancel(move observer)
+        if !t.await_initial(2000) { return false }
+        let .Unique(old) = t.unique("measure") else { return false }
+        if old.peer.locator != .Original || old.endpoint.generation != generation { return false }
+        let .Some(view) = t.at(0) else { return false }
+        let .Some(delayed) = t.issue(0, view.epoch) else { return false }
+        t.configure(peer(.Replacement))?
+        if !t.await_initial(2000) { return false }
+        // A delayed result from the retired locator cannot restore its route.
+        t.apply(delayed, first)
+        let .Unique(fresh) = t.unique("measure") else { return false }
+        if fresh.peer.locator != .Replacement || fresh.endpoint.generation != next || fresh.endpoint == old.endpoint { return false }
+        let .Events(events) = sub.poll(t) else { return false }
+        let retired = false
+        let changed = false
+        for event in events {
+            if event.kind == .EndpointInvalidated && event.endpoint == .Some(old.endpoint.clone()) { retired = true }
+            if event.kind == .IncarnationChanged { changed = true }
+        }
+        retired && changed && t.remove("instrument") && t.candidates("measure").is_empty()
+    }
+}
+pub fn main() -> u8 needs { std.sys.Stdio } fails { vasweft_identity.endpoint.Error, vasweft_topology.Error, std.sys.IoError } {
+    let ok = provide { std.tasks.PoolTasks } { run()? }
+    if !ok { return 1 }
+    std.sys.Stdio.write_out("independent observation: local catalogs; retarget; delayed result fenced\n")?
+    0
+}

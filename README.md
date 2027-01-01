@@ -30,7 +30,8 @@ networking, supervision or persistence is required for every application.
 | `vasweft` | Net | Bounded framing, byte cursor and sequential native protocol |
 | `vasweft_service` | Random, Scheduler | Owner incarnation generation, typed binding ownership, admission, remote outcomes and optional catalog observation; no Net |
 | `vasweft_rpc` | Net, Random, Scheduler | Native wire envelopes, TCP connection ownership, concurrent sessions and correlation |
-| `vasweft_topology` | Net, Random, Scheduler | Optional stamped observations, discovery, event journal and subscribers |
+| `vasweft_topology` | Scheduler | Typed locators, stamped observations, selection, event journal and scoped observation; no Net, Random or RPC |
+| `vasweft_topology_rpc` | Net, Random, Scheduler | Optional TCP observation adapter, explicit refresh and continuous watches |
 | `shunt` | Net, Random | EPMD, cookie authentication, ETF and supported Erlang distribution |
 | `shunt_runtime` | Net, Random, Scheduler | Optional Shunt projection of the same remote service |
 | `pulse` (vendored upstream) | Scheduler | Optional typed actors, bounded delivery and dedicated/pooled execution |
@@ -39,7 +40,7 @@ The local example uses only `typed_worker`, Pulse and `vasweft_execution`
 plus application Stdio. Direct execution does not import Pulse. Federated
 execution uses exactly the same `typed_worker` source as the local example.
 The pooled example selects the same typed worker and Pulse without the
-replacement-policy package. The topology example has no Shunt dependency.
+replacement-policy package. The topology example selects the optional TCP observation adapter and has no Shunt dependency.
 Shunt and the worker projection depend on the common service contract, not
 native RPC. Only the actual network adapters select transport.
 
@@ -133,6 +134,15 @@ The recipe also shows how to consume these libraries as revision-pinned
 Git subdirectory packages. The local Git fetch path has been exercised;
 remote repository access is still dependent on the consumer's credentials.
 
+[`examples/observation`](examples/observation/README.md) selects only identity
+and topology, with Scheduler and application Stdio. Local registry snapshots
+are observed through application-defined typed locators. A finite driver
+waits for retargeting; a stale or foreign observation cannot restore a route.
+Neither native RPC nor the service host is a dependency.
+[`examples/remote`](examples/remote/README.md) shows the direct TCP service
+consumed as four revision-pinned Git subdirectory packages, with no topology
+or actor dependency. The recipe reuses the existing service source.
+
 ### Federated typed worker
 
 With a disposable local cookie and an already running local EPMD:
@@ -165,7 +175,14 @@ incarnation, not automatic replacement or catalog observation. `tests/live_feder
 `host-managed NAME ADDRESS ledger,echo` selects bounded replacement with
 `vasweft_execution.supervise` and explicit replacement and retirement commands.
 The topology application enables the catalog service; `watch` and `discover`
-observe configured peers.
+select `vasweft_topology_rpc` to observe configured TCP peers.
+The same generic observation state, journal, selection and driver are usable
+with local or other application-defined locators. The adapter owns TCP
+connection classification, catalog watches and retry policy.
+`Topology.issue`/`apply` fence attempts to their originating owner,
+configuration epoch and issuance order. `with_driver` and `drive_slot` scope
+one driver and one active callback per slot; retarget cancels and joins before
+replacement. Finite callbacks wait for new configuration instead of polling.
 Topology is not a membership authority: unreachable is not retired; missing,
 ambiguous and incomplete observations remain distinct. Journal gaps require a
 new coherent baseline. The cluster tests establish real process lifetimes,

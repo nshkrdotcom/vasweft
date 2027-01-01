@@ -1,4 +1,4 @@
 Workspace {
-    members: ["packages/vasweft", "packages/vasweft-identity", "packages/vasweft-execution", "vendor/pulse", "packages/vasweft-service", "packages/vasweft-rpc", "packages/vasweft-topology", "packages/shunt", "packages/shunt-runtime", "apps/echo", "apps/peer", "apps/probe", "apps/cluster-example", "apps/native-call", "apps/federated-worker", "apps/worker-projection", "apps/stateless-service", "apps/local-worker", "apps/pooled-worker", "apps/typed-worker", "tests/native-fixture", "tests/shunt-fixture"],
+    members: ["packages/vasweft", "packages/vasweft-identity", "packages/vasweft-execution", "vendor/pulse", "packages/vasweft-service", "packages/vasweft-rpc", "packages/vasweft-topology", "packages/vasweft-topology-rpc", "packages/shunt", "packages/shunt-runtime", "apps/echo", "apps/peer", "apps/probe", "apps/cluster-example", "apps/native-call", "apps/federated-worker", "apps/worker-projection", "apps/stateless-service", "apps/local-worker", "apps/pooled-worker", "apps/typed-worker", "tests/native-fixture", "tests/shunt-fixture"],
     toolchain: "0.0.29"
 }

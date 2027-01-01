@@ -24,10 +24,10 @@ priv fn run_ledger(n: vasweft_service.Node<worker_projection.Binding>, ready: st
     }, { exit, _ => if exit is .ReplacementRequested { vasweft_execution.Decision.Restart } else { vasweft_execution.Decision.Stop } })
 }
 
-priv fn host(name: str, address: std.sys.SocketAddr, move peers: Vec<vasweft_rpc.client.Peer>, services: Vec<str>, managed: bool) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { vasweft_service.Error, vasweft_rpc.Error, vasweft_topology.Error, vasweft_identity.endpoint.Error, std.os.Errno, std.sys.IoError } {
+priv fn host(name: str, address: std.sys.SocketAddr, move peers: Vec<vasweft_topology.Peer<std.sys.SocketAddr>>, services: Vec<str>, managed: bool) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { vasweft_service.Error, vasweft_rpc.Error, vasweft_topology.Error, vasweft_identity.endpoint.Error, std.os.Errno, std.sys.IoError } {
     let n = vasweft_service.node<worker_projection.Binding>(name, 32)?
     defer vasweft_service.Node.close(move n)
-    let topology = vasweft_topology.topology(vasweft_topology.MAX_PEERS)?
+    let topology = vasweft_topology.topology<std.sys.SocketAddr>(vasweft_topology.MAX_PEERS)?
     defer vasweft_topology.Topology.close(move topology)
     for peer in peers { topology.configure(peer)? }
     let has_peers = !peers.is_empty()
@@ -47,7 +47,7 @@ priv fn host(name: str, address: std.sys.SocketAddr, move peers: Vec<vasweft_rpc
     serve_host(n, topology, listener, port, move peers, has_peers, has_ledger, managed)?
 }
 
-priv fn serve_host(n: vasweft_service.Node<worker_projection.Binding>, topology: vasweft_topology.Topology, listener: std.os.Fd, port: u16, move peers: Vec<vasweft_rpc.client.Peer>, has_peers: bool, has_ledger: bool, managed: bool) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { vasweft_service.Error, vasweft_rpc.Error, std.sys.IoError } {
+priv fn serve_host(n: vasweft_service.Node<worker_projection.Binding>, topology: vasweft_topology.Topology<std.sys.SocketAddr>, listener: std.os.Fd, port: u16, move peers: Vec<vasweft_topology.Peer<std.sys.SocketAddr>>, has_peers: bool, has_ledger: bool, managed: bool) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { vasweft_service.Error, vasweft_rpc.Error, std.sys.IoError } {
     let local = n.identity.clone()
     let ready = std.sync.Channel.new<bool>(1)
     defer { ready.close(); std.sync.Channel.release(move ready) }
@@ -59,7 +59,7 @@ priv fn serve_host(n: vasweft_service.Node<worker_projection.Binding>, topology:
                 let result = ready.recv_timeout(5000000000)
                 if !result.is_ok() || !(result is .Ok(true)) { fail vasweft_service.Error.Configuration }
             }
-            let observer = fork { if has_peers { topology.run(n.identity)? } }
+            let observer = fork { if has_peers { vasweft_topology_rpc.run(topology, n.identity)? } }
             defer std.tasks.Task.cancel(move observer)
             if has_peers { let _ = topology.await_initial(5000) }
             std.sys.Stdio.write_out("ready:$port\n")?

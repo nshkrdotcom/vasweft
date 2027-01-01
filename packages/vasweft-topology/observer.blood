@@ -1,108 +1,56 @@
 namespace vasweft_topology
 
-/// One owned observation loop per configured slot. Address changes wake and
-/// cancel the old slot's scope, which joins its reader and writer before
-/// dialing again. The reducer's epoch fence also excludes delayed results.
-@derive(Copy)
-pub struct ObserveLimits {
-    pub connect_ms: i64 = 2000,
-    pub watch_ms: u32 = 1000,
-    pub budget_ms: i64 = 3000,
-    pub min_retry_ms: u64 = 100,
-    pub max_retry_ms: u64 = 3000
-}
-priv fn valid(l: ObserveLimits) -> bool {
-    l.connect_ms > 0 && l.connect_ms <= 30000 && l.watch_ms > 0 && l.watch_ms <= vasweft_service.MAX_WATCH_MS &&
-    l.budget_ms > l.watch_ms.to_i64() && l.budget_ms <= 30000 && l.min_retry_ms > 0 && l.min_retry_ms <= l.max_retry_ms && l.max_retry_ms <= 60000
-}
-priv fn report(t: Topology, slot: u64, epoch: u64, health: vasweft_rpc.discovery.Health) -> bool {
-    let .Some(probe) = issue(t, slot, epoch) else { return false }
-    apply(t, probe, health)
-    true
-}
-/// A successful connection retains its own watch revision. Reconnection must
-/// obtain a full catalog before comparing revisions; a reboot may reset them.
-priv fn watch_session(t: Topology, slot: u64, epoch: u64, session: vasweft_rpc.client.Session, limits: ObserveLimits) -> bool {
-    let .Some(initial) = session.catalog(limits.budget_ms) else {
-        let _ = report(t, slot, epoch, .NoCatalog)
-        return false
+/// An observer may use any transport. Retarget cancels and joins the old
+/// slot scope before starting the next. A finite observation waits for a new
+/// configuration rather than spinning. False means the slot was not acquired.
+pub fn Topology.drive_slot<A: std.Clone + std.Eq + std.Portable + std.Storable>(t: Topology<A>, driver: Driver, slot: u64, drive: |Topology<A>, u64, View<A>| -> () from {}) -> bool needs { std.tasks.Tasks } {
+    if driver.owner != t.id || slot >= t.capacity { return false }
+    let receiver: Option<std.sync.Receiver<u64>> = t.controls.with { mut c =>
+        if c[slot].driving { return .None }
+        c[slot].driving = true
+        .Some(c[slot].changed.with_receiver(|r| { r.share() }))
     }
-    if !report(t, slot, epoch, .Observed(vasweft_rpc.discovery.Catalog { owner: session.remote.clone(), snapshot: initial.clone() })) { return false }
-    let revision = initial.revision
-    while !std.tasks.scope_cancelled() {
-        let .Some(probe) = issue(t, slot, epoch) else { return true }
-        match session.watch(revision, limits.watch_ms, limits.budget_ms) {
-            .Changed(snapshot) => {
-                revision = snapshot.revision
-                apply(t, probe, .Observed(vasweft_rpc.discovery.Catalog { owner: session.remote.clone(), snapshot }))
-            },
-            .Unchanged(_) => {},
-            .Busy => {
-                // Watch saturation is not application admission failure.
-                // Yield this connection to another observer before retrying.
-                apply(t, probe, .NoCatalog)
-                return true
-            },
-            .Invalid => {
-                apply(t, probe, .NoCatalog)
-                return true
-            }
-        }
+    let .Some(channel) = move receiver else { return false }
+    defer {
+        std.sync.Receiver.release(move channel)
+        t.controls.with { mut c => c[slot].driving = false }
     }
-    true
-}
-
-priv fn connect_and_watch(t: Topology, slot: u64, view: View, local: vasweft_identity.reference.Identity, limits: ObserveLimits) -> bool needs { std.tasks.Tasks, std.sys.Net } {
-    let session = vasweft_rpc.client.connect(view.peer.address, local, view.peer.name, limits.connect_ms) catch {
-        vasweft_rpc.Error.WrongPeer => { let _ = report(t, slot, view.epoch, .WrongIdentity); return false },
-        std.sys.IoError { .. } | std.tasks.Timeout { .. } | std.Malformed { .. } | vasweft.Error.Truncated | vasweft.Error.Oversize | vasweft.Error.Invalid | vasweft.Error.Closed | vasweft_rpc.Error.Configuration | vasweft_rpc.Error.Busy | vasweft_rpc.Error.Closed => { let _ = report(t, slot, view.epoch, .Unreachable); return false }
-    }
-    vasweft_rpc.client.Session.with_running(move session) { running => watch_session(t, slot, view.epoch, running, limits) }
-}
-/// Deterministic, bounded backoff. This is observer policy, not a scheduler.
-/// The per-node incarnation and attempt ordinal desynchronize retrying peers.
-priv fn retry(t: Topology, slot: u64, view: View, local: vasweft_identity.reference.Identity, limits: ObserveLimits) needs { std.tasks.Tasks, std.sys.Net } {
-    let delay = limits.min_retry_ms
-    let attempt = 0u64
-    while !std.tasks.scope_cancelled() {
-        if connect_and_watch(t, slot, view, local, limits) { delay = limits.min_retry_ms }
-        let slack = limits.max_retry_ms - delay
-        let spread = std.num.min(delay / 4, slack)
-        let jitter = (local.incarnation.low % 65521 + view.epoch % 65521 + slot * 37 + attempt % 65521) % (spread + 1)
-        let slept: Option<()> = try std.tasks.sleep(std.time.millis((delay + jitter).to_i64()))
-        if slept.is_none() { return }
-        if delay < limits.max_retry_ms { delay = std.num.min(limits.max_retry_ms, delay * 2) }
-        attempt = (attempt + 1) % 65521
-    }
-}
-priv fn slot_loop(t: Topology, slot: u64, local: vasweft_identity.reference.Identity, limits: ObserveLimits) needs { std.tasks.Tasks, std.sys.Net } {
-    let channel = t.controls.with { mut c => c[slot].changed.with_receiver(|r| { r.share() }) }
-    defer std.sync.Receiver.release(move channel)
     while !std.tasks.scope_cancelled() {
         // Coalesce configuration changes. A signal racing the next snapshot
         // may cause one harmless cancellation, but cannot lose a retarget.
         while channel.try_recv().is_ok() {}
-        if at(t, slot) is .Some(view) {
-            let active = race { { retry(t, slot, view, local, limits); true }, { let signal: Option<u64> = try channel.recv(); signal.is_some() } }
-            if !active { return }
+        if t.at(slot) is .Some(view) {
+            let active = race { { drive(t, slot, view); false }, { let signal: Option<u64> = try channel.recv(); signal.is_some() } }
+            if !active {
+                // A losing receive may already have consumed the retarget.
+                // Recheck the epoch before blocking after a finite callback.
+                if std.tasks.scope_cancelled() { return true }
+                let .Some(current) = t.at(slot) else { continue }
+                if current.epoch != view.epoch { continue }
+                let signal: Option<u64> = try channel.recv()
+                if signal.is_none() { return true }
+            }
         } else {
             let signal: Option<u64> = try channel.recv()
-            if signal.is_none() { return }
+            if signal.is_none() { return true }
         }
     }
+    true
 }
-/// Run once in an owning Blood scope. Configure/remove are safe while the
-/// driver runs. No background process, global registry or scheduler is added.
-pub fn Topology.run(t: Topology, local: vasweft_identity.reference.Identity, limits: ObserveLimits = ObserveLimits {}) needs { std.tasks.Tasks, std.sys.Net } fails { Error } {
-    if !valid(limits) { fail .Configuration }
+/// Non-escapable, borrowed ownership of a running driver. The actual tasks
+/// belong to the application scope. A second driver cannot enter concurrently.
+@sealed pub linear struct Driver { priv owner: u64, pub capacity: u64 }
+pub fn Topology.with_driver<A: std.Clone + std.Eq + std.Portable + std.Storable, T: ?Discard>(t: Topology<A>, body: Driver -> T from { body }) -> T fails { Error } {
     if !t.driver.try_acquire_one() { fail .Configuration }
     defer t.driver.release(1)
-    std.tasks.for_n_unordered(t.capacity, t.capacity, |i| { slot_loop(t, i, local, limits) })
+    let driver = Driver { owner: t.id, capacity: t.capacity }
+    defer { let Driver { owner: _, capacity: _ } = move driver }
+    body(driver)
 }
 
 /// Wait for every currently configured peer to produce an initial observation
 /// (not necessarily reachable). A startup timeout is not a membership change.
-priv fn await_observed(t: Topology) -> bool {
+priv fn await_observed<A: std.Clone + std.Eq + std.Portable + std.Storable>(t: Topology<A>) -> bool {
     let (subscription, _) = t.subscribe()
     defer Subscription.close(move subscription)
     while !std.tasks.scope_cancelled() {
@@ -113,7 +61,7 @@ priv fn await_observed(t: Topology) -> bool {
     }
     false
 }
-pub fn Topology.await_initial(t: Topology, budget_ms: i64) -> bool needs { std.tasks.Tasks } {
+pub fn Topology.await_initial<A: std.Clone + std.Eq + std.Portable + std.Storable>(t: Topology<A>, budget_ms: i64) -> bool needs { std.tasks.Tasks } {
     if budget_ms <= 0 || budget_ms > std.i64.MAX / 1000000 { return false }
     let result: Option<bool> = try { with_timeout(std.time.millis(budget_ms)) { await_observed(t) } }
     result ?? false

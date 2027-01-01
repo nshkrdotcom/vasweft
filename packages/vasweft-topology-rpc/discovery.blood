@@ -1,0 +1,50 @@
+namespace vasweft_topology_rpc
+
+/// Explicit seed topology, not membership consensus. Each observation is a
+/// bounded point-in-time view of a particular node incarnation. Unreachable
+/// does not mean dead, and a catalog is not an authority or an execution lease.
+@sealed pub struct Directory { priv peers: Vec<vasweft_topology.Peer<std.sys.SocketAddr>> }
+pub fn directory(peers: Vec<vasweft_topology.Peer<std.sys.SocketAddr>>) -> Directory fails { vasweft_topology.Error } {
+    if peers.len() == 0 || peers.len() > vasweft_topology.MAX_PEERS { fail .Configuration }
+    let names = Map.new<str, bool>()
+    for peer in peers {
+        if !vasweft_identity.reference.valid_name(peer.name) || peer.locator.port() == 0 || names.contains_str(peer.name) { fail .Configuration }
+        names.insert_str_view(peer.name, true)
+    }
+    Directory { peers: peers.clone() }
+}
+/// The explicit refresh and continuous observer classify the same connection
+/// failures identically. A failed connection conveys no proof of death.
+priv fn connect_peer(peer: vasweft_topology.Peer<std.sys.SocketAddr>, local: vasweft_identity.reference.Identity, budget_ms: i64) -> std.Result<vasweft_rpc.client.Session, vasweft_topology.Health> needs { std.sys.Net, std.tasks.Tasks } {
+    let session = vasweft_rpc.client.connect(peer.locator, local, peer.name, budget_ms) catch {
+        vasweft_rpc.Error.WrongPeer => { return .Err(.WrongIdentity) },
+        std.sys.IoError { .. } | std.tasks.Timeout { .. } | std.Malformed { .. } | vasweft.Error.Truncated | vasweft.Error.Oversize | vasweft.Error.Invalid | vasweft.Error.Closed | vasweft_rpc.Error.Configuration | vasweft_rpc.Error.Busy | vasweft_rpc.Error.Closed => { return .Err(.Unreachable) }
+    }
+    .Ok(move session)
+}
+pub fn observe(peer: vasweft_topology.Peer<std.sys.SocketAddr>, local: vasweft_identity.reference.Identity, budget_ms: i64) -> vasweft_topology.Observation<std.sys.SocketAddr> needs { std.sys.Net, std.tasks.Tasks } {
+    let session = match move connect_peer(peer, local, budget_ms) {
+        .Ok(s) => move s,
+        .Err(health) => { return vasweft_topology.Observation<std.sys.SocketAddr> { peer: peer.clone(), health } }
+    }
+    let health: vasweft_topology.Health = vasweft_rpc.client.Session.with_running(move session) { session =>
+        if session.catalog(budget_ms) is .Some(snapshot) {
+            .Observed(vasweft_topology.Catalog { owner: session.remote.clone(), snapshot })
+        } else { .NoCatalog }
+    }
+    vasweft_topology.Observation<std.sys.SocketAddr> { peer: peer.clone(), health }
+}
+
+/// Parallel observations use Blood tasks. No background probe scheduler,
+/// implicit retry, or cached reachable result survives this explicit refresh.
+pub fn Directory.refresh(d: Directory, local: vasweft_identity.reference.Identity, budget_ms: i64) -> Vec<vasweft_topology.Observation<std.sys.SocketAddr>> needs { std.sys.Net, std.tasks.Tasks } {
+    std.tasks.for_n_bounded(d.peers.len(), d.peers.len(), |i| { observe(d.peers[i], local, budget_ms) })
+}
+pub fn invoke(r: vasweft_topology.Route<std.sys.SocketAddr>, local: vasweft_identity.reference.Identity, payload: [u8], budget_ms: i64) -> vasweft_service.Outcome needs { std.sys.Net, std.tasks.Tasks } {
+    vasweft_rpc.client.invoke_exact(native_peer(r.peer), local, r.endpoint, payload, budget_ms)
+}
+
+/// Only the native projection translates a locator to a native TCP peer.
+pub fn native_peer(peer: vasweft_topology.Peer<std.sys.SocketAddr>) -> vasweft_rpc.client.Peer {
+    vasweft_rpc.client.Peer { name: peer.name.clone(), address: peer.locator }
+}

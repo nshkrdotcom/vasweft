@@ -1,4 +1,4 @@
 Package {
     name: "cluster_example", version: "0.1.0", entry: "cluster_example.main", caps: [.Net, .Random, .Scheduler, .Stdio, .Env],
-    deps: [Dep { name: "vasweft_execution", caps: [.Scheduler] }, Dep { name: "worker_projection", caps: [.Random, .Scheduler] }, Dep { name: "vasweft_rpc", caps: [.Net, .Random, .Scheduler] }, Dep { name: "vasweft_service", caps: [.Random, .Scheduler] }, Dep { name: "vasweft_topology", caps: [.Net, .Random, .Scheduler] }, Dep { name: "vasweft_identity", caps: [] }, Dep { name: "vasweft", caps: [.Net] }]
+    deps: [Dep { name: "vasweft_execution", caps: [.Scheduler] }, Dep { name: "worker_projection", caps: [.Random, .Scheduler] }, Dep { name: "vasweft_rpc", caps: [.Net, .Random, .Scheduler] }, Dep { name: "vasweft_service", caps: [.Random, .Scheduler] }, Dep { name: "vasweft_topology", caps: [.Scheduler] }, Dep { name: "vasweft_topology_rpc", caps: [.Net, .Random, .Scheduler] }, Dep { name: "vasweft_identity", caps: [] }, Dep { name: "vasweft", caps: [.Net] }]
 }
