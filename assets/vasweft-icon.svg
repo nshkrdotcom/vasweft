@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100">
+  <path fill="#ff1739" d="M50 8C50 8 18 42 18 62c0 17.7 14.3 32 32 32s32-14.3 32-32C82 42 50 8 50 8z"/>
+  <!-- Subtle weft pattern -->
+  <g stroke="#7a0c1c" stroke-width="1.2" fill="none" opacity="0.55">
+    <path d="M32 48h36M32 58h36M32 68h36"/>
+    <path d="M42 40v36M50 38v38M58 40v36"/>
+  </g>
+</svg>

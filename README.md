@@ -1,5 +1,7 @@
 # Vasweft 🩸
 
+<img src="assets/vasweft-icon.svg" alt="Vasweft blood-drop and weft mark" width="96" align="right">
+
 > A native Blood experiment in distributed runtime composition and Erlang interoperability.
 
 **Early pre-alpha.** Blood has no backward compatibility before 1.0, its
@@ -8,6 +10,9 @@ unaudited. Vasweft is experimental, loopback-only, and not for production.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Blood](https://img.shields.io/badge/written_in-Blood-ff1739?style=flat-square)](https://blood-lang.org)
+
+Built with [Blood](https://blood-lang.org). An unofficial community experiment,
+not affiliated with or endorsed by Anomaly. [Project artwork](assets/README.md).
 
 Vasweft explores how reusable, protocol-independent building blocks can serve
 both native Blood programs and existing Erlang/Elixir systems. Its first
@@ -45,9 +50,14 @@ stock OTP and native acceptance. Turn 014 passed 23 Blood tests, both 60-case
 wire runs, all three builds and live OTP/native acceptance including actual
 EPMD loss on both roles (one unused-service lint advisory). Turn 015 passed
 27 Blood tests, both 65-case wire runs, all three builds, zero lint and full
-live acceptance including broad ETF terms. The next increment extends the
-independent native peer to a bounded batch on one connection, with one total
-session deadline. Run the expanded native and live suites after changes.
+live acceptance including broad ETF terms. Turn 017 validated the independent
+native peer's bounded batch and total session deadline (29 Blood tests, 76
+wire tests twice, zero lint and full live acceptance). Turn 018 added exact-length
+frame receives for native replies and fixed-size Shunt handshake messages; all
+33 Blood tests and three builds passed, but one wire test assumed FIN rather
+than RST on refusal. The repaired candidate retains early rejection and adds
+coverage for an invalid status of the correct length. Run the expanded suites
+after changes.
 See the limitations below before experimenting.
 
 ## Build and test

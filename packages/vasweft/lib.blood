@@ -69,11 +69,28 @@ pub fn read_exact(fd: std.os.Fd, size: u64) -> std.bytes.Bytes needs { std.sys.N
     out
 }
 
-pub fn recv_frame(fd: std.os.Fd, width: Width) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError, Error } {
+priv fn frame_length(fd: std.os.Fd, width: Width) -> u64 needs { std.sys.Net } fails { std.sys.IoError, Error } {
     let n = match width {
         .Short => std.bytes.load_u16_be(read_exact(fd, 2)?.view_of(), 0).to_u64(),
         .Long => std.bytes.load_u32_be(read_exact(fd, 4)?.view_of(), 0).to_u64()
     }
+    if n > MAX_FRAME { fail .Oversize }
+    n
+}
+
+pub fn recv_frame(fd: std.os.Fd, width: Width) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError, Error } {
+    let n = frame_length(fd, width)?
+    read_exact(fd, n)?
+}
+
+/// For protocols with a known response length. Reject a mismatched header
+/// before allocating or reading the body. The caller must abandon the stream
+/// on failure, not attempt to resynchronize at the unread body.
+pub fn recv_frame_exact(fd: std.os.Fd, width: Width, size: u64) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError, Error } {
+    let limit = match width { .Short => 65535u64, .Long => MAX_FRAME }
+    if size > limit { fail .Oversize }
+    let n = frame_length(fd, width)?
+    if n != size { fail .Invalid }
     read_exact(fd, n)?
 }
 
@@ -118,7 +135,7 @@ pub fn exchange_native(fd: std.os.Fd, request: [u8]) needs { std.sys.Net } fails
     if request.len() > MAX_FRAME { fail .Oversize }
     let expected = native_reply(request)?
     send_frame(fd, .Long, request)?
-    let reply = recv_frame(fd, .Long)?
+    let reply = recv_frame_exact(fd, .Long, expected.len())?
     if std.tasks.scope_cancelled() { fail .Closed }
     if reply.view_of() != expected.view_of() { fail .Invalid }
 }
@@ -286,5 +303,62 @@ test "native exchange checks the complete reply and preserves ordered framing" {
         assert bad.is_none()
         let second = recv_frame(b, .Long)?
         assert second.view_of() == first.view_of()
+    }
+}
+
+test "exact frame rejects wrong length without consuming any body" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
+        std.sim.Env.seed(83)
+        let (a, b) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move a)
+        defer std.sys.Net.close_quiet(move b)
+        // Wrong short length, with only one byte of the advertised body.
+        std.sys.Net.send(a, [0u8, 3, 42])?
+        std.sys.Net.shutdown_write(a)?
+        let bad: Option<std.bytes.Bytes> = try recv_frame_exact(b, .Short, 2)
+        assert bad.is_none()
+        // Inspect only to prove early rejection; production callers close.
+        assert read_exact(b, 1)?.view_of() == [42u8]
+    }
+}
+
+test "exact frames preserve coalescing and allow zero length" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
+        std.sim.Env.seed(84)
+        let (a, b) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move a)
+        defer std.sys.Net.close_quiet(move b)
+        std.sys.Net.send(a, [0u8, 0, 0, 0, 0, 0, 0, 2, 9, 8, 0, 1, 7])?
+        assert recv_frame_exact(b, .Long, 0)?.len() == 0
+        assert recv_frame_exact(b, .Long, 2)?.view_of() == [9u8, 8]
+        assert recv_frame_exact(b, .Short, 1)?.view_of() == [7u8]
+    }
+}
+
+test "exact frame rejects impossible local size before reading header" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
+        std.sim.Env.seed(85)
+        let (a, b) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move a)
+        defer std.sys.Net.close_quiet(move b)
+        std.sys.Net.send(a, [0u8, 1, 42])?
+        std.sys.Net.shutdown_write(a)?
+        let too_long: Option<std.bytes.Bytes> = try recv_frame_exact(b, .Long, MAX_FRAME + 1)
+        let too_short: Option<std.bytes.Bytes> = try recv_frame_exact(b, .Short, 65536)
+        assert too_long.is_none() && too_short.is_none()
+        assert recv_frame_exact(b, .Short, 1)?.view_of() == [42u8]
+    }
+}
+
+test "exact frame still fails on a truncated matching body" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
+        std.sim.Env.seed(86)
+        let (a, b) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move a)
+        defer std.sys.Net.close_quiet(move b)
+        std.sys.Net.send(a, [0u8, 0, 0, 2, 9])?
+        std.sys.Net.shutdown_write(a)?
+        let bad: Option<std.bytes.Bytes> = try recv_frame_exact(b, .Long, 2)
+        assert bad.is_none()
     }
 }

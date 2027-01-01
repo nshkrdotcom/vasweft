@@ -11,6 +11,7 @@
   },
   "documentation": "https://github.com/nshkrdotcom/vasweft#readme",
   "license": "MIT",
+  "icon": "https://raw.githubusercontent.com/nshkrdotcom/vasweft/main/assets/vasweft-icon.png",
   "blood": {
     "testedVersions": ["0.0.29"],
     "notes": "Workspace pins Blood 0.0.29; other compiler versions are not established. Tested on Linux x86-64 (Ubuntu WSL2)."

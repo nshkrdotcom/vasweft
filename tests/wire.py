@@ -456,6 +456,22 @@ class Wire(EchoFixture):
             self.assertEqual(self.registration.recv(1), b"")
 
 
+class FixedHandshakeLength(EchoFixture):
+    # The 3s peer read timeout must not be mistaken for the 15s server
+    # handshake deadline. Keep the socket open and withhold the entire body.
+    HANDSHAKE_MS = "15000"
+
+    def test_wrong_challenge_reply_length_releases_name_before_body(self):
+        with self.new_socket() as sock:
+            self.send_name(sock)
+            self.assertEqual(recv_frame(sock, 2), b"sok")
+            self.assertEqual(recv_frame(sock, 2)[0:1], b"N")
+            sock.sendall(u16(22))
+            assert_socket_closed(self, sock)
+        with self.handshake() as replacement:
+            self.ping(replacement)
+
+
 class BudgetWire(EchoFixture):
     # A rejected term must close within the socket's 3s read timeout, not
     # simply be ignored until the normal receive deadline expires.
@@ -969,6 +985,25 @@ class Outbound(unittest.TestCase):
         self.assertEqual(sock.recv(1), b"")
         self.finish(False)
 
+    def test_status_length_rejected_before_body(self):
+        sock = self.accept_name(self.start_probe(budget=20000))
+        sock.sendall(u16(4))
+        assert_socket_closed(self, sock)
+        self.finish(False, timeout=4)
+        self.assert_listener_closed()
+
+    def test_ack_length_rejected_before_body(self):
+        sock = self.accept_name(self.start_probe(budget=20000))
+        self.challenge(sock)
+        reply = recv_frame(sock, 2)
+        self.assertEqual(len(reply), 21)
+        self.assertEqual(reply[0:1], b"r")
+        self.assertEqual(reply[5:], cookie_digest(self.cookie, self.challenge_value))
+        sock.sendall(u16(18))
+        assert_socket_closed(self, sock)
+        self.finish(False, timeout=4)
+        self.assert_listener_closed()
+
     def test_remote_bad_ack(self):
         sock = self.accept_name(self.start_probe())
         self.handshake(sock, bad_ack=True)
@@ -976,10 +1011,21 @@ class Outbound(unittest.TestCase):
         self.finish(False)
 
     def test_status_refused(self):
-        sock = self.accept_name(self.start_probe())
+        sock = self.accept_name(self.start_probe(budget=20000))
         sock.sendall(frame(b"snot_allowed", 2))
-        self.assertEqual(sock.recv(1), b"")
-        self.finish(False)
+        # Early length rejection can close with unread body bytes: Linux may
+        # send a reset instead of EOF. Neither data nor timeout is a pass.
+        assert_socket_closed(self, sock)
+        self.finish(False, timeout=4)
+        self.assert_listener_closed()
+
+    def test_status_wrong_payload_same_length(self):
+        sock = self.accept_name(self.start_probe(budget=20000))
+        # A matching length is necessary, not sufficient: only sok is accepted.
+        sock.sendall(frame(b"sno", 2))
+        assert_socket_closed(self, sock)
+        self.finish(False, timeout=4)
+        self.assert_listener_closed()
 
     def test_reply_wrong_payload(self):
         sock = self.accept_name(self.start_probe())
@@ -1124,6 +1170,17 @@ class NativePeer(unittest.TestCase):
         sock.sendall(frame(b"\x02native", 4))
         self.assertEqual(recv_frame(sock, 4), b"\x01native")
         sock.sendall(frame(b"\x02native!", 4))
+        assert_socket_closed(self, sock)
+        out, _ = proc.communicate(timeout=3)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(out.splitlines(), [b"pong: native"])
+
+    def test_native_client_rejects_wrong_reply_length_before_body(self):
+        proc, sock = self.client(count=3, budget=15000)
+        self.assertEqual(recv_frame(sock, 4), b"\x01native")
+        sock.sendall(frame(b"\x02native", 4))
+        self.assertEqual(recv_frame(sock, 4), b"\x01native")
+        sock.sendall(u32(8))  # expected 7; body deliberately withheld
         assert_socket_closed(self, sock)
         out, _ = proc.communicate(timeout=3)
         self.assertNotEqual(proc.returncode, 0)

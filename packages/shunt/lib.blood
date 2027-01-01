@@ -89,7 +89,7 @@ pub fn verify_ack(cookie: std.Redacted<str>, challenge: u32, ack: [u8]) fails { 
 pub fn initiate(fd: std.os.Fd, local: Identity, expected: str, cookie: std.Redacted<str>) -> Identity needs { std.sys.Net, std.sys.Random } fails { Error, vasweft.Error, std.sys.IoError, std.os.Errno, std.Malformed } {
     let name = name_packet(local)?
     vasweft.send_frame(fd, .Short, name.view_of())?
-    let status = vasweft.recv_frame(fd, .Short)?
+    let status = vasweft.recv_frame_exact(fd, .Short, 3)?
     if status.view_of() != [115u8, 111, 107] { fail .Rejected }
     let packet = vasweft.recv_frame(fd, .Short)?
     let ch = check_challenge(packet.view_of(), expected)?
@@ -97,7 +97,7 @@ pub fn initiate(fd: std.os.Fd, local: Identity, expected: str, cookie: std.Redac
     let ours = std.bytes.load_u32_be(random.view_of(), 0)
     let response = challenge_reply(cookie, ours, ch.value)
     vasweft.send_frame(fd, .Short, response.view_of())?
-    let ack = vasweft.recv_frame(fd, .Short)?
+    let ack = vasweft.recv_frame_exact(fd, .Short, 17)?
     verify_ack(cookie, ours, ack.view_of())?
     ch.peer
 }
@@ -137,7 +137,7 @@ pub fn finish_handshake(fd: std.os.Fd, local: Identity, cookie: std.Redacted<str
     vasweft.send_frame(fd, .Short, [115u8, 111, 107])?
     let ch = challenge_packet(local, challenge)?
     vasweft.send_frame(fd, .Short, ch.view_of())?
-    let reply = vasweft.recv_frame(fd, .Short)?
+    let reply = vasweft.recv_frame_exact(fd, .Short, 21)?
     let ack = acknowledge(cookie, challenge, reply.view_of())?
     vasweft.send_frame(fd, .Short, ack.view_of())?
 }
