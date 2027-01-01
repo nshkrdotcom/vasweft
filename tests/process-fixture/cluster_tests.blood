@@ -204,3 +204,39 @@ test "native only federation needs no Shunt configuration and joins owner stop" 
         assert std.text.contains(result, "shunt-stopped\nnative-stopped\nstopped\n")
     }
 }
+
+@tag("cluster_socket")
+@timeout(ms: 30000)
+test "local owner replaces a pooled generation without restarting the native projection" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        let host = std.sys.spawn_io(command("federated-worker", ["--control", "1000", "federated", "127.0.0.1:0"], ["ERL_EPMD_PORT=invalid", "SHUNT_COOKIE="]), std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move host)
+        let out = std.bytes.Bytes.new()
+        let port = ready(mut host, "ready:", mut out)?
+        wait_event(mut host, mut out, "shunt-disabled\n")?
+        let address = "127.0.0.1:$port"
+        assert node_result(["call", "caller", "federated", address.clone(), "ledger", "put key old"])? == "ok stored\n"
+        assert node_result(["call", "caller", "federated", address.clone(), "staging", "put key sibling"])? == "ok stored\n"
+        let reference = node_result(["ref", "caller", "federated", address.clone(), "ledger"])?
+        let fields = std.text.splitn(std.text.trim(reference), " ", 3)
+        assert fields.len() == 3
+        let sibling = node_result(["ref", "caller", "federated", address.clone(), "staging"])?
+        host.write_all(std.bytes.of_str("replace-ledger\n").view_of())?
+        wait_event(mut host, mut out, "replace-ledger:done\n")?
+        assert node_result(["invoke-ref", "caller", "federated", address.clone(), "ledger", fields[0].clone(), fields[1].clone(), fields[2].clone(), "delete key"])? == "stale \n"
+        let next = node_result(["ref", "caller", "federated", address.clone(), "ledger"])?
+        let new_fields = std.text.splitn(std.text.trim(next), " ", 3)
+        assert new_fields.len() == 3 && new_fields[0] == fields[0] && new_fields[1] == fields[1] && new_fields[2] != fields[2]
+        assert node_result(["call", "caller", "federated", address.clone(), "ledger", "get key"])? == "application-error not found\n"
+        assert node_result(["ref", "caller", "federated", address.clone(), "staging"])? == sibling
+        assert node_result(["call", "caller", "federated", address.clone(), "staging", "get key"])? == "ok sibling\n"
+        host.write_all(std.bytes.of_str("quiesce\n").view_of())?
+        wait_event(mut host, mut out, "quiescing\ndrained\n")?
+        host.write_all(std.bytes.of_str("replace-ledger\n").view_of())?
+        wait_event(mut host, mut out, "workers-closed\n")?
+        assert node_result(["invoke-ref", "caller", "federated", address, "ledger", new_fields[0].clone(), new_fields[1].clone(), new_fields[2].clone(), "get key"])? == "rejected \n"
+        host.write_all(std.bytes.of_str("stop\n").view_of())?
+        let result = finish(mut host, mut out, 0, 6000000000, "controlled replacement")?
+        assert std.text.contains(result, "shunt-stopped\nnative-stopped\nstopped\n")
+    }
+}

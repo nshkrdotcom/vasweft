@@ -235,6 +235,12 @@ def main():
         peer, peer_lines = start(["elixir", "--name", f"federated_probe_{secrets.token_hex(3)}@{host}",
                                   "--cookie", cookie, str(ROOT / "tests/live_federated.exs")], fed_env, "otp-federation", procs, control=True)
         expect(peer_lines, "independent pooled sibling OK", 25)
+        fed.stdin.write("replace-ledger\n")
+        fed.stdin.flush()
+        expect(fed_lines, "replace-ledger:done", 5)
+        peer.stdin.write("replaced\n")
+        peer.stdin.flush()
+        expect(peer_lines, "OTP replacement fenced old generation; fresh state and sibling OK", 15)
         fed.stdin.write("quiesce\n")
         fed.stdin.flush()
         expect(fed_lines, "quiescing", 5)
@@ -254,7 +260,7 @@ def main():
         expect(fed_lines, "stopped", 5)
         if fed.wait(timeout=5) != 0:
             raise RuntimeError("federated host did not join")
-        print("PASS: stock OTP and native callers share two independent pooled states; quiescence and independent Shunt teardown")
+        print("PASS: stock OTP and native callers share two independent pooled states; replacement, quiescence and independent Shunt teardown")
         # Finally verify the new lifetime policy against the actual daemon.
         # The earlier OTP clients already finished. The held independent
         # distribution peer below cannot mask registration-loss cancellation.

@@ -10,28 +10,18 @@ priv layer Ledger(n: vasweft_service.Node<worker_projection.WorkerBinding>): vas
         n.invoke(endpoint, payload, { binding, _name, _generation, data => binding.invoke(false, data, deadline) })
     }
 }
-priv fn serve_registered(address: std.sys.SocketAddr, n: vasweft_service.Node<worker_projection.WorkerBinding>, config: Option<federated_worker.federation.Config>, drain_ms: Option<u32>, ledger: pulse.Ref<typed_worker.Command>, staging: pulse.Ref<typed_worker.Command>) -> bool needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { vasweft_service.Error, vasweft_identity.endpoint.Error, std.sys.IoError } {
-    let first = worker_projection.worker_binding(ledger)
-    defer vasweft_service.Binding.release(move first)
-    let primary = n.register("ledger", first)?
-    defer vasweft_service.EndpointLease.retire(move primary)
-    let second = worker_projection.worker_binding(staging)
-    defer vasweft_service.Binding.release(move second)
-    let scratch = n.register("staging", second)?
-    defer vasweft_service.EndpointLease.retire(move scratch)
-    provide { Ledger(n) } { federated_worker.federation.serve(address, config, n, drain_ms)? }
+priv fn serve_registered(address: std.sys.SocketAddr, n: vasweft_service.Node<worker_projection.WorkerBinding>, config: Option<federated_worker.federation.Config>, lifetime: federated_worker.federation.Lifetime, pool: pulse.Pool<typed_worker.Command, federated_worker.workers.State>) -> bool needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { vasweft_service.Error, vasweft_identity.endpoint.Error, std.sys.IoError } {
+    let ledger = federated_worker.workers.start(pool, n, "ledger")?
+    defer federated_worker.workers.Slot.close(move ledger)
+    let staging = federated_worker.workers.start(pool, n, "staging")?
+    defer federated_worker.workers.Slot.close(move staging)
+    provide { Ledger(n) } { federated_worker.federation.serve(address, config, n, lifetime, pool, mut ledger, mut staging)? }
 }
-/// The application chooses pooled execution. The same projection accepts a
-/// reference to either entity; neither transport can see the engine choice.
-priv fn run(address: std.sys.SocketAddr, n: vasweft_service.Node<worker_projection.WorkerBinding>, config: Option<federated_worker.federation.Config>, drain_ms: Option<u32>) -> bool needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
-    pulse.pool(2, 32, { mut state: typed_worker.State, move command: typed_worker.Command =>
-        let _ = typed_worker.handle(mut state, move command)
-    }) { pool =>
-        let ledger = pool.start(typed_worker.fresh())
-        defer ledger.release()
-        let staging = pool.start(typed_worker.fresh())
-        defer staging.release()
-        let result: Option<bool> = try serve_registered(address, n, config, drain_ms, ledger, staging)
+/// The application chooses pooled execution and owns only two resource slots.
+/// Pulse's existing release hook observes old state cleanup before replacement.
+priv fn run(address: std.sys.SocketAddr, n: vasweft_service.Node<worker_projection.WorkerBinding>, config: Option<federated_worker.federation.Config>, lifetime: federated_worker.federation.Lifetime) -> bool needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    pulse.pool_with(2, 32, federated_worker.workers.handle, federated_worker.workers.release) { pool =>
+        let result: Option<bool> = try serve_registered(address, n, config, lifetime, pool)
         if !(result is .Some(true)) && !std.tasks.scope_cancelled() { let _ = std.sys.Stdio.write_err_bytes(std.bytes.of_str("federation setup or listener failed\n").view_of()) ?? () }
         result is .Some(true)
     }
@@ -39,14 +29,17 @@ priv fn run(address: std.sys.SocketAddr, n: vasweft_service.Node<worker_projecti
 pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.os.Errno, vasweft_service.Error, vasweft_identity.endpoint.Error } {
     let args = std.os.args()
     if args.len() < 2 { return 2 }
-    let offset = if args[0] == "--control" { 2u64 } else { 0u64 }
+    let offset = if args[0] == "--control" { 2u64 } else if args[0] == "--require-shunt" { 1u64 } else { 0u64 }
     if args.len() != offset + 2 && args.len() != offset + 4 { return 2 }
-    let drain_ms: Option<u32> = if offset == 2 {
+    let lifetime: federated_worker.federation.Lifetime = if offset == 2 {
         let ms: Option<u64> = try std.num.parse_u64(args[1])
         let .Some(wait) = ms else { return 2 }
         if wait == 0 || wait > vasweft_service.MAX_WATCH_MS.to_u64() { return 2 }
-        .Some(wait.to_u32())
-    } else { .None }
+        .Controlled(wait.to_u32())
+    } else if offset == 1 {
+        if args.len() != offset + 4 { return 2 }
+        .BothRequired
+    } else { .NativePrimary }
     let config: Option<federated_worker.federation.Config> = if args.len() == offset + 4 {
         let .Some(selected) = federated_worker.federation.config(args[offset + 2], args[offset + 3]) else { return 2 }
         .Some(selected)
@@ -56,7 +49,7 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.
     let identity = vasweft_identity.reference.identity_from_entropy(args[offset], std.sys.Random.bytes(16)?.view_of()) ?? { fail vasweft_service.Error.Configuration }
     let n = vasweft_service.node<worker_projection.WorkerBinding>(identity, 2, vasweft_service.Limits { watchers: 0 })?
     defer vasweft_service.Node.close(move n)
-    provide { std.tasks.PoolTasks } { if !run(address, n, config, drain_ms) { return 1 } }
-    if drain_ms.is_some() { std.sys.Stdio.write_out("stopped\n")? }
+    provide { std.tasks.PoolTasks } { if !run(address, n, config, lifetime) { return 1 } }
+    if lifetime is .Controlled(_) { std.sys.Stdio.write_out("stopped\n")? }
     0
 }

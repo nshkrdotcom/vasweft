@@ -31,15 +31,27 @@ true = sibling != ref
 {"ok stored\n", 0} = System.cmd(bin, ["call", "otp-sibling-writer", "federated", address, "staging", "put otp staged"])
 {:ok, "staged"} = call.(:call, [sibling, "get otp"])
 {:ok, "native"} = call.(:call, [ref, "get otp"])
+# Select a new resource generation without closing either projection. The
+# orchestration peer owns the local control pipe, not the OTP caller.
+IO.puts("OTP shared native ledger, exact reference and typed outcomes OK; independent pooled sibling OK")
+"replaced\n" = IO.gets("")
+{:stale, ""} = call.(:call, [ref, "delete otp"])
+{:resolved, fresh} = call.(:resolve, ["ledger"])
+true = fresh != ref
+{:application_error, "not found"} = call.(:call, [fresh, "get otp"])
+{:resolved, ^sibling} = call.(:resolve, ["staging"])
+{:ok, "staged"} = call.(:call, [sibling, "get otp"])
+{"ok stored\n", 0} = System.cmd(bin, ["call", "otp-fresh-writer", "federated", address, "ledger", "put otp fresh"])
+{:ok, "fresh"} = call.(:call, [fresh, "get otp"])
 # Retain a native exact reference so a later native connection must actually
 # complete a rejected invocation, not just fail to connect or resolve.
 {encoded, 0} = System.cmd(bin, ["ref", "otp-lifecycle", "federated", address, "ledger"])
 [high, low, generation] = String.split(encoded)
 :erlang.monitor_node(target, true)
-IO.puts("OTP shared native ledger, exact reference and typed outcomes OK; independent pooled sibling OK")
+IO.puts("OTP replacement fenced old generation; fresh state and sibling OK")
 "quiesced\n" = IO.gets("")
 {:rejected, ""} = call.(:resolve, ["ledger"])
-{:rejected, ""} = call.(:call, [ref, "delete otp"])
+{:rejected, ""} = call.(:call, [fresh, "delete otp"])
 {"rejected \n", 0} = System.cmd(bin, ["invoke-ref", "otp-lifecycle", "federated", address, "ledger", high, low, generation, "delete otp"])
 IO.puts("OTP federation waiting for Shunt down")
 receive do

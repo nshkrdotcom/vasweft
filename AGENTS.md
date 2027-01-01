@@ -77,7 +77,16 @@ acknowledges actual closure; sibling state and the shared pool remain owned
 until the application stops. Local federation status retains projection
 termination reason and bounded native session count/last cause; Shunt
 registration loss is distinct from explicit stop and repeated stop preserves
-that cause. Not a remote management endpoint or membership claim. Admission drain remains independent of both
+that cause. Application-local worker retirement first withdraws its exact
+lease, then closes its mailbox. Select Pulse's existing state-release hook
+for bounded observation; do not start a replacement while old state release
+is pending. The fixed slots are owner-local and independently selected; fresh
+state never inherits old messages or values, old exact references remain
+fenced, and quiescence permanently forbids replacement. State release is not
+entire admission drain or pool join. Unattended federation may explicitly
+require both projections; terminal failure closes shared admission and joins
+its sibling with nonzero exit. Native-primary remains independent of Shunt
+failure. Not a remote management endpoint or membership claim. Admission drain remains independent of both
 projection and worker lifetimes. No remotely callable shutdown or new
 lifecycle scheduler. Separate pre-admission rejection, completion and uncertainty;
 never retry potentially completed mutations automatically. No promise of native

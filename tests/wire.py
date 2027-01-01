@@ -2204,8 +2204,8 @@ class ControlledFederation(ProjectionFixture):
             self.assertTrue(select.select([self.proc.stdout], [], [], 5)[0], expected)
             self.assertEqual(self.proc.stdout.readline(), expected + b"\n")
 
-    def native(self, sock, kind, ident, inc, generation=0, data=b""):
-        sock.sendall(frame(b"VW\x02" + bytes([kind]) + u64(ident) + inc + u64(generation) + u64(5000) + u16(6) + b"ledger" + data, 4))
+    def native(self, sock, kind, ident, inc, generation=0, data=b"", name=b"ledger"):
+        sock.sendall(frame(b"VW\x02" + bytes([kind]) + u64(ident) + inc + u64(generation) + u64(5000) + u16(len(name)) + name + data, 4))
         return recv_frame(sock, 4)
 
     def projected(self, beam, verb, tag, *args):
@@ -2286,6 +2286,52 @@ class ControlledFederation(ProjectionFixture):
             self.command(b"stop", b"shunt-stopped", b"native-stopped", b"stopped")
             self.assertEqual(self.proc.wait(timeout=5), 0)
 
+    def test_owner_replaces_and_retires_pooled_generations_across_projections(self):
+        with self.handshake() as beam, connect(self.native_port) as native:
+            inc, gen, ref = self.endpoints(native, beam)
+            def reply(ident, status, generation=0, data=b""):
+                return b"VW\x02\x05" + u64(ident) + bytes([status]) + u64(generation) + data
+            self.assertEqual(self.projected(beam, "call", b"old", ref, b"put key old"), self.outcome(b"old", "ok", b"stored"))
+            found = self.native(native, 3, 2, inc, name=b"staging")
+            sibling = int.from_bytes(found[13:21], "big")
+            self.assertGreater(sibling, 0)
+            self.assertEqual(found, reply(2, 0, sibling))
+            sibling_ref = b"VW\x01\x06" + inc + u16(9) + b"federated" + u16(7) + b"staging" + u64(sibling)
+            self.assertEqual(self.projected(beam, "resolve", b"s", b"staging"), self.outcome(b"s", "resolved", sibling_ref))
+            self.assertEqual(self.native(native, 4, 3, inc, sibling, b"put key sibling", name=b"staging"), reply(3, 0, sibling, b"stored"))
+            self.command(b"replace-ledger", b"replace-ledger:done")
+            self.assertEqual(self.projected(beam, "call", b"stale", ref, b"delete key"), self.outcome(b"stale", "stale"))
+            self.assertEqual(self.native(native, 4, 4, inc, gen, b"delete key"), reply(4, 3))
+            found = self.native(native, 3, 5, inc)
+            fresh = int.from_bytes(found[13:21], "big")
+            self.assertGreater(fresh, gen)
+            self.assertEqual(found, reply(5, 0, fresh))
+            fresh_ref = ref[:-8] + u64(fresh)
+            self.assertEqual(self.projected(beam, "resolve", b"fresh", b"ledger"), self.outcome(b"fresh", "resolved", fresh_ref))
+            self.assertEqual(self.projected(beam, "call", b"empty", fresh_ref, b"get key"), self.outcome(b"empty", "application_error", b"not found"))
+            self.assertEqual(self.native(native, 4, 6, inc, fresh, b"put key fresh"), reply(6, 0, fresh, b"stored"))
+            self.assertEqual(self.projected(beam, "call", b"sibling", sibling_ref, b"get key"), self.outcome(b"sibling", "ok", b"sibling"))
+            self.command(b"retire-staging", b"retire-staging:done")
+            self.command(b"retire-staging", b"retire-staging:done")
+            self.assertEqual(self.native(native, 3, 7, inc, name=b"staging"), reply(7, 2))
+            self.assertEqual(self.projected(beam, "call", b"retired", sibling_ref, b"get key"), self.outcome(b"retired", "stale"))
+            self.command(b"replace-staging", b"replace-staging:done")
+            found = self.native(native, 3, 8, inc, name=b"staging")
+            newer = int.from_bytes(found[13:21], "big")
+            self.assertGreater(newer, fresh)
+            self.assertEqual(found, reply(8, 0, newer))
+            self.assertEqual(self.native(native, 4, 9, inc, newer, b"get key", name=b"staging"), reply(9, 1, newer, b"not found"))
+            self.assertEqual(self.projected(beam, "call", b"retained", fresh_ref, b"get key"), self.outcome(b"retained", "ok", b"fresh"))
+            self.command(b"quiesce", b"quiescing", b"drained")
+            self.command(b"replace-ledger", b"workers-closed")
+            self.command(b"replace-staging", b"workers-closed")
+            self.assertEqual(self.native(native, 3, 10, inc), reply(10, 2))
+            self.assertEqual(self.projected(beam, "call", b"closed", fresh_ref, b"get key"), self.outcome(b"closed", "rejected"))
+            self.command(b"stop", b"shunt-stopped", b"native-stopped", b"stopped")
+            assert_socket_closed(self, native)
+            assert_socket_closed(self, beam)
+            self.assertEqual(self.proc.wait(timeout=5), 0)
+
     def test_stop_native_preserves_shunt_state_and_then_quiesces(self):
         with self.handshake() as beam, connect(self.native_port) as native:
             inc, gen, ref = self.endpoints(native, beam)
@@ -2335,6 +2381,33 @@ class ControlledFederation(ProjectionFixture):
             self.refused_listener(self.port)
             self.refused_listener(self.native_port)
             self.assertEqual(self.proc.wait(timeout=5), 0)
+
+
+class RequiredFederation(ProjectionFixture):
+    def setUp(self):
+        self.start_projection(["--require-shunt", "federated", "127.0.0.1:0"])
+
+    def test_required_registration_loss_quiesces_and_joins_native_without_stdin(self):
+        with self.handshake() as beam, connect(self.native_port) as native:
+            native.sendall(frame(b"VW\x02\x01" + bytes(range(16)) + u16(6) + b"oracle", 4))
+            inc = recv_frame(native, 4)[4:20]
+            native.sendall(frame(b"VW\x02\x03" + u64(1) + inc + u64(0) + u64(5000) + u16(6) + b"ledger", 4))
+            found = recv_frame(native, 4)
+            generation = int.from_bytes(found[13:21], "big")
+            self.assertGreater(generation, 0)
+            self.assertEqual(found, b"VW\x02\x05" + u64(1) + b"\x00" + u64(generation))
+            # No local command or EOF selects stop: actual registration loss
+            # is the required projection failure. Keep the input pipe open.
+            self.registration.close()
+            assert_socket_closed(self, beam)
+            assert_socket_closed(self, native)
+            self.assertEqual(self.proc.wait(timeout=5), 1)
+            self.assertIn(b"shunt projection stopped: registration-lost", self.proc.stdout.read())
+            self.assertIn(b"required projection ended: native:running shunt:registration-lost", self.proc.stderr.read())
+            for port in (self.port, self.native_port):
+                with self.assertRaises(ConnectionRefusedError):
+                    with connect(port):
+                        pass
 
 
 class FederationStartup(unittest.TestCase):

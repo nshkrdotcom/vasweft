@@ -169,8 +169,9 @@ pool alive. Omitting the final `ALIVE HOST` arguments selects native-only
 operation without reading Shunt configuration or contacting EPMD. This is
 runtime selection within the example; it does not remove Shunt from this
 binary's manifest. The independent typed bindings and local worker examples
-remain free of that dependency. This federation needs neither terminal
-notification channels, automatic replacement nor catalog observation.
+remain free of that dependency. This federation uses no automatic worker
+replacement or catalog observation. An application-local state-release flag
+selects replacement only when the owner requests it.
 The cluster instead chooses a dedicated, supervised worker alongside its
 own heterogeneous direct bindings. `tests/live_federated.exs` and
 `FederatedRuntime` in the independent wire suite verify cross-protocol state
@@ -187,6 +188,21 @@ SHUNT_COOKIE=development-only ./build/federated-worker --control 50 federated 12
 
 The local owner can issue `status`, `quiesce` (prints `quiescing`, then
 `drained` or `drain-pending`), `stop-shunt`, `stop-native`, and `stop`.
+`retire-ledger`, `retire-staging`, `replace-ledger` and `replace-staging`
+select a single pooled resource without restarting either projection or the
+other resource. The owner first retires the exact lease, then closes the
+old mailbox; Pulse handles already queued messages. A bounded observation
+of the pool's state-release hook returns `COMMAND:pending` or `COMMAND:done`.
+A pending slot remains absent; a later owner-selected command can observe
+its release and install fresh state. The replacement never receives old
+messages or values; old exact references remain stale. Repeated retirement
+is idempotent. Each slot retains at most one worker-state lifetime before
+starting another. `done` reports state release (and registration of fresh
+state for replacement), not completion of every retained admission callback,
+remote receipt, or entire pool join. Quiescence permanently refuses further
+worker changes (`workers-closed`). A replacement selected after a previous
+successful replacement intentionally replaces that new generation again;
+these local commands are not retry-safe remote management operations.
 `status` prints one bounded local snapshot, for example
 `native:running shunt:registration-lost native-ended:2 native-last:read-protocol`.
 Projection termination status is retained after owned cleanup, including
@@ -206,6 +222,21 @@ joining the remaining application scopes; final `stopped` follows pool
 teardown. This operator-driven local pipe is not a remote admin endpoint;
 its trusted owner selects when to stop. It does not guarantee preemption of
 arbitrary application cleanup or remote delivery of admitted replies.
+
+For unattended operation requiring both projections, select the explicit
+application policy (not combinable with `--control`):
+
+```sh
+SHUNT_COOKIE=development-only ./build/federated-worker --require-shunt federated 127.0.0.1:19002 worker 127.0.0.1
+```
+
+Both must be configured. After selected startup, termination of either
+required projection closes shared admission, requests sibling cancellation,
+joins the selected application scopes and exits with failure. The default
+native-primary mode continues serving native RPC after Shunt registration
+loss. Neither policy restarts a projection or replays an invocation. A
+required-projection failure may interrupt admitted work; no rollback or
+remote reply guarantee follows from the joined local exit.
 
 ### Owner-selected quiescence
 

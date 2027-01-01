@@ -2,6 +2,9 @@ namespace federated_worker.federation
 
 /// Application composition: one native host, one optional Shunt projection.
 /// Both independently own their listeners and registrations, not a proxy.
+@derive(Copy)
+pub enum Lifetime { NativePrimary, BothRequired, Controlled(u32) }
+
 pub struct Config {
     pub alive: str,
     pub host: str,
@@ -120,8 +123,9 @@ priv fn shunt_lane(config: Option<Config>, ready: std.sync.Channel<str>, start: 
 
 /// Owner-local commands. Joining a stopped projection does not retire bindings
 /// or the sibling projection. Service drain is independent of both joins.
-priv fn control(n: vasweft_service.Node<worker_projection.WorkerBinding>, wait_ms: u32, native_stop: std.sync.WaitFlag, shunt_stop: std.sync.WaitFlag, native_done: std.sync.WaitFlag, shunt_done: std.sync.WaitFlag, state: std.sync.Mutex<Status>) needs { std.sys.Stdio } fails { std.sys.IoError, vasweft_service.Error } {
+priv fn control(n: vasweft_service.Node<worker_projection.WorkerBinding>, wait_ms: u32, native_stop: std.sync.WaitFlag, shunt_stop: std.sync.WaitFlag, native_done: std.sync.WaitFlag, shunt_done: std.sync.WaitFlag, state: std.sync.Mutex<Status>, pool: pulse.Pool<typed_worker.Command, federated_worker.workers.State>, mut ledger: federated_worker.workers.Slot, mut staging: federated_worker.workers.Slot) needs { std.sys.Stdio } fails { std.sys.IoError, vasweft_service.Error, vasweft_identity.endpoint.Error } {
     let input = std.io.StdinLineReader.new(std.io.Options.bounded(32))
+    let closed = false
     loop {
         let next: Option<Option<str>> = try input.next_line()
         let .Some(line) = next else { fail vasweft_service.Error.Configuration }
@@ -131,7 +135,17 @@ priv fn control(n: vasweft_service.Node<worker_projection.WorkerBinding>, wait_m
                 "native:${projection_label(current.native)} shunt:${projection_label(current.shunt)} native-ended:${current.native_ended} native-last:${session_label(current.native_last)}\n"
             }
             std.sys.Stdio.write_out(line)?
+        } else if command == "retire-ledger" || command == "replace-ledger" || command == "retire-staging" || command == "replace-staging" {
+            if closed { std.sys.Stdio.write_out("workers-closed\n")?; continue }
+            let done = match command {
+                "retire-ledger" => ledger.retire(wait_ms),
+                "replace-ledger" => ledger.replace(pool, n, "ledger", wait_ms)?,
+                "retire-staging" => staging.retire(wait_ms),
+                _ => staging.replace(pool, n, "staging", wait_ms)?
+            }
+            std.sys.Stdio.write_out(if done { "$command:done\n" } else { "$command:pending\n" })?
         } else if command == "quiesce" {
+            closed = true
             let _ = n.quiesce()
             std.sys.Stdio.write_out("quiescing\n")?
             let drained = n.await_drained(wait_ms)
@@ -159,7 +173,7 @@ priv fn control(n: vasweft_service.Node<worker_projection.WorkerBinding>, wait_m
 /// Each projection opens and closes its own descriptors. Registration loss
 /// closes Shunt's listener even while the shared owner and native lane live.
 /// Only the explicitly controlled mode allocates long-lived stop waiters.
-pub fn serve(address: std.sys.SocketAddr, config: Option<Config>, n: vasweft_service.Node<worker_projection.WorkerBinding>, drain_ms: Option<u32>) -> bool needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, vasweft_service.Remote } fails { std.sys.IoError, vasweft_service.Error } {
+pub fn serve(address: std.sys.SocketAddr, config: Option<Config>, n: vasweft_service.Node<worker_projection.WorkerBinding>, lifetime: Lifetime, pool: pulse.Pool<typed_worker.Command, federated_worker.workers.State>, mut ledger: federated_worker.workers.Slot, mut staging: federated_worker.workers.Slot) -> bool needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, vasweft_service.Remote } fails { std.sys.IoError, vasweft_service.Error, vasweft_identity.endpoint.Error } {
     let state = std.sync.Mutex.new(Status {})
     defer { let _ = std.sync.Mutex.into_inner(move state) }
     let native_ready = std.sync.Channel.new<u16>(1)
@@ -177,7 +191,7 @@ pub fn serve(address: std.sys.SocketAddr, config: Option<Config>, n: vasweft_ser
     let shunt_done = std.sync.WaitFlag.new()
     defer std.sync.WaitFlag.close(move shunt_done)
     scope {
-        let controlled = drain_ms.is_some()
+        let controlled = lifetime is .Controlled(_)
         let native = fork { defer native_done.notify_all(); native_lane(address, native_ready, start, native_stop, controlled, state) }
         // Consume both handles on every startup failure, or transfer to the
         // local command loop only after both selected listeners are ready.
@@ -191,10 +205,23 @@ pub fn serve(address: std.sys.SocketAddr, config: Option<Config>, n: vasweft_ser
         if announced.is_none() { std.tasks.Task.cancel(move beam); std.tasks.Task.cancel(move native); return false }
         start.notify_all()
         defer std.tasks.Task.cancel(move beam)
-        if drain_ms is .Some(ms) {
+        if lifetime is .Controlled(ms) {
             defer std.tasks.Task.cancel(move native)
-            control(n, ms, native_stop, shunt_stop, native_done, shunt_done, state)?
+            control(n, ms, native_stop, shunt_stop, native_done, shunt_done, state, pool, mut ledger, mut staging)?
             return true
+        }
+        if lifetime is .BothRequired {
+            defer std.tasks.Task.cancel(move native)
+            // Both selected projections are required by this application
+            // policy. A terminal result closes shared admission and joins
+            // the sibling; no implicit restart or mutation replay.
+            let _ = race { native_done.wait_cancel(.None), shunt_done.wait_cancel(.None) }
+            let _ = n.quiesce()
+            if !std.tasks.scope_cancelled() {
+                let reason = state.with { mut current => "required projection ended: native:${projection_label(current.native)} shunt:${projection_label(current.shunt)}\n" }
+                let _ = std.sys.Stdio.write_err_bytes(std.bytes.of_str(reason).view_of()) ?? ()
+            }
+            return false
         }
         std.tasks.Task.join_ok(move native)
     }

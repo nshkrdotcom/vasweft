@@ -1,0 +1,112 @@
+namespace federated_worker.workers
+
+/// The concrete application owns a state-release observation for each of
+/// its two pooled resources. It is not a new worker or scheduler API.
+pub linear struct State {
+    priv ledger: typed_worker.State,
+    priv released: std.sync.Shared<std.sync.WaitFlag>
+}
+pub fn handle(mut state: State, move command: typed_worker.Command, _me: pulse.Me<typed_worker.Command, State>) {
+    let _ = typed_worker.handle(mut state.ledger, move command)
+}
+priv fn discard_state(move _state: typed_worker.State) { }
+pub fn release(move state: State) {
+    let State { ledger, released } = move state
+    discard_state(move ledger)
+    released.with(|flag| flag.notify_all())
+    std.sync.Shared.release_with(move released, std.sync.WaitFlag.close)
+}
+
+/// A single owner-local slot. After withdrawal it keeps at most one closed
+/// worker and its release flag. Never start a replacement while release is
+/// pending; already admitted mailbox work belongs to the old state.
+pub linear struct Slot {
+    priv worker: pulse.Ref<typed_worker.Command>,
+    priv lease: Option<vasweft_service.EndpointLease<worker_projection.WorkerBinding>>,
+    priv released: std.sync.Shared<std.sync.WaitFlag>
+}
+pub fn start(pool: pulse.Pool<typed_worker.Command, State>, n: vasweft_service.Node<worker_projection.WorkerBinding>, name: str) -> Slot fails { vasweft_service.Error, vasweft_identity.endpoint.Error } {
+    let released = std.sync.Shared.new(std.sync.WaitFlag.new())
+    let worker = pool.start(State { ledger: typed_worker.fresh(), released: released.share() })
+    let binding = worker_projection.worker_binding(worker)
+    defer vasweft_service.Binding.release(move binding)
+    let lease = n.register(name, binding) catch {
+        e => {
+            worker.stop()
+            worker.release()
+            std.sync.Shared.release_with(move released, std.sync.WaitFlag.close)
+            fail e
+        }
+    }
+    Slot { worker: move worker, lease: .Some(move lease), released: move released }
+}
+/// Cut off exact admission before closing the mailbox. Pulse processes
+/// messages already queued; a retained callback is never redirected.
+pub fn Slot.retire(mut slot: Slot, wait_ms: u32) -> bool {
+    if (move std.mem.replace(mut slot.lease, .None)) is .Some(lease) {
+        let _ = vasweft_service.EndpointLease.retire(move lease)
+        slot.worker.stop()
+    }
+    slot.released.with(|flag| flag.wait_cancel(.Some(wait_ms.to_u64() * 1000000)))
+}
+pub fn Slot.close(move slot: Slot) {
+    let Slot { worker, lease, released } = move slot
+    if (move lease) is .Some(l) { let _ = vasweft_service.EndpointLease.retire(move l) }
+    worker.stop()
+    worker.release()
+    std.sync.Shared.release_with(move released, std.sync.WaitFlag.close)
+}
+pub fn Slot.replace(mut slot: Slot, pool: pulse.Pool<typed_worker.Command, State>, n: vasweft_service.Node<worker_projection.WorkerBinding>, name: str, wait_ms: u32) -> bool fails { vasweft_service.Error, vasweft_identity.endpoint.Error } {
+    if !slot.retire(wait_ms) { return false }
+    let next = start(pool, n, name)?
+    Slot.close(std.mem.replace(mut slot, move next))
+    true
+}
+
+/// A gated actual pooled handler establishes release is pending without
+/// relying on relative sleeps. This is an application-local ownership test.
+priv fn replacement_contract() -> bool needs { std.tasks.Tasks } {
+    let entered = std.sync.Channel.new<bool>(1)
+    defer { entered.close(); std.sync.Channel.release(move entered) }
+    let gate = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move gate)
+    let identity = vasweft_identity.reference.Identity { name: "owner", incarnation: vasweft_identity.reference.Incarnation { high: 1, low: 1 } }
+    let made: Option<vasweft_service.Node<worker_projection.WorkerBinding>> = try vasweft_service.node<worker_projection.WorkerBinding>(identity, 2, vasweft_service.Limits { watchers: 0 })
+    let .Some(n) = move made else { return false }
+    defer vasweft_service.Node.close(move n)
+    pulse.pool_with(2, 4, { mut state: State, move command: typed_worker.Command, me: pulse.Me<typed_worker.Command, State> =>
+        let _ = entered.try_send(true)
+        let _ = gate.wait_cancel(.None)
+        handle(mut state, move command, me)
+    }, release) { pool =>
+        let made: Option<Slot> = try start(pool, n, "ledger")
+        let .Some(slot) = move made else { return false }
+        defer Slot.close(move slot)
+        let old = slot.worker.share()
+        defer old.release()
+        let .Some(reference) = n.resolve("ledger") else { return false }
+        scope {
+            // Always open the handler gate before joining this scope, even
+            // if an assertion below fails. The admitted message is real.
+            let active = fork { typed_worker.request(old, typed_worker.Operation.Put { key: "key", value: "old" }, 2000000000) }
+            let running = entered.recv_timeout(1000000000) is .Ok(true)
+            let pending = !(slot.replace(pool, n, "ledger", 20) ?? false)
+            let absent = n.resolve("ledger").is_none() && n.admit(reference, |_binding| true) is .Err(.Stale)
+            let closed = typed_worker.request(old, typed_worker.Operation.Read("key"), 1000000000) is .Closed
+            // Further selections do not create a new generation while the
+            // same state-release observation remains pending.
+            let still_pending = !(slot.replace(pool, n, "ledger", 20) ?? false) && n.resolve("ledger").is_none()
+            gate.notify_all()
+            let completed = active.join_ok() is .Answer(.Stored)
+            let replaced = slot.replace(pool, n, "ledger", 1000) ?? false
+            let fresh = typed_worker.request(slot.worker, typed_worker.Operation.Read("key"), 1000000000) is .Answer(.Missing)
+            let changed = if n.resolve("ledger") is .Some(next) { next.generation > reference.generation } else { false }
+            running && pending && absent && closed && still_pending && completed && replaced && fresh && changed && n.admit(reference, |_binding| true) is .Err(.Stale)
+        }
+    }
+}
+@tag("local_execution")
+@timeout(ms: 10000)
+test "native pooled owner waits for state release before fresh registration" {
+    provide { std.tasks.PoolTasks } { assert replacement_contract() }
+}
