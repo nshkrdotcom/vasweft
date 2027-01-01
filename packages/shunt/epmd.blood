@@ -36,6 +36,31 @@ pub fn lookup(fd: std.os.Fd, alive: str) -> u16 needs { std.sys.Net } fails { sh
     port
 }
 
+/// A successful ALIVE2 registration is held by this TCP connection. There
+/// are no further messages on it in our subset. Borrow the descriptor and
+/// fail on EOF, I/O error, or unexpected data; the owning scope decides what
+/// to cancel and closes the descriptor only after its tasks have joined.
+pub fn watch_registration(fd: std.os.Fd) needs { std.sys.Net } fails { shunt.Error, vasweft.Error, std.sys.IoError } {
+    let _ = vasweft.read_exact(fd, 1)?
+    fail shunt.Error.Malformed
+}
+
+test "EPMD watcher fails on unexpected data and EOF" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
+        std.sim.Env.seed(41)
+        let (a, b) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move a)
+        defer std.sys.Net.close_quiet(move b)
+        std.sys.Net.send(b, [42u8, 43])?
+        let unexpected: Option<()> = try watch_registration(a)
+        assert unexpected.is_none()
+        assert vasweft.read_exact(a, 1)?.view_of() == [43u8]
+        std.sys.Net.shutdown_write(b)?
+        let closed: Option<()> = try watch_registration(a)
+        assert closed.is_none()
+    }
+}
+
 test "EPMD lookup bytes" {
     let req = lookup_request("probe")?
     assert req.view_of() == [122u8, 112, 114, 111, 98, 101]

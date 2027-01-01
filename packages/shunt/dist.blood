@@ -60,9 +60,13 @@ pub fn reply(packet: [u8], peer: shunt.Identity) -> Option<std.bytes.Bytes> need
 /// individual sends. Handler execution is synchronous and not deadline-bounded;
 /// keep handler work bounded.
 pub fn serve(fd: std.os.Fd, peer: shunt.Identity, receive_ms: i64, send_ms: i64) needs { std.sys.Net, std.tasks.Tasks, RegisteredHandler } fails { shunt.Error, vasweft.Error, std.sys.IoError, std.tasks.Timeout } {
-    while true {
+    while !std.tasks.scope_cancelled() {
         let data = with_timeout(std.time.millis(receive_ms)) { vasweft.recv_frame(fd, .Long)? }
+        // A ready read may succeed even after cancellation. Do not dispatch
+        // another frame once this session observes its parent scope cancelled.
+        if std.tasks.scope_cancelled() { return }
         if reply(data.view_of(), peer)? is .Some(r) {
+            if std.tasks.scope_cancelled() { return }
             with_timeout(std.time.millis(send_ms)) { vasweft.send_frame(fd, .Long, r.view_of())? }
         }
     }

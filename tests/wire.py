@@ -98,7 +98,88 @@ def stop(proc):
     if proc.stderr: proc.stderr.close()
 
 
-class Wire(unittest.TestCase):
+def assert_socket_closed(case, sock):
+    """EOF or a reset is valid on teardown; a timeout or data is not."""
+    try:
+        case.assertEqual(sock.recv(1), b"")
+    except ConnectionResetError:
+        pass
+
+
+class Registration(unittest.TestCase):
+    """Drive ALIVE2 independently, including before readiness is published."""
+    def setUp(self):
+        self.epmd = socket.socket()
+        self.addCleanup(self.epmd.close)
+        self.epmd.bind(("127.0.0.1", 0))
+        self.epmd.listen()
+        self.epmd.settimeout(5)
+        env = {**os.environ, "SHUNT_COOKIE": secrets.token_hex(16),
+               "ERL_EPMD_PORT": str(self.epmd.getsockname()[1]),
+               "SHUNT_HANDSHAKE_MS": "6000", "SHUNT_RECEIVE_MS": "120000"}
+        self.proc = subprocess.Popen([str(BIN / "echo"), "shunt_echo", "127.0.0.1"],
+                                     env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(stop, self.proc)
+        self.registration, _ = self.epmd.accept()
+        self.addCleanup(self.registration.close)
+        self.registration.settimeout(3)
+        request = recv_frame(self.registration, 2)
+        self.assertEqual(request[0], 120)
+        self.port = int.from_bytes(request[1:3], "big")
+        self.assertEqual(request[3:], b"H\x00\x00\x06\x00\x06" + u16(10) + b"shunt_echo" + u16(0))
+
+    def assert_startup_failed(self, timeout=8):
+        out, err = self.proc.communicate(timeout=timeout)
+        self.assertGreater(self.proc.returncode, 0, err)
+        self.assertNotIn(b"listening:", out)
+        assert_socket_closed(self, self.registration)
+        with self.assertRaises(ConnectionRefusedError):
+            with connect(self.port):
+                pass
+
+    def test_registration_no_response_has_deadline(self):
+        self.assert_startup_failed()
+
+    def test_registration_partial_response_does_not_reset_deadline(self):
+        self.registration.sendall(b"v\x00")
+        # 6s total response budget. At 4s, send one more byte; the
+        # process must exit by 8s, not at 10s with a restarted budget.
+        # Two seconds of margin on each side allow for process teardown.
+        time.sleep(4)
+        self.assertIsNone(self.proc.poll())
+        self.registration.sendall(b"\x00")  # still missing 3 creation bytes
+        self.assert_startup_failed(timeout=4)
+
+    def test_registration_rejected_before_readiness(self):
+        self.registration.sendall(b"v\x01")
+        self.assert_startup_failed()
+
+    def test_registration_truncated_creation_eof(self):
+        self.registration.sendall(b"v\x00\x00")
+        self.registration.shutdown(socket.SHUT_WR)
+        self.assert_startup_failed()
+
+    def test_legacy_registration_stays_live_beyond_startup_budget(self):
+        import select
+        self.registration.sendall(b"y\x00" + u16(CREATION))
+        self.assertTrue(select.select([self.proc.stdout], [], [], 3)[0])
+        self.assertIn(b"listening:", self.proc.stdout.readline())
+        # A successful registration is held indefinitely, not subject to
+        # the startup budget. No application traffic or EPMD heartbeat.
+        time.sleep(6.4)
+        self.assertIsNone(self.proc.poll())
+        self.registration.shutdown(socket.SHUT_WR)
+        self.assertGreater(self.proc.wait(timeout=3), 0)
+        assert_socket_closed(self, self.registration)
+        with self.assertRaises(ConnectionRefusedError):
+            with connect(self.port):
+                pass
+
+
+class EchoFixture(unittest.TestCase):
+    HANDSHAKE_MS = "1500"
+    RECEIVE_MS = "2000"
+
     def setUp(self):
         self.cookie = secrets.token_hex(16)
         self.epmd = socket.socket()
@@ -108,7 +189,8 @@ class Wire(unittest.TestCase):
         self.epmd.settimeout(5)
         env = {**os.environ, "SHUNT_COOKIE": self.cookie,
                "ERL_EPMD_PORT": str(self.epmd.getsockname()[1]),
-               "SHUNT_HANDSHAKE_MS": "1500", "SHUNT_RECEIVE_MS": "2000"}
+               "SHUNT_HANDSHAKE_MS": self.HANDSHAKE_MS,
+               "SHUNT_RECEIVE_MS": self.RECEIVE_MS}
         self.proc = subprocess.Popen([str(BIN / "echo"), "shunt_echo", "127.0.0.1"],
                                      env=env, stdout=subprocess.DEVNULL,
                                      stderr=subprocess.PIPE)
@@ -166,6 +248,8 @@ class Wire(unittest.TestCase):
         sock.sendall(frame(reg("echo", payload, sender=sender), 4))
         self.assertEqual(recv_frame(sock, 4), response(tup(atom("shunt"), atom("pong")), sender))
 
+
+class Wire(EchoFixture):
     def test_concurrent_distinct_peers_and_isolated_failure(self):
         other = b"second@127.0.0.1"
         with self.handshake() as a, self.handshake(remote=other) as b:
@@ -365,6 +449,68 @@ class Wire(unittest.TestCase):
             self.proc.wait(timeout=3)
             self.assertEqual(sock.recv(1), b"")
             self.assertEqual(self.registration.recv(1), b"")
+
+
+class RegistrationLoss(EchoFixture):
+    # Long session budgets ensure a 3s shutdown cannot be explained by a
+    # stalled handshake/frame timing out independently of the watcher.
+    HANDSHAKE_MS = "10000"
+    RECEIVE_MS = "120000"
+
+    def assert_registration_loss(self):
+        self.assertGreater(self.proc.wait(timeout=3), 0)
+        if self.registration.fileno() != -1:
+            assert_socket_closed(self, self.registration)
+        with self.assertRaises(ConnectionRefusedError):
+            with connect(self.port):
+                pass
+
+    def test_registration_eof_with_idle_acceptors(self):
+        # Establish readiness and then leave all workers idle.
+        with self.handshake() as sock:
+            self.ping(sock)
+        self.registration.shutdown(socket.SHUT_WR)
+        self.assert_registration_loss()
+
+    def test_registration_eof_cancels_all_slots(self):
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            a = stack.enter_context(self.handshake())
+            b = stack.enter_context(self.handshake(remote=b"second@127.0.0.1"))
+            c = stack.enter_context(self.new_socket())
+            d = stack.enter_context(self.new_socket())
+            self.ping(a)
+            self.ping(b, b"second@127.0.0.1")
+            # Verify both additional workers have accepted their sockets
+            # and reached the challenge stage (not merely the OS backlog).
+            for sock, remote in ((c, b"pending1@127.0.0.1"),
+                                 (d, b"pending2@127.0.0.1")):
+                self.send_name(sock, remote=remote)
+                self.assertEqual(recv_frame(sock, 2), b"sok")
+                self.assertEqual(recv_frame(sock, 2)[0:1], b"N")
+            a.sendall(u32(100) + b"p")  # incomplete connected frame
+            c.sendall(b"\x00")  # incomplete challenge-reply frame length
+            self.registration.shutdown(socket.SHUT_WR)
+            self.assert_registration_loss()
+            for sock in (a, b, c, d):
+                assert_socket_closed(self, sock)
+
+    def test_registration_unexpected_data_cancels_session(self):
+        with self.handshake() as sock:
+            self.ping(sock)
+            self.registration.sendall(b"!")
+            self.assert_registration_loss()
+            assert_socket_closed(self, sock)
+
+    def test_registration_reset_cancels_session(self):
+        with self.handshake() as sock:
+            self.ping(sock)
+            # Linux target: force a TCP RST instead of a normal FIN.
+            self.registration.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                                         struct.pack("ii", 1, 0))
+            self.registration.close()
+            self.assert_registration_loss()
+            assert_socket_closed(self, sock)
 
 
 class Outbound(unittest.TestCase):

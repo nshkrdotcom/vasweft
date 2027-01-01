@@ -124,6 +124,17 @@ def main():
             if service.wait(timeout=5) != 0:
                 raise RuntimeError("OTP outbound service failed")
             print(f"PASS: Blood-initiated EPMD lookup, hidden connection, {count} correlated echo(es), and nodedown")
+        # Finally verify the new lifetime policy against the actual daemon.
+        # No other distribution node is needed here; the earlier OTP clients
+        # already finished, so their own EPMD behavior cannot mask the result.
+        loss_alive = "vasweft_loss_" + secrets.token_hex(4)
+        loss_echo, loss_lines = start([str(BIN / "echo"), loss_alive, host], env, "blood-epmd-loss", procs)
+        expect(loss_lines, "listening:", 5)
+        epmd.terminate()  # only the private child started by this harness
+        epmd.wait(timeout=5)
+        if loss_echo.wait(timeout=5) <= 0:
+            raise RuntimeError("native echo did not fail cleanly on EPMD loss")
+        print("PASS: native listener exits on loss of its actual EPMD registration")
         return 0
     finally:
         for proc in reversed(procs):

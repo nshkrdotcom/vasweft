@@ -33,8 +33,11 @@ Turn 008's application-supplied `RegisteredHandler` and second named endpoint,
 and passed 17 Blood tests, 31 independent wire tests, zero lint findings and
 stock OTP acceptance in both directions. The root `blood-resource.json`
 describes the experimental package. Turn 010 extends the native probe to a
-bounded sequence of correlated exchanges on one authenticated connection;
-run the expanded native and live suites after changing the code.
+bounded sequence of correlated exchanges on one authenticated connection; it
+passed 19 Blood tests, 39 independent wire tests (twice), zero lint findings
+and stock OTP acceptance in both directions. Turn 011 bounds echo registration
+startup and cancels its listener scope on EPMD connection loss. Run the expanded
+native and live suites after changing the code.
 See the limitations below before experimenting.
 
 ## Build and test
@@ -61,7 +64,7 @@ The build script runs `blood check`, `blood test`, `blood lint`, and builds `bui
 
 The executable registers with a local EPMD as an unpublished node, accepts protocol-v6 TCP handshakes, checks the cookie challenge, receives `REG_SEND` to `echo`, and replies with `SEND`. It never interprets BEAM code.
 
-Run the automated test first. It creates an isolated EPMD on an ephemeral port and kills only the child processes it starts. It tests two distinct stock OTP peers connected at once, hidden-node ping, nested ETF echo and node-down detection for both.
+Run the automated test first. It creates an isolated EPMD on an ephemeral port and kills only the child processes it starts. It tests two distinct stock OTP peers connected at once, hidden-node ping, nested ETF echo and node-down detection for both. After the outbound acceptance tests, it also terminates its own private EPMD child and requires the native echo server to exit with failure.
 
 Manual test in two terminals, using a disposable cookie and loopback only:
 
@@ -205,7 +208,8 @@ remote call API. No Erlang types or dependency in `packages/vasweft`.
 
 - Local IPv4 loopback only; no TLS. Do not connect to production clusters, expose a port, or reuse a real Erlang cookie.
 - Four fixed session workers, one owned socket each, no application-level admission queue. Further connections wait in the OS listen backlog. The separate outbound client supports one loopback connection through EPMD; it does not accept connections or share the echo server's workers.
-- Each accepted socket has two handshake-stage deadlines (name, then challenge/reply), both `SHUNT_HANDSHAKE_MS` (default 5000). The complete connected-frame read has `SHUNT_RECEIVE_MS` (default 120000); writes use the handshake budget. Both settings accept 50-600000 ms. These are task cancellation deadlines, not a full OTP tick scheduler or hard real-time guarantees. Echo EPMD startup still has no deadline. The outbound client has one total `SHUNT_PROBE_MS` deadline (default 5000, range 50-600000), covering registration, lookup, handshake, and all responses.
+- Each accepted socket has two handshake-stage deadlines (name, then challenge/reply), both `SHUNT_HANDSHAKE_MS` (default 5000). The complete connected-frame read has `SHUNT_RECEIVE_MS` (default 120000); writes use the handshake budget. Both settings accept 50-600000 ms. These are task cancellation deadlines, not a full OTP tick scheduler or hard real-time guarantees. Echo EPMD startup uses the handshake budget separately for the TCP dial and the complete registration exchange. No readiness is announced before a successful registration. The outbound client has one total `SHUNT_PROBE_MS` deadline (default 5000, range 50-600000), covering registration, lookup, handshake, and all responses.
+- The echo server keeps one registration watcher alongside its four workers. EOF, I/O failure or unexpected data on the registered EPMD socket fails the scope and cancels and joins the workers before closing the listener and registration. There is no automatic reconnect, heartbeat, or guarantee of prompt detection of a silently partitioned TCP connection. This is a cooperative shutdown, not preemption of arbitrary handler code. The short-lived outbound probe still only holds its registration until its total deadline or exit.
 - A node name can be reserved by only one pending or active session. Duplicate connections are closed without replacing the earlier session. Reservations are released on failure, EOF, or timeout. A fresh attempt may need to retry until closure has been observed. No full OTP simultaneous-connect/alive negotiation. A local unauthenticated peer can temporarily reserve a name or occupy a slot.
 - 1 MiB frame limit, 64-level ETF nesting and bounded aggregate arity. No application-level outbound queue. Limits are not a production security audit.
 - ETF is a structural scanner with raw payload preservation, not a complete typed term model or canonicalizing encoder. UTF-8 atoms are length-bounded but not fully semantically validated. Unsupported fun/compressed/record/cache terms are rejected on the echo path. Mandatory flags are advertised to attempt modern OTP negotiation despite this subset; full compatibility is not claimed.

@@ -19,9 +19,10 @@ priv fn serve(fd: std.os.Fd, local: shunt.Identity, cookie: std.Redacted<str>, n
 }
 
 priv fn worker(listener: std.os.Fd, local: shunt.Identity, cookie: std.Redacted<str>, names: std.sync.Mutex<Set<str>>, limits: Limits) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, shunt.dist.RegisteredHandler } fails { std.sys.IoError } {
-    while true {
+    while !std.tasks.scope_cancelled() {
         let fd = std.sys.Net.accept(listener)?
         defer std.sys.Net.close_quiet(move fd)
+        if std.tasks.scope_cancelled() { return }
         // One owned socket per worker. Malformed/failed sessions must not
         // cancel siblings, and their reservation is released before reuse.
         let result: Option<()> = try serve(fd, local, cookie, names, limits)
@@ -29,11 +30,14 @@ priv fn worker(listener: std.os.Fd, local: shunt.Identity, cookie: std.Redacted<
     }
 }
 
-priv fn accept_peers(listener: std.os.Fd, local: shunt.Identity, cookie: std.Redacted<str>, limits: Limits) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, shunt.dist.RegisteredHandler } fails { std.sys.IoError } {
+priv fn accept_peers(listener: std.os.Fd, epmd: std.os.Fd, local: shunt.Identity, cookie: std.Redacted<str>, limits: Limits) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, shunt.dist.RegisteredHandler } fails { std.sys.IoError, shunt.Error, vasweft.Error } {
     let names = std.sync.Mutex.new(Set.new<str>())
     defer { let _ = std.sync.Mutex.into_inner(move names) }
-    // Four long-lived scoped workers; no per-accept task growth or application queue.
+    // Four long-lived scoped workers and one registration watcher. Loss of
+    // registration fails this scope, cancelling and joining every worker.
+    // The main function owns both descriptors until the scope has joined.
     let _ = all {
+        shunt.epmd.watch_registration(epmd)?,
         worker(listener, local, cookie, names, limits)?,
         worker(listener, local, cookie, names, limits)?,
         worker(listener, local, cookie, names, limits)?,
@@ -42,7 +46,7 @@ priv fn accept_peers(listener: std.os.Fd, local: shunt.Identity, cookie: std.Red
 }
 
 // Loopback only. Scope owns the concurrent workers and borrows the listener.
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, shunt.Error, vasweft.Error } {
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, shunt.Error, vasweft.Error, std.tasks.Timeout } {
     let args = std.os.args()
     if args.len() != 2 {
         std.sys.Stdio.write_out("usage: echo ALIVE HOST (cookie from SHUNT_COOKIE, optional ERL_EPMD_PORT, SHUNT_HANDSHAKE_MS, SHUNT_RECEIVE_MS)\n")?
@@ -69,13 +73,16 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.St
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     let local_port = std.sys.Net.local_port(listener)?
-    let epmd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()), .None)?
+    // Separate bounded dial and complete ALIVE2 exchange, both using the
+    // existing handshake budget. Do not publish readiness before registration.
+    let dial_timeout = std.os.Timespec { sec: limits.handshake_ms / 1000, nsec: (limits.handshake_ms % 1000) * 1000000 }
+    let epmd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()), .Some(dial_timeout))?
     defer std.sys.Net.close_quiet(move epmd)
-    let creation = shunt.register(epmd, alive, local_port)?
-    let local = shunt.Identity { name: "$alive@$host", creation }
-    std.sys.Stdio.write_out("listening: ${local.name} on 127.0.0.1:$local_port\n")?
     provide { std.tasks.PoolTasks, echo.handler.Demo } {
-        accept_peers(listener, local, cookie, limits)?
+        let creation = with_timeout(std.time.millis(limits.handshake_ms)) { shunt.register(epmd, alive, local_port)? }
+        let local = shunt.Identity { name: "$alive@$host", creation }
+        std.sys.Stdio.write_out("listening: ${local.name} on 127.0.0.1:$local_port\n")?
+        accept_peers(listener, epmd, local, cookie, limits)?
     }
     0
 }
