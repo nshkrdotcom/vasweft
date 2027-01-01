@@ -6,19 +6,19 @@ priv struct Limits {
     receive_ms: i64
 }
 
-priv fn serve(fd: std.os.Fd, local: shunt.Identity, cookie: std.Redacted<str>, names: std.sync.Mutex<Set<str>>, limits: Limits) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, shunt.dist.RegisteredHandler } fails { shunt.Error, vasweft.Error, std.sys.IoError, std.Malformed, std.os.Errno, std.tasks.Timeout } {
+priv fn serve(fd: std.os.Fd, local: shunt.Identity, cookie: std.Redacted<str>, names: std.sync.Mutex<vasweft.endpoint.Registry>, limits: Limits) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, shunt.dist.RegisteredHandler } fails { shunt.Error, vasweft.Error, std.sys.IoError, std.Malformed, std.os.Errno, std.tasks.Timeout } {
     let peer = with_timeout(std.time.millis(limits.handshake_ms)) { shunt.receive_name(fd)? }
     // Reserve by node name (not creation). A competing connection cannot
     // displace an established peer. Never hold this lock across I/O.
-    let claimed = names.with { mut live => live.insert(peer.name.clone()) }
-    if !claimed { fail shunt.Error.Rejected }
-    defer { names.with { mut live => let _ = live.remove(peer.name) } }
+    let claimed = names.with { mut live => let result: Option<u64> = try live.claim(peer.name); result }
+    let .Some(generation) = claimed else { fail shunt.Error.Rejected }
+    defer { names.with { mut live => let _ = live.release(peer.name, generation) } }
     with_timeout(std.time.millis(limits.handshake_ms)) { shunt.finish_handshake(fd, local, cookie)? }
     std.sys.Stdio.write_out("peer authenticated\n")?
     shunt.dist.serve(fd, peer, limits.receive_ms, limits.handshake_ms)?
 }
 
-priv fn worker(listener: std.os.Fd, local: shunt.Identity, cookie: std.Redacted<str>, names: std.sync.Mutex<Set<str>>, limits: Limits) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, shunt.dist.RegisteredHandler } fails { std.sys.IoError } {
+priv fn worker(listener: std.os.Fd, local: shunt.Identity, cookie: std.Redacted<str>, names: std.sync.Mutex<vasweft.endpoint.Registry>, limits: Limits) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, shunt.dist.RegisteredHandler } fails { std.sys.IoError } {
     while !std.tasks.scope_cancelled() {
         let fd = std.sys.Net.accept(listener)?
         defer std.sys.Net.close_quiet(move fd)
@@ -31,7 +31,9 @@ priv fn worker(listener: std.os.Fd, local: shunt.Identity, cookie: std.Redacted<
 }
 
 priv fn accept_peers(listener: std.os.Fd, epmd: std.os.Fd, local: shunt.Identity, cookie: std.Redacted<str>, limits: Limits) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, shunt.dist.RegisteredHandler } fails { std.sys.IoError, shunt.Error, vasweft.Error } {
-    let names = std.sync.Mutex.new(Set.new<str>())
+    let registry: Option<vasweft.endpoint.Registry> = try vasweft.endpoint.registry(4)
+    let .Some(owned) = registry else { fail shunt.Error.Rejected }
+    let names = std.sync.Mutex.new(move owned)
     defer { let _ = std.sync.Mutex.into_inner(move names) }
     // Four long-lived scoped workers and one registration watcher. Loss of
     // registration fails this scope, cancelling and joining every worker.

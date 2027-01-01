@@ -18,8 +18,8 @@ Vasweft explores how reusable, protocol-independent building blocks can serve
 both native Blood programs and existing Erlang/Elixir systems. Its first
 experiment is a hidden Erlang distribution endpoint (Shunt) and a native Blood
 peer, sharing bounded framing, byte cursors, a sequential request lifecycle,
-and the Blood standard library's
-real and simulated networking.
+and the Blood standard library's real and simulated networking. A local
+supervision demo shares a bounded endpoint registry with the Shunt listener.
 
 The longer-term research direction is composable distributed runtimes, with
 BEAM compatibility as one possible projection rather than the core architecture.
@@ -32,12 +32,15 @@ This is not a BEAM implementation, a complete Erlang node, or an actor framework
 The native `peer` app uses the core directly. The `echo` and `probe` apps use
 Shunt to interoperate with stock Erlang/Elixir nodes. Shunt owns EPMD discovery,
 cookie authentication, ETF and distribution routing; Vasweft owns shared
-bounded framing, byte cursors, a sequential request lifecycle and the native
-wire protocol. The probe also uses the core lifecycle directly; Shunt remains
-responsible for PID and ETF correlation. Both paths use the Blood standard
-library. Downward arrows show package dependencies; the top
-bidirectional arrows show wire interoperability. This depicts the current
-experiment, not a proposed full actor runtime.
+bounded framing, byte cursors, a sequential request lifecycle, a bounded local
+endpoint registry and the native wire protocol. The probe also uses the core
+lifecycle directly; the echo listener uses the endpoint registry for peer-name
+reservations. Shunt remains responsible for PID and ETF correlation. The local
+`runtime-demo` uses the registry with Blood tasks and channels, without a
+network connection. Downward arrows show the main package dependencies; apps
+also use Blood std directly. The top bidirectional arrows show wire
+interoperability. This depicts the current experiment, not a proposed full
+actor runtime.
 
 ## Current status
 
@@ -86,8 +89,11 @@ fixture runs, both 88-case independent wire runs, 37 unit tests, zero lint,
 five builds and live OTP/native acceptance. Turn 024 passed the expanded
 38-case Shunt fixture twice, both 20-case native fixture runs, both 88-case
 independent wire runs, 37 unit tests, zero lint, five builds and live OTP/native
-acceptance. Turn 025 introduces a shared connection-local request lifecycle;
-validate all existing suites and the new lifecycle unit tests before publishing.
+acceptance. Turn 025 passed 40 Blood tests, both 20-case native fixtures,
+both 38-case Shunt fixtures, both 88-case independent wire runs, zero lint,
+five builds and live OTP/native acceptance. Turn 026 adds a shared bounded
+endpoint registry and a small local supervision demonstration; validate the
+new tests and all existing acceptance suites before publication.
 Run the expanded suites after changes.
 See the limitations below before experimenting.
 
@@ -151,7 +157,52 @@ This component has no network capability, mailbox, task, or clock API. It is
 a first reusable runtime contract, not an actor system or concurrent request
 multiplexer.
 
-## Four experiments
+## Shared endpoint ownership
+
+`vasweft.endpoint.Registry` is an owner-local name-to-generation map with a
+caller-supplied positive capacity. `claim(name)` reserves an unused name and
+issues a monotonically increasing u64 generation. Duplicate names, full
+registries, empty names and generation exhaustion are rejected without changing
+existing entries. `resolve(name)` reports the live reservation, and
+`release(name, generation)` removes it only if the generation still matches.
+The generation is never recycled within that registry, including after all
+names have been released. It is not a globally unique or authenticated identity.
+Registry ownership, synchronization and name-size policy belong to the caller;
+the bound is live entry count, not an arbitrary allocation or byte quota.
+
+The echo listener shares one registry protected by the existing Blood mutex
+and keeps its four worker slots. It reserves the full node name before the
+cookie handshake and releases it on scope exit. No lock is held across I/O,
+no wire identity changed, and a failed competitor cannot replace the existing
+reservation. `runtime-demo` uses the same contract under a single supervisor.
+
+## Local supervision experiment
+
+```sh
+./build/runtime-demo
+# restarted counter: 5; sibling: 11
+```
+
+`apps/runtime-demo` uses Blood's scoped tasks and bounded `std.sync.Channel`
+mailboxes directly. Its supervisor registers two named counters, owns their
+mailboxes, and checks the live generation before each nonblocking enqueue.
+The first counter processes `Add(2)`, exits on a deliberately injected `Crash`,
+and leaves `Add(99)` queued. A fourth enqueue is rejected because the mailbox
+is full. The supervisor joins the failed worker, closes/releases its mailbox,
+removes its reservation and starts one fresh incarnation. Stale dispatch and
+stale release are rejected; the replacement processes only `Add(5)` and `Stop`.
+A sibling remains in the same task scope, receives `Add(7)` and `Add(4)` on
+either side of the restart, and finishes with 11. Failure is an explicit exit
+value, not an unhandled trap; the demo does not replay old queued work. A
+five-second cooperative total timeout bounds the scripted run.
+
+The mailbox/worker policy is application code, not a generalized actor API.
+There is no transport, remote mailbox, durable state, crash recovery after
+process loss, dynamic restart tree, or delivery guarantee. This is the first
+local composition experiment beyond the wire protocols. The build script also
+runs the compiled demo and checks its exact output.
+
+## Four networking experiments
 
 ### A. Erlang distribution endpoint
 
@@ -316,8 +367,11 @@ rejects a stale creation identifier and a reply to the previous synthetic PID. N
 apps/echo  -> packages/shunt -> packages/vasweft -> Blood std.sys.Net
 apps/probe ---------^
 apps/peer  -----------------> packages/vasweft -> Blood std.sys.Net
-                                                   | Live / SimHost
+apps/runtime-demo ----------> packages/vasweft    | Live / SimHost
+apps/runtime-demo ----------> Blood std.tasks / std.sync.Channel
 packages/vasweft/lib.blood    checked cursor, length framing, native protocol
+packages/vasweft/sequence.blood  connection-local sequential request lifecycle
+packages/vasweft/endpoint.blood  bounded name reservations and generations
 packages/shunt/lib.blood   EPMD registration, identity, both handshake roles
 packages/shunt/epmd.blood  EPMD lookup and registration watcher
 packages/shunt/probe.blood echo and description application protocols
@@ -327,9 +381,11 @@ apps/echo/handler.blood    demo echo/ping and info application layer
 apps/echo/main.blood       listener, EPMD lifetime, four scoped session workers
 apps/peer/main.blood       bounded native TCP client and server batch
 apps/probe/main.blood      bounded sequential Erlang-distribution client
+apps/runtime-demo/main.blood  scripted local bounded-mailbox supervision
 ```
 
-The shared Vasweft package remains checked framing and byte access; native
+The shared Vasweft package includes checked framing, byte access, sequential
+request lifecycle and bounded local endpoint reservations; native
 socket polymorphism comes from Blood itself. Shunt now has a shareable
 `RegisteredHandler` service: `accepts` selects registered names and `respond`
 receives borrowed sender/payload bytes for a structurally valid ETF term.
@@ -355,7 +411,8 @@ No Erlang types or dependency in `packages/vasweft`.
 - 1 MiB frame limit, 64-level ETF nesting and bounded aggregate arity. Each structural ETF scan also allows at most 65,536 term dispatches in total, including the root, nested containers, every map key/value and list tail. A binary or string is one dispatch regardless of byte length; embedded node-name atoms inside PID/ref/port leaf terms are bounded fields rather than separate dispatches. The complete message term includes its application wrapper. Each scan gets a fresh budget; unknown destinations and unrelated reply PIDs retain their ignore policy. Exceeding the budget fails the handled exchange/session, not unrelated peers. No application-level outbound queue. These are local subset limits, not an OTP protocol rule or a production security audit.
 - ETF is a structural scanner with raw payload preservation, not a complete typed term model or canonicalizing encoder. UTF-8 atoms are length-bounded but not fully semantically validated. Unsupported fun/compressed/record/cache terms are rejected on the echo path. Mandatory flags are advertised to attempt modern OTP negotiation despite this subset; full compatibility is not claimed.
 - The outbound client accepts a matching `SEND` reply for the current synthetic PID and expected application payload (exact binary for echo, fixed description tuple for describe). At most 32 sequential requests per connection; no pipelining, mailbox, arbitrary remote calls, or remote process creation. Wrong-PID and unrelated control traffic is ignored; a malformed or wrong-payload reply to the current PID aborts the batch. The deadline cannot be extended by ticks, unrelated messages, or a successful earlier exchange. PID correlation is not cryptographic authentication of an application response.
-- The demo handles named echo/ping and `vasweft_info`; unknown destination/control operations are ignored. Modern control PIDs for handled names must identify the authenticated node and creation; the echo-specific embedded reply PID must exactly match the sender. Handlers run synchronously on a session worker and are not separately deadline-bounded; long/blocking application code can occupy that slot. The service contract does not bound arbitrary handler allocations or confer an independent security sandbox. No actual Erlang processes, links, monitors, aliases, remote spawn, fragments, atom caches, or supervision are provided. Node-down detection in the live test is performed by stock OTP when the socket closes.
+- The demo handles named echo/ping and `vasweft_info`; unknown destination/control operations are ignored. Modern control PIDs for handled names must identify the authenticated node and creation; the echo-specific embedded reply PID must exactly match the sender. Handlers run synchronously on a session worker and are not separately deadline-bounded; long/blocking application code can occupy that slot. The service contract does not bound arbitrary handler allocations or confer an independent security sandbox. No actual Erlang processes, links, monitors, aliases, remote spawn, fragments, atom caches, or Erlang supervision are provided. Node-down detection in the live test is performed by stock OTP when the socket closes.
+- The local runtime demo is a scripted, in-process, bounded experiment with explicit worker exit values and one restart. It does not recover from traps, OS process loss or arbitrary user-code failure, and does not promise remote delivery or persistence. Blood ownership checking is pre-alpha.
 - MD5 is used only because Erlang distribution requires it; it is not a modern security protocol. `std.Redacted` avoids accidental logging; no memory-zeroization promise.
 
 ## References

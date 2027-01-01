@@ -1,0 +1,182 @@
+namespace runtime_demo
+
+// A local experiment, not a new wire protocol. Each counter incarnation owns
+// its state. The supervisor owns the bounded mailbox and the name reservation.
+@derive(Copy)
+priv enum Message { Add { amount: u64 }, Crash, Stop }
+@derive(Copy, std.Eq)
+priv enum Delivery { Accepted, Stale, Full, Closed }
+@derive(Copy)
+priv enum Exit { Stopped { total: u64 }, Failed { total: u64 }, Closed { total: u64 } }
+@derive(Copy)
+priv enum Error { Unexpected }
+
+priv linear struct Mailbox {
+    priv name: str,
+    priv generation: u64,
+    priv channel: std.sync.Channel<Message>
+}
+
+priv fn start(mut registry: vasweft.endpoint.Registry, name: str, capacity: u64) -> Mailbox fails { vasweft.endpoint.Error, Error } {
+    // Channel.new(0) is unbounded; this demonstration forbids it.
+    if capacity == 0 { fail .Unexpected }
+    let generation = registry.claim(name)?
+    Mailbox { name: name.clone(), generation, channel: std.sync.Channel.new<Message>(capacity) }
+}
+
+priv fn dispatch(registry: vasweft.endpoint.Registry, mailbox: Mailbox, generation: u64, msg: Message) -> Delivery {
+    if generation != mailbox.generation || registry.resolve(mailbox.name) != .Some(generation) { return .Stale }
+    match mailbox.channel.try_send(msg) {
+        .Ok(_) => .Accepted,
+        .Err(.Full { item: _ }) => .Full,
+        .Err(.Closed { item: _ }) => .Closed
+    }
+}
+
+priv fn counter(channel: std.sync.Channel<Message>) -> Exit {
+    let total = 0u64
+    loop {
+        let msg: Option<Message> = try channel.recv()
+        let .Some(message) = msg else { return .Closed { total } }
+        match message {
+            .Add { amount } => {
+                if amount > std.u64.MAX - total { return .Failed { total } }
+                total += amount
+            },
+            .Crash => return .Failed { total },
+            .Stop => return .Stopped { total }
+        }
+    }
+}
+
+priv fn run_worker(channel: std.sync.Channel<Message>) -> Exit needs { std.tasks.Tasks } {
+    scope {
+        let child = fork { counter(channel) }
+        std.tasks.Task.join_ok(move child)
+    }
+}
+
+// Join before retiring a generation. Drop its queued work rather than replay
+// it into a replacement. This is a deliberately bounded, at-most-one-restart
+// demonstration; failure policy is application-owned, not in the registry.
+priv fn retire(mut registry: vasweft.endpoint.Registry, move mailbox: Mailbox) -> bool {
+    let Mailbox { name, generation, channel } = move mailbox
+    channel.close()
+    std.sync.Channel.release(move channel)
+    registry.release(name, generation)
+}
+
+priv fn restart_counter(mut registry: vasweft.endpoint.Registry) -> u64 needs { std.tasks.Tasks } fails { vasweft.endpoint.Error, Error } {
+    let stale = {
+        let first = start(mut registry, "counter", 3)?
+        defer { let _ = retire(mut registry, move first) }
+        let generation = first.generation
+        // Queue before the worker starts: saturation and FIFO are deterministic.
+        if dispatch(registry, first, generation, .Add { amount: 2 }) != .Accepted { fail .Unexpected }
+        if dispatch(registry, first, generation, .Crash) != .Accepted { fail .Unexpected }
+        if dispatch(registry, first, generation, .Add { amount: 99 }) != .Accepted { fail .Unexpected }
+        if dispatch(registry, first, generation, .Stop) != .Full { fail .Unexpected }
+        let .Failed { total: lost } = run_worker(first.channel) else { fail .Unexpected }
+        if lost != 2 || first.channel.len() != 1 { fail .Unexpected }
+        generation
+    }
+    if registry.resolve("counter").is_some() { fail .Unexpected }
+    let restarted = {
+        let second = start(mut registry, "counter", 2)?
+        defer { let _ = retire(mut registry, move second) }
+        let fresh = second.generation
+        if fresh == stale { fail .Unexpected }
+        if dispatch(registry, second, stale, .Add { amount: 99 }) != .Stale { fail .Unexpected }
+        if registry.release("counter", stale) { fail .Unexpected }
+        if dispatch(registry, second, fresh, .Add { amount: 5 }) != .Accepted { fail .Unexpected }
+        if dispatch(registry, second, fresh, .Stop) != .Accepted { fail .Unexpected }
+        let .Stopped { total } = run_worker(second.channel) else { fail .Unexpected }
+        total
+    }
+    if registry.resolve("counter").is_some() { fail .Unexpected }
+    restarted
+}
+
+// The sibling stays in the same owning scope across the counter restart.
+// It receives more work afterwards, not a replacement or replay. Expected
+// worker failure is a value; it does not fail the structured task scope.
+priv fn supervise(mut registry: vasweft.endpoint.Registry, sibling: Mailbox, channel: std.sync.Channel<Message>) -> (u64, u64) needs { std.tasks.Tasks } fails { Error } {
+    let other = sibling.generation
+    scope {
+        let child = fork { counter(channel) }
+        let restarted: Option<u64> = try restart_counter(mut registry)
+        let continued = restarted.is_some() && registry.resolve("sibling") == .Some(other) &&
+            dispatch(registry, sibling, other, .Add { amount: 4 }) == .Accepted &&
+            dispatch(registry, sibling, other, .Stop) == .Accepted
+        // Close before joining even on failure: no stranded receiver.
+        channel.close()
+        let outcome = std.tasks.Task.join_ok(move child)
+        let .Some(total) = restarted else { fail .Unexpected }
+        let .Stopped { total: sibling_total } = outcome else { fail .Unexpected }
+        if !continued || total != 5 || sibling_total != 11 { fail .Unexpected }
+        (total, sibling_total)
+    }
+}
+
+priv fn run() -> (u64, u64) needs { std.tasks.Tasks } fails { vasweft.endpoint.Error, Error } {
+    let registry = vasweft.endpoint.registry(2)?
+    let result = {
+        let sibling = start(mut registry, "sibling", 3)?
+        defer { let _ = retire(mut registry, move sibling) }
+        if dispatch(registry, sibling, sibling.generation, .Add { amount: 7 }) != .Accepted { fail .Unexpected }
+        supervise(mut registry, sibling, sibling.channel)?
+    }
+    if registry.resolve("sibling").is_some() { fail .Unexpected }
+    result
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, vasweft.endpoint.Error, Error, std.tasks.Timeout } {
+    let (restarted, sibling) = provide { std.tasks.PoolTasks } { with_timeout(std.time.millis(5000)) { run()? } }
+    std.sys.Stdio.write_out("restarted counter: $restarted; sibling: $sibling\n")?
+    0
+}
+
+test "local supervisor bounds mailboxes and restarts only the failed generation" {
+    provide { std.tasks.PoolTasks } {
+        let (restarted, sibling) = with_timeout(std.time.millis(5000)) { run()? }
+        assert restarted == 5 && sibling == 11
+    }
+}
+
+test "local mailbox refuses foreign stale and closed deliveries" {
+    let registry = vasweft.endpoint.registry(2)?
+    let a = start(mut registry, "a", 1)?
+    defer { let _ = retire(mut registry, move a) }
+    let b = start(mut registry, "b", 1)?
+    defer { let _ = retire(mut registry, move b) }
+    assert dispatch(registry, a, b.generation, .Stop) == .Stale
+    assert a.channel.len() == 0
+    assert dispatch(registry, a, a.generation, .Add { amount: 3 }) == .Accepted
+    assert dispatch(registry, a, a.generation, .Stop) == .Full
+    a.channel.close()
+    assert dispatch(registry, a, a.generation, .Stop) == .Closed
+    let .Closed { total } = counter(a.channel) else { assert false; return }
+    assert total == 3
+    assert registry.release("b", b.generation)
+    assert dispatch(registry, b, b.generation, .Stop) == .Stale
+    assert b.channel.len() == 0
+}
+
+test "local mailbox cannot be unbounded and counter overflow fails only that worker" {
+    let registry = vasweft.endpoint.registry(1)?
+    let bad = try {
+        let unbounded = start(mut registry, "unbounded", 0)?
+        let _ = retire(mut registry, move unbounded)
+        false
+    } catch {
+        Error.Unexpected => true,
+        _ => ?
+    }
+    assert bad && registry.resolve("unbounded").is_none()
+    let a = start(mut registry, "a", 2)?
+    defer { let _ = retire(mut registry, move a) }
+    assert dispatch(registry, a, a.generation, .Add { amount: std.u64.MAX }) == .Accepted
+    assert dispatch(registry, a, a.generation, .Add { amount: 1 }) == .Accepted
+    let .Failed { total } = counter(a.channel) else { assert false; return }
+    assert total == std.u64.MAX
+}

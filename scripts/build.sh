@@ -15,3 +15,11 @@ mkdir -p build
 "$BLOOD" build probe.main -o build/probe
 "$BLOOD" build native_fixture.main -o build/native-fixture
 "$BLOOD" build shunt_fixture.main -o build/shunt-fixture
+"$BLOOD" build runtime_demo.main -o build/runtime-demo
+# Independent CLI smoke expectation; the demo itself checks every transition.
+output=$(timeout 15s build/runtime-demo)
+if [[ "$output" != 'restarted counter: 5; sibling: 11' ]]; then
+  printf 'Unexpected runtime demo output: %s\n' "$output" >&2
+  exit 1
+fi
+printf 'PASS runtime-demo: %s\n' "$output"

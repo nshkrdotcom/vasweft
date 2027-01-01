@@ -1,0 +1,7 @@
+Package {
+    name: "runtime_demo",
+    version: "0.1.0",
+    entry: "runtime_demo.main",
+    caps: [.Net, .Stdio, .Scheduler],
+    deps: [Dep { name: "vasweft", caps: [.Net] }]
+}
