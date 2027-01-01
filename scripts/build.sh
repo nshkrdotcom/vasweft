@@ -22,10 +22,8 @@ BLOOD_ABS=$(realpath "$(command -v "$BLOOD")")
 "$BLOOD" build probe.main -o build/probe
 "$BLOOD" build native_fixture.main -o build/native-fixture
 "$BLOOD" build shunt_fixture.main -o build/shunt-fixture
-"$BLOOD" build stateless_service.main -o build/stateless-service
 "$BLOOD" build local_worker.main -o build/local-worker
 "$BLOOD" build pooled_worker.main -o build/pooled-worker
-"$BLOOD" build native_call.main -o build/native-call
 "$BLOOD" build cluster_example.main -o build/cluster-example
 "$BLOOD" build federated_worker.main -o build/federated-worker
 # Run the independent typed worker with no network capability.
@@ -50,6 +48,17 @@ check_consumer() {
     [[ "$output" == "$expected" ]]
     printf 'PASS independent %s: %s\n' "$name" "$output"
 }
+# The remote pair used by mandatory process/wire acceptance must itself
+# build without Pulse, Shunt, topology, or any other application package.
+root="$consumer/remote"
+mkdir -p "$root/apps" "$root/packages"
+cp examples/remote/workspace.blood "$root/workspace.blood"
+cp -a apps/stateless-service apps/native-call "$root/apps/"
+cp -a packages/vasweft packages/vasweft-identity packages/vasweft-service packages/vasweft-rpc "$root/packages/"
+binaries=$(realpath build)
+(cd "$root" && "$BLOOD_ABS" check && "$BLOOD_ABS" build stateless_service.main -o stateless-service && "$BLOOD_ABS" build native_call.main -o native-call)
+cp "$root/stateless-service" "$root/native-call" "$binaries/"
+printf 'PASS independent remote: selected packages only; process and wire fixtures exercise these binaries\n'
 check_consumer dispatch 'independent dispatch: typed jobs; selected fresh replacement' vendor/pulse packages/vasweft-execution
 check_consumer bindings 'independent bindings: typed admission; scoped retirement; sibling retained; quiescent' packages/vasweft-identity packages/vasweft-service
 check_consumer observation 'independent observation: local catalogs; retarget; delayed result fenced' packages/vasweft-identity packages/vasweft-topology

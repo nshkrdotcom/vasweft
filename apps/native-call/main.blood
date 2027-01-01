@@ -52,22 +52,30 @@ priv fn run_calls(args: Vec<str>, health: vasweft_rpc.client.HealthLimits, budge
     result ?? 1u8
 }
 
-priv fn call_session(session: vasweft_rpc.client.Session, args: Vec<str>, until: vasweft_service.Deadline) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+priv fn call_session(session: vasweft_rpc.client.Session, args: Vec<str>, until: vasweft_service.Deadline) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let count = (args.len() - 4) / 2
     let names = Vec.new<str>()
     for i in 0..count { names.push(args[4 + 2 * i].clone()) }
     let .Ok(refs) = session.resolve_endpoints(names, until) else { return 3 }
     if args[0] == "arrivals" {
-        let calls = Vec.new<vasweft_rpc.client.Operation>()
-        for i in 0..count { calls.push(vasweft_rpc.client.call(refs[i], std.bytes.Bytes.from_vec(std.bytes.of_str(args[5 + 2 * i])))) }
-        let .Ok(results) = session.invoke_arrivals(calls, until) else { return 3 }
+        let calls = Vec.new<vasweft_rpc.client.Call>()
+        for i in 0..count { calls.push(vasweft_rpc.client.Call { endpoint: refs[i].clone(), payload: std.bytes.Bytes.from_vec(std.bytes.of_str(args[5 + 2 * i])) }) }
+        let .Ok(results) = session.invoke_arrivals(move calls, until) else { return 3 }
         for item in results { std.sys.Stdio.write_out("${item.index} ")?; show(item.outcome)? }
         return 0
     }
-    // Independent typed callers share one session. No consumer synthesizes a
-    // response from a local failure or associates names with raw reply IDs.
-    let results = std.tasks.for_n_bounded(count, count, |i| {
-        session.invoke(refs[i], std.bytes.Bytes.from_vec(std.bytes.of_str(args[5 + 2 * i])), until)
+    // Independently reserve each call before waiting in input order. The
+    // owning session overlaps them without a task and waiter per submission.
+    let pending = Vec.new<std.Result<vasweft_rpc.client.Ticket, vasweft_service.Rejection>>()
+    for i in 0..count {
+        pending.push(session.submit(vasweft_rpc.client.Call { endpoint: refs[i].clone(), payload: std.bytes.Bytes.from_vec(std.bytes.of_str(args[5 + 2 * i])) }, until))
+    }
+    let results = Vec.new<vasweft_service.Outcome>()
+    std.Vec.drain_with(move pending, |move submitted| {
+        results.push(match move submitted {
+            .Ok(ticket) => ticket.wait(until.remaining_ns(std.perf.now_ns())),
+            .Err(cause) => vasweft_service.rejected(cause)
+        })
     })
     for result in results { show(result)? }
     0

@@ -1,8 +1,18 @@
-# Vasweft
+# Vasweft 🩸
+
+<img src="assets/vasweft-icon.svg" alt="Vasweft blood-drop and weft mark" width="96" align="right">
+
+> A native Blood experiment in distributed runtime composition and Erlang interoperability.
+
+[![Blood](https://img.shields.io/badge/written_in-Blood-ff1739?style=flat-square)](https://blood-lang.org)
 
 An experimental Blood-native framework for constructing independently composed local and distributed runtimes. Application code selects identity, execution, communication and lifetime through ordinary packages, typed values, effects and layers. No required actor engine, universal runtime owner, networking or persistence.
 
-**Experimental, not production-ready.** Native RPC is plaintext and unauthenticated; use loopback by default and controlled trusted development networks only. A claimed peer name is not an authenticated principal. Shunt implements a bounded subset of Erlang distribution; cookie authentication is not encrypted transport. Do not expose either projection to untrusted peers. See the [technical guide](docs/guide.md#limits--safety) for precise limitations.
+**Early pre-alpha; experimental, not production-ready.** Blood has no backward compatibility before 1.0, its ownership checker has known gaps, and its crypto and TLS implementations are unaudited. Native RPC is plaintext and unauthenticated; use loopback by default and controlled trusted development networks only. A claimed peer name is not an authenticated principal. Shunt implements a bounded subset of Erlang distribution; cookie authentication is not encrypted transport. Do not expose either projection to untrusted peers. See the [technical guide](docs/guide.md#limits--safety) for precise limitations.
+
+## Architecture
+
+![Implemented composition and package boundaries](assets/vasweft-architecture.svg)
 
 ## Select the mechanisms you need
 
@@ -30,7 +40,7 @@ python3 -u tests/wire.py
 python3 -u tests/live.py
 ```
 
-The final command launches actual stock EPMD and OTP/Elixir peers. Exit 77 means unavailable, not successful interoperability. Native fixtures and the independent wire oracle exercise real compiled processes and sockets. Do not infer Windows qualification from Linux.
+The final command launches actual stock EPMD and OTP/Elixir peers. Exit 77 means unavailable, not successful interoperability. Native fixtures and the independent wire oracle exercise real compiled processes and sockets. The stateless server and native client are built in the isolated remote consumer workspace, not the complete application workspace. Do not infer Windows qualification from Linux.
 
 ## Try a direct service
 
@@ -49,4 +59,7 @@ Expected: `ok bytes=3 sum=294 zeros=0`. `direct` performs a consuming named exch
 - [Bounded workload characterization](docs/measurements.md) — reproducible comparison of direct connections and session reuse, not a performance or production-readiness claim.
 - [Engineering constraints](AGENTS.md) — implementation boundaries and acceptance policy.
 
-Built with [Blood](https://blood-lang.org). Unofficial community experiment, not affiliated with or endorsed by Anomaly. [MIT license](LICENSE). [Project artwork](assets/README.md).
+Built with [Blood](https://blood-lang.org). An unofficial community experiment,
+not affiliated with or endorsed by Anomaly. [Project artwork](assets/README.md).
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)

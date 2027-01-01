@@ -1,7 +1,7 @@
 namespace vasweft_rpc
 
 @derive(Copy)
-pub enum Error { Configuration, WrongPeer, Busy, Closed, Cancelled, Deadline }
+pub enum Error { Configuration, WrongPeer, Cancelled, Deadline }
 
 /// Local observation only: a transport ending is not a request outcome.
 /// No peer-controlled text or payload is retained in the report.

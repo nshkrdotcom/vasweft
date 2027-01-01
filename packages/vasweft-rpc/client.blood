@@ -135,7 +135,7 @@ priv fn close_session(move s: Session) {
     std.sync.Channel.release(move wake)
 }
 
-@sealed pub struct Operation {
+priv struct Operation {
     priv name: str,
     priv target: str,
     priv incarnation: vasweft_identity.reference.Incarnation,
@@ -146,39 +146,48 @@ priv fn close_session(move s: Session) {
 priv fn resolve_for(owner: vasweft_identity.reference.Identity, name: str) -> Operation {
     Operation { name: name.clone(), target: owner.name.clone(), incarnation: owner.incarnation, generation: 0, kind: .Resolve, payload: std.bytes.Bytes.new() }
 }
-pub fn call(endpoint: vasweft_identity.reference.Endpoint, move payload: std.bytes.Bytes) -> Operation {
+/// Application-selected exact call; no wire opcode, ID or claimed reply.
+pub struct Call { pub endpoint: vasweft_identity.reference.Endpoint, pub payload: std.bytes.Bytes }
+priv fn call_op(move request: Call) -> Operation {
+    let Call { endpoint, payload } = move request
     Operation { name: endpoint.name.clone(), target: endpoint.node.name.clone(), incarnation: endpoint.node.incarnation, generation: endpoint.generation, kind: .Call, payload }
+}
+priv fn call_rejection(owner: vasweft_identity.reference.Identity, ref: vasweft_identity.reference.Endpoint, size: u64, until: vasweft_service.Deadline) -> Option<vasweft_service.Rejection> {
+    if !until.valid() || !vasweft_identity.reference.valid_name(ref.name) || ref.generation == 0 || size > vasweft_service.MAX_PAYLOAD { return .Some(.Invalid) }
+    if ref.node != owner { return .Some(.Stale) }
+    .None
 }
 
 /// Atomically reserve correlation entries and enqueue frames, not network I/O.
-/// A thrown error means this group never entered the outgoing queue.
-priv fn enqueue(s: Session, ops: Vec<Operation>, completions: std.sync.Channel<Completion>, until: vasweft_service.Deadline) -> u64 fails { vasweft.Error, vasweft_rpc.Error } {
+/// An error result means this group never entered the outgoing queue.
+priv fn enqueue(s: Session, ops: Vec<Operation>, completions: std.sync.Channel<Completion>, until: vasweft_service.Deadline) -> std.Result<u64, vasweft_service.Rejection> {
     let count = ops.len()
-    if !until.valid() || count == 0 || count > s.capacity { fail vasweft_rpc.Error.Configuration }
-    if std.tasks.scope_cancelled() { fail vasweft_rpc.Error.Cancelled }
+    if !until.valid() || count == 0 || count > s.capacity { return .Err(.Invalid) }
+    if std.tasks.scope_cancelled() { return .Err(.Cancelled) }
     s.state.with { mut state =>
-        if std.tasks.scope_cancelled() { fail vasweft_rpc.Error.Cancelled }
-        if state.closed { fail vasweft_rpc.Error.Closed }
-        if count > s.capacity - state.pending.len_linear() { fail vasweft_rpc.Error.Busy }
-        if count > std.u64.MAX - state.next { fail vasweft_rpc.Error.Configuration }
+        if std.tasks.scope_cancelled() { return .Err(.Cancelled) }
+        if state.closed { return .Err(.Closed) }
+        if count > s.capacity - state.pending.len_linear() { return .Err(.Busy) }
+        if count > std.u64.MAX - state.next { return .Err(.Invalid) }
         let first = state.next
         let remaining = until.remaining_ms(std.perf.now_ns())
-        if remaining == 0 { fail vasweft_rpc.Error.Deadline }
+        if remaining == 0 { return .Err(.Deadline) }
         let packets = Vec.new<Outgoing>()
         for i in 0..count {
             let op = ops[i]
-            if op.target != s.remote.name { fail vasweft_rpc.Error.WrongPeer }
-            let packet = vasweft_rpc.message.request(first + i, op.kind, op.name, op.incarnation, op.generation, op.payload.view_of(), remaining)?
+            if op.target != s.remote.name { return .Err(.Stale) }
+            let encoded: Option<std.bytes.Bytes> = try vasweft_rpc.message.request(first + i, op.kind, op.name, op.incarnation, op.generation, op.payload.view_of(), remaining)
+            let .Some(packet) = encoded else { return .Err(.Invalid) }
             packets.push(Outgoing { id: first + i, packet, deadline: until })
         }
         // The reader must acquire this same lock before resolving a response,
         // so it cannot see a frame without its pending entry.
-        if std.tasks.scope_cancelled() { fail vasweft_rpc.Error.Cancelled }
-        if until.remaining_ms(std.perf.now_ns()) == 0 { fail vasweft_rpc.Error.Deadline }
+        if std.tasks.scope_cancelled() { return .Err(.Cancelled) }
+        if until.remaining_ms(std.perf.now_ns()) == 0 { return .Err(.Deadline) }
         match s.outgoing.try_send(move packets) {
             .Ok(_) => {},
-            .Err(.Full { item: _ }) => { fail vasweft_rpc.Error.Busy },
-            .Err(.Closed { item: _ }) => { fail vasweft_rpc.Error.Closed }
+            .Err(.Full { item: _ }) => { return .Err(.Busy) },
+            .Err(.Closed { item: _ }) => { return .Err(.Closed) }
         }
         let admitted_ns = std.perf.now_ns()
         for i in 0..count {
@@ -187,7 +196,7 @@ priv fn enqueue(s: Session, ops: Vec<Operation>, completions: std.sync.Channel<C
         }
         state.next += count
         let _ = s.wake.try_send(true)
-        first
+        .Ok(first)
     }
 }
 
@@ -322,30 +331,33 @@ pub fn Connection.with_running<T: ?Discard>(move c: Connection, body: Session ->
     }
 }
 
-/// A single independently admitted operation, with a privately owned reply.
-/// Abandoning a ticket is not remote cancellation or evidence of non-execution.
-/// Its correlation slot remains reserved until the reply arrives or the
-/// session stops; otherwise a legitimate late reply would corrupt the stream.
-pub linear struct Ticket {
-    pub id: u64,
+/// A locally reserved exact call, with an independently owned completion.
+/// Abandonment is not cancellation; possible execution retains correlation.
+@sealed pub linear struct Ticket {
+    priv id: u64,
     priv response: std.sync.Channel<Completion>,
     priv until: vasweft_service.Deadline
 }
-pub fn Session.submit(s: Session, move op: Operation, until: vasweft_service.Deadline) -> Ticket fails { vasweft.Error, vasweft_rpc.Error } {
+priv fn reserve(s: Session, move op: Operation, until: vasweft_service.Deadline) -> std.Result<Ticket, vasweft_service.Rejection> {
     let response = std.sync.Channel.new<Completion>(1)
-    errdefer { response.close(); std.sync.Channel.release(move response) }
     let ops = Vec.new<Operation>()
     ops.push(move op)
-    let id = enqueue(s, ops, response, until)?
-    Ticket { id, response, until }
+    match enqueue(s, ops, response, until) {
+        .Ok(id) => .Ok(Ticket { id, response, until }),
+        .Err(cause) => { response.close(); std.sync.Channel.release(move response); .Err(cause) }
+    }
 }
-/// Writer-proven expiry or retirement before write start is distinct from an
-/// unresolved request. A waiting caller may time out before that proof arrives.
+/// Reserve one exact call without waiting. Failure here proves no send;
+/// successful reservation does not prove that the remote handler admitted it.
+pub fn Session.submit(s: Session, move request: Call, until: vasweft_service.Deadline) -> std.Result<Ticket, vasweft_service.Rejection> {
+    if call_rejection(s.remote, request.endpoint, request.payload.len(), until) is .Some(cause) { return .Err(cause) }
+    reserve(s, call_op(move request), until)
+}
 @derive(Copy)
-pub enum WaitFailure { NotSent(vasweft_service.Rejection), Uncertain(vasweft_service.Uncertainty) }
+priv enum WaitFailure { NotSent(vasweft_service.Rejection), Uncertain(vasweft_service.Uncertainty) }
 /// Wait never renews the operation's submission deadline. An earlier local
 /// wait timeout does not cancel the remote operation or remove its slot.
-pub fn Ticket.wait(move t: Ticket, budget_ns: u64) -> std.Result<vasweft_rpc.message.Response, WaitFailure> {
+priv fn Ticket.wait_response(move t: Ticket, budget_ns: u64) -> std.Result<vasweft_rpc.message.Response, WaitFailure> {
     let Ticket { id: _, response, until } = move t
     defer { response.close(); std.sync.Channel.release(move response) }
     match response.recv_timeout(std.num.min(budget_ns, until.remaining_ns(std.perf.now_ns()))) {
@@ -353,6 +365,11 @@ pub fn Ticket.wait(move t: Ticket, budget_ns: u64) -> std.Result<vasweft_rpc.mes
         .Err(.Timeout) => if std.tasks.scope_cancelled() { .Err(.Uncertain(.Interrupted)) } else { .Err(.Uncertain(.Deadline)) },
         .Err(.Closed) => .Err(.Uncertain(.Interrupted))
     }
+}
+/// Consume a submitted call and return the same typed outcome as invoke.
+/// An earlier wait bound never extends its original submission deadline.
+pub fn Ticket.wait(move t: Ticket, budget_ns: u64) -> vasweft_service.Outcome {
+    call_outcome(t.wait_response(budget_ns))
 }
 pub fn Ticket.abandon(move t: Ticket) {
     let Ticket { id: _, response, until: _ } = move t
@@ -382,7 +399,7 @@ priv fn call_outcome(result: std.Result<vasweft_rpc.message.Response, WaitFailur
 priv struct Group { first: u64, entries: Vec<Completion> }
 /// Reserve the complete group atomically. Return actual completions in
 /// arrival order, then unresolved entries. No extra per-operation tasks.
-priv fn group(s: Session, ops: Vec<Operation>, until: vasweft_service.Deadline) -> Group needs { std.tasks.Tasks } fails { vasweft.Error, vasweft_rpc.Error } {
+priv fn group(s: Session, ops: Vec<Operation>, until: vasweft_service.Deadline) -> std.Result<Group, vasweft_service.Rejection> {
     let count = ops.len()
     let completions = std.sync.Channel.new<Completion>(s.capacity)
     defer { completions.close(); std.sync.Channel.release(move completions) }
@@ -402,16 +419,19 @@ priv fn group(s: Session, ops: Vec<Operation>, until: vasweft_service.Deadline) 
             entries.push(Completion.Unresolved(first + i, cause))
         }
     }
-    Group { first, entries }
+    .Ok(Group { first, entries })
 }
 /// A call outcome with its original input index, in completion arrival order
 /// (unresolved entries follow). Group rejection occurs before any send.
 pub struct Arrival { pub index: u64, pub outcome: vasweft_service.Outcome }
-pub fn Session.invoke_arrivals(s: Session, ops: Vec<Operation>, until: vasweft_service.Deadline) -> std.Result<Vec<Arrival>, vasweft_service.Rejection> needs { std.tasks.Tasks } {
-    for op in ops {
-        if op.target != s.remote.name || op.incarnation != s.remote.incarnation { return .Err(.Stale) }
+pub fn Session.invoke_arrivals(s: Session, move calls: Vec<Call>, until: vasweft_service.Deadline) -> std.Result<Vec<Arrival>, vasweft_service.Rejection> {
+    if calls.is_empty() || calls.len() > s.capacity { return .Err(.Invalid) }
+    let ops = Vec.new<Operation>()
+    for request in calls {
+        if call_rejection(s.remote, request.endpoint, request.payload.len(), until) is .Some(cause) { return .Err(cause) }
     }
-    let grouped = group_checked(s, ops, until)?
+    std.Vec.drain_with(move calls, |move request| { ops.push(call_op(move request)) })
+    let grouped = group(s, ops, until)?
     let results = Vec.new<Arrival>()
     for entry in grouped.entries {
         results.push(Arrival { index: completion_id(entry) - grouped.first, outcome: call_outcome(completion_result(entry)) })
@@ -424,49 +444,23 @@ priv fn endpoint_for(owner: vasweft_identity.reference.Identity, name: str, resp
     .Some(vasweft_identity.reference.Endpoint { node: owner.clone(), name: name.clone(), generation: response.generation })
 }
 
-/// Local enqueue failures mean that no operation was sent. Preserve the
-/// admission cause for both named resolution and exact invocation.
-priv fn submit_checked(s: Session, move operation: Operation, until: vasweft_service.Deadline) -> std.Result<Ticket, vasweft_service.Rejection> {
-    let ticket = s.submit(move operation, until) catch {
-        vasweft_rpc.Error.Busy => { return .Err(.Busy) },
-        vasweft_rpc.Error.Closed => { return .Err(.Closed) },
-        vasweft_rpc.Error.Cancelled => { return .Err(.Cancelled) },
-        vasweft_rpc.Error.Deadline => { return .Err(.Deadline) },
-        vasweft_rpc.Error.Configuration | vasweft_rpc.Error.WrongPeer | vasweft.Error.Truncated | vasweft.Error.Oversize | vasweft.Error.Invalid | vasweft.Error.Closed => { return .Err(.Invalid) }
-    }
-    .Ok(move ticket)
-}
-
-priv fn group_checked(s: Session, ops: Vec<Operation>, until: vasweft_service.Deadline) -> std.Result<Group, vasweft_service.Rejection> needs { std.tasks.Tasks } {
-    let grouped = group(s, ops, until) catch {
-        vasweft_rpc.Error.Busy => { return .Err(.Busy) },
-        vasweft_rpc.Error.Closed => { return .Err(.Closed) },
-        vasweft_rpc.Error.Cancelled => { return .Err(.Cancelled) },
-        vasweft_rpc.Error.Deadline => { return .Err(.Deadline) },
-        vasweft_rpc.Error.Configuration | vasweft_rpc.Error.WrongPeer | vasweft.Error.Truncated | vasweft.Error.Oversize | vasweft.Error.Invalid | vasweft.Error.Closed => { return .Err(.Invalid) }
-    }
-    .Ok(grouped)
-}
-
 pub fn Session.invoke(s: Session, endpoint_ref: vasweft_identity.reference.Endpoint, move payload: std.bytes.Bytes, until: vasweft_service.Deadline) -> vasweft_service.Outcome {
-    if !until.valid() { return vasweft_service.rejected(.Invalid) }
-    if endpoint_ref.node != s.remote { return vasweft_service.rejected(.Stale) }
-    let ticket = match move submit_checked(s, call(endpoint_ref, move payload), until) {
+    let ticket = match move s.submit(Call { endpoint: endpoint_ref.clone(), payload }, until) {
         .Ok(t) => move t,
         .Err(cause) => { return vasweft_service.rejected(cause) }
     }
-    call_outcome(ticket.wait(until.remaining_ns(std.perf.now_ns())))
+    ticket.wait(until.remaining_ns(std.perf.now_ns()))
 }
 
 /// Shared read-only control path. A failed resolve/catalog/watch supplies
 /// no application outcome, and no mutation has been submitted by it.
 priv fn read_control(s: Session, move op: Operation, until: vasweft_service.Deadline) -> std.Result<vasweft_rpc.message.Response, vasweft_service.Rejection> {
     if !until.valid() { return .Err(.Invalid) }
-    let ticket = match move submit_checked(s, move op, until) {
+    let ticket = match move reserve(s, move op, until) {
         .Ok(t) => move t,
         .Err(cause) => { return .Err(cause) }
     }
-    control_result(ticket.wait(until.remaining_ns(std.perf.now_ns())))
+    control_result(ticket.wait_response(until.remaining_ns(std.perf.now_ns())))
 }
 priv fn control_result(result: std.Result<vasweft_rpc.message.Response, WaitFailure>) -> std.Result<vasweft_rpc.message.Response, vasweft_service.Rejection> {
     match result {
@@ -503,14 +497,14 @@ pub fn Session.resolve_endpoint(s: Session, name: str, until: vasweft_service.De
 /// follows input order, even when responses arrive out of order. No caller
 /// pairs an arbitrary response or generation with a service name. The entire
 /// read-only group must succeed before this method returns any reference.
-pub fn Session.resolve_endpoints(s: Session, names: Vec<str>, until: vasweft_service.Deadline) -> std.Result<Vec<vasweft_identity.reference.Endpoint>, vasweft_service.Rejection> needs { std.tasks.Tasks } {
+pub fn Session.resolve_endpoints(s: Session, names: Vec<str>, until: vasweft_service.Deadline) -> std.Result<Vec<vasweft_identity.reference.Endpoint>, vasweft_service.Rejection> {
     if names.is_empty() || names.len() > s.capacity { return .Err(.Invalid) }
     let ops = Vec.new<Operation>()
     for name in names {
         if !vasweft_identity.reference.valid_name(name) { return .Err(.Invalid) }
         ops.push(resolve_for(s.remote, name))
     }
-    let grouped = group_checked(s, ops, until)?
+    let grouped = group(s, ops, until)?
     let refs = Vec.new<vasweft_identity.reference.Endpoint>()
     for i in 0..names.len() {
         let .Some(j) = grouped.entries.find_index(|entry| completion_id(entry) == grouped.first + i) else { return .Err(.InvalidReply) }
@@ -547,7 +541,7 @@ pub fn Peer.connect(peer: Peer, local: vasweft_identity.reference.Identity, unti
         vasweft_rpc.Error.Configuration => { return .Err(.Invalid) },
         std.tasks.Timeout { .. } | std.sys.IoError { kind: .TimedOut, .. } => { return .Err(if std.tasks.scope_cancelled() { vasweft_service.Rejection.Cancelled } else { vasweft_service.Rejection.Deadline }) },
         std.Malformed { .. } | vasweft.Error.Truncated | vasweft.Error.Invalid | vasweft.Error.Oversize => { return .Err(.InvalidReply) },
-        std.sys.IoError { .. } | vasweft.Error.Closed | vasweft_rpc.Error.Busy | vasweft_rpc.Error.Closed => {
+        std.sys.IoError { .. } | vasweft.Error.Closed => {
             return .Err(if std.tasks.scope_cancelled() { vasweft_service.Rejection.Cancelled } else { vasweft_service.Rejection.Unavailable })
         }
     }
@@ -595,12 +589,11 @@ priv fn exchange_refusal(cause: ExchangeFailure) -> vasweft_service.Rejection {
     }
 }
 priv fn direct_call(fd: std.os.Fd, owner: vasweft_identity.reference.Identity, id: u64, endpoint_ref: vasweft_identity.reference.Endpoint, payload: [u8], health: HealthLimits, until: vasweft_service.Deadline) -> vasweft_service.Outcome needs { std.sys.Net, std.tasks.Tasks } {
-    if !until.valid() || !vasweft_identity.reference.valid_name(endpoint_ref.name) || endpoint_ref.generation == 0 || payload.len() > vasweft_service.MAX_PAYLOAD { return vasweft_service.rejected(.Invalid) }
-    if endpoint_ref.node != owner { return vasweft_service.rejected(.Stale) }
+    if call_rejection(owner, endpoint_ref, payload.len(), until) is .Some(cause) { return vasweft_service.rejected(cause) }
     if std.tasks.scope_cancelled() { return vasweft_service.rejected(.Cancelled) }
     let bytes = std.bytes.Bytes.new()
     bytes.push_bytes(payload)
-    match exchange(fd, id, call(endpoint_ref, move bytes), health, until) {
+    match exchange(fd, id, call_op(Call { endpoint: endpoint_ref.clone(), payload: bytes }), health, until) {
         .Ok(response) => vasweft_rpc.from_response(response),
         .Err(.Before(cause)) => vasweft_service.rejected(cause),
         .Err(.Deadline) => vasweft_service.uncertain(.Deadline),

@@ -170,7 +170,7 @@ priv fn accept_failure(n: vasweft_service.Node<vasweft_service.Direct>, entered:
         let failed = with_timeout(std.time.millis(2000)) {
             try { serve(connected, .TrustedNetwork, Limits { connections: 3 })?; false } catch {
                 std.sys.IoError { .. } => true,
-                Error.Configuration | Error.WrongPeer | Error.Busy | Error.Closed | Error.Cancelled | Error.Deadline => false
+                Error.Configuration | Error.WrongPeer | Error.Cancelled | Error.Deadline => false
             }
         }
         if !failed || std.tasks.scope_cancelled() { return false }

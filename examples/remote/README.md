@@ -1,55 +1,58 @@
-# Fetched stateless TCP service
+# Independent native remote consumers
 
-Use the existing direct `apps/stateless-service/main.blood` as a standalone
-consumer of the four public library packages. No actor, supervision, catalog
-observation, Shunt or topology package is selected. Copy that source into a
-fresh standalone package directory and give it this manifest, replacing the
-repository URL and full published revision consistently:
+`stateless-service` and `native-call` are ordinary applications of the four
+public packages in this workspace. The same sources and manifests used by
+the repository can be built without Pulse, topology, Shunt, or another
+application package. The mandatory build selects this exact independent
+workspace for both binaries; native process and wire tests use those binaries.
 
-```blood
-Package {
-    name: "stateless_service", version: "0.1.0", entry: "stateless_service.main",
-    toolchain: "0.0.29", caps: [.Net, .Random, .Scheduler, .Stdio, .Env],
-    deps: [
-        Dep { name: "vasweft_rpc", source: .Git { url: "REPOSITORY_URL", rev: "PUBLISHED_COMMIT", path: "packages/vasweft-rpc" }, caps: [.Net, .Scheduler] },
-        Dep { name: "vasweft_service", source: .Git { url: "REPOSITORY_URL", rev: "PUBLISHED_COMMIT", path: "packages/vasweft-service" }, caps: [.Scheduler] },
-        Dep { name: "vasweft_identity", source: .Git { url: "REPOSITORY_URL", rev: "PUBLISHED_COMMIT", path: "packages/vasweft-identity" }, caps: [] },
-        Dep { name: "vasweft", source: .Git { url: "REPOSITORY_URL", rev: "PUBLISHED_COMMIT", path: "packages/vasweft" }, caps: [.Net] }
-    ]
-}
-```
+From the repository root, on a machine with the pinned Blood toolchain:
 
 ```sh
-blood pkg lock
+root=$(mktemp -d)
+mkdir -p "$root/apps" "$root/packages"
+cp examples/remote/workspace.blood "$root/workspace.blood"
+cp -a apps/stateless-service apps/native-call "$root/apps/"
+cp -a packages/vasweft packages/vasweft-identity packages/vasweft-service packages/vasweft-rpc "$root/packages/"
+cd "$root"
 blood check
 blood build stateless_service.main -o stateless-service
-./stateless-service analysis 127.0.0.1:19001
+blood build native_call.main -o native-call
 ```
 
-In another terminal use an independently built Vasweft native caller:
+In separate terminals within that workspace:
 
 ```sh
-./build/native-call call client analysis 127.0.0.1:19001 analyze abc
+./stateless-service analysis 127.0.0.1:19001
+./native-call direct client analysis 127.0.0.1:19001 analyze abc
 # ok bytes=3 sum=294 zeros=0
+./native-call call client analysis 127.0.0.1:19001 analyze abc echo xyz
+# input-ordered results from independently submitted typed calls
 ```
 
-The service owns the listener and exact binding leases, installs its direct
-`Remote` layer and explicitly disables `Catalog`. Use an accessible remote
-repository and existing credentials; the package lock pins the selected
-source. Local Git qualification uses an isolated bare repository with
-`BLOOD_PKG_ALLOW_LOCAL=1` confined to that test. Do not enable this for remote
-package consumption. No production authentication or encrypted transport is
-implied. Use controlled loopback endpoints.
-
-A Blood caller with a running session can use the same public contracts without
-constructing wire operations or managing correlation tickets:
+The server owns the listener and exact binding leases, installs its direct
+`Remote` layer and explicitly disables `Catalog`. A caller selects a direct
+consuming exchange or a borrowed reusable session. Within
+`Connection.with_running` use one original deadline:
 
 ```blood
-let resolved = session.resolve_endpoint("analyze", 2000)
-let result = session.invoke_named("analyze", [97u8, 98, 99], 2000)
+let until = vasweft_rpc.client.deadline(2000)
+let named = session.invoke_named("analyze", [97u8, 98, 99], until)
 ```
 
-`resolve_endpoint` returns a typed rejection or exact reference for subsequent
-`Session.invoke`; `invoke_named` resolves once then invokes. The two phase
-budgets are independent. A received remote uncertain response is distinct from
-a local timeout or connection interruption. None authorizes automatic replay.
+For separately awaited calls, resolve an exact reference first; submit the
+same typed `Call` used for grouped invocation. `Session.submit` returns a
+linear `Ticket` or a pre-transmission `Rejection`. `Ticket.wait` returns the
+same `Outcome` as `Session.invoke`. Consume or abandon every ticket; abandonment
+is not cancellation. `Ticket.wait` takes a local nanosecond wait bound capped
+by the original submission deadline. No raw response, correlation ID or
+response-to-name association is needed. Resolution and invocation use the same
+original deadline; no replay or renewed phase budget.
+
+For remote Git consumption, use the same four dependencies and capabilities
+from the existing application manifests, with a `.Git` source specifying the
+accessible repository URL, exact published commit and package subdirectory.
+Run `blood pkg lock` before checking/building. Local Git subdirectory fetching
+was qualified; external HTTPS fetching remains unqualified. Do not set
+`BLOOD_PKG_ALLOW_LOCAL` for remote use. No production authentication or
+encrypted native transport is implied; use controlled loopback endpoints.

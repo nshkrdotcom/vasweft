@@ -413,12 +413,22 @@ retry delay: a valid watch response after the selected stable interval does.
 Valid unchanged replies refresh `View.confirmed_at_ns` (local monotonic time)
 without catalog or journal changes when the confirmed entry set is consistent. It is last confirmation, not membership
 or a wall-clock timestamp; retargeting clears it and unreachability retains it.
-Session clients own pending tickets; `wait` or `abandon` consumes each one.
-`Ticket.wait` returns a received wire response, local `NotSent(Deadline)`
-when the sole writer proves the queued frame expired before transmission,
-`NotSent(Closed)` when retirement wins before write start, or local
-`Uncertain(Deadline/Interrupted)`. `Session.invoke` preserves these
-separately from a received `Unknown` (`Remote`). Grouped `Session.invoke_arrivals` reports typed outcomes with original input indices, in arrival order followed by unresolved entries. No synthetic wire response represents a local failure. `Session.resolve_endpoints` internally correlates replies and returns exact references in input order only when every resolution succeeds. The sole writer marks each pending ID
+Session clients can select independent asynchronous exact calls with
+`Session.submit(Call { endpoint, payload }, until)`, which returns a linear
+`Ticket` or typed `Rejection` before transmission. `Ticket.wait` or `abandon`
+consumes each one. `Ticket.wait` returns the same `Outcome` as `Session.invoke`:
+writer-proven expiry or retirement before transmission is
+`RejectedBeforeAdmission { cause: Deadline/Closed }`; uncertainty after possible
+transmission or while proof is absent remains `Uncertain { cause: Deadline/Interrupted }`.
+A received `Unknown` maps to `Uncertain { cause: Remote }`. Raw operation,
+correlation ID and wire-response access are private to the client. Grouped
+`Session.invoke_arrivals` consumes an owned vector of exact `Call` values and
+reports typed outcomes with original input indices, in arrival order followed
+by unresolved entries. A group rejected before enqueue sends nothing. Exact
+reference, payload and deadline checks are shared by direct, individual and
+grouped paths. No synthetic wire response represents a local failure.
+`Session.resolve_endpoints` internally correlates replies and returns exact
+references in input order only when every resolution succeeds. The sole writer marks each pending ID
 started under the admission lock before its first possible write. A reply
 to an unstarted reservation is a protocol violation, even with the correct
 ID and generation. Started does not prove any bytes actually left the
@@ -428,7 +438,7 @@ A caller may time out before proof of nontransmission and must then treat the
 result as uncertain. Abandoning or timing out a ticket does not cancel remote
 work or free its slot until reply, writer-proven nontransmission or retirement. Observed native cancellation before enqueue rejects with
 `Cancelled` without consuming a correlation ID or sending a frame (including
-raw `submit` and typed groups). Cancellation racing actual admission is not rollback.
+typed `submit` and typed groups). Cancellation racing actual admission is not rollback.
 `scope_cancelled` is not implemented by the pinned BIR VM; these cancellation
 guards are qualified on the native engine.
 Arrival order is not operation order. The client validates millisecond budgets
@@ -502,7 +512,7 @@ a value copy of the unauthenticated logical routing identity. Pump start, stop a
 connection can be consumed by `Connection.close`. The callback must consume or
 transfer its independently owned tickets and return failures as values. A
 pending transferred ticket returns uncertainty after possible write start,
-`NotSent(Closed)` before write start, or a previously received completion. Use `Session.resolve_endpoint` to
+`RejectedBeforeAdmission { cause: Closed }` before write start, or a previously received completion. Use `Session.resolve_endpoint` to
 retain an exact reference, `Session.invoke` for that reference, or
 `Session.invoke_named` to resolve once and call within the same live scope.
 For one-shot work, consuming `Connection.resolve_endpoint` and `Connection.invoke` avoid a pump for an exact read-only resolution or exact call. `Connection.call_named` consumes the owned connection and

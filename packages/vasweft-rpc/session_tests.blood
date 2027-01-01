@@ -31,22 +31,20 @@ priv layer Gated(n: vasweft_service.Node<vasweft_service.Direct>, entered: std.s
         })
     }
 }
-priv fn one_byte(ref: vasweft_identity.reference.Endpoint, byte: u8) -> Operation {
+priv fn one_byte(ref: vasweft_identity.reference.Endpoint, byte: u8) -> Call {
     let data = std.bytes.Bytes.new()
     data.push_byte(byte)
-    call(ref, move data)
+    Call { endpoint: ref.clone(), payload: data }
 }
 priv fn wait_reply(move ticket: Ticket, byte: u8) -> bool {
-    let .Ok(response) = ticket.wait(2000000000) else { return false }
-    response.status == .Completed && response.payload.view_of() == [byte]
+    let response = ticket.wait(2000000000)
+    match response { .Confirmed { payload } => payload.view_of() == [byte], _ => false }
+}
+priv fn require_ticket(s: Session, move request: Call, until: vasweft_service.Deadline) -> Ticket fails { vasweft.Error } {
+    match move s.submit(move request, until) { .Ok(t) => move t, .Err(_) => { fail vasweft.Error.Invalid } }
 }
 priv fn is_busy(s: Session, ref: vasweft_identity.reference.Endpoint) -> bool {
-    let ticket = s.submit(one_byte(ref, 4), deadline(8000)) catch {
-        vasweft_rpc.Error.Busy => { return true },
-        vasweft_rpc.Error.Deadline | vasweft_rpc.Error.Configuration | vasweft_rpc.Error.Cancelled | vasweft_rpc.Error.Closed | vasweft_rpc.Error.WrongPeer | vasweft.Error.Truncated | vasweft.Error.Oversize | vasweft.Error.Invalid | vasweft.Error.Closed => { return false }
-    }
-    ticket.abandon()
-    false
+    match move s.submit(one_byte(ref, 4), deadline(8000)) { .Ok(t) => { t.abandon(); false }, .Err(cause) => cause == .Busy }
 }
 // A cancelled caller is not a cancelled session. No operation or correlation
 // ID may be committed when cancellation has already been observed.
@@ -57,22 +55,21 @@ priv fn cancelled_caller(s: Session, ref: vasweft_identity.reference.Endpoint) -
         std.tasks.Task.cancel(move task)
         let request = s.invoke(ref, std.bytes.Bytes.new(), deadline(2000))
         let named = s.invoke_named("work", [], deadline(2000))
-        let submitted: Option<Ticket> = try s.submit(one_byte(ref, 7), deadline(8000))
-        let rejected = match move submitted {
-            .Some(ticket) => { ticket.abandon(); false },
-            .None => true
+        let rejected = match move s.submit(one_byte(ref, 7), deadline(8000)) {
+            .Ok(ticket) => { ticket.abandon(); false },
+            .Err(cause) => cause == .Cancelled
         }
-        let batch = Vec.new<Operation>()
+        let batch = Vec.new<Call>()
         batch.push(one_byte(ref, 7))
-        let raw: Option<Group> = try group(s, batch, deadline(2000))
+        let raw = s.invoke_arrivals(move batch, deadline(2000))
         std.tasks.scope_cancelled() && request is .RejectedBeforeAdmission { cause: .Cancelled } &&
-            named is .RejectedBeforeAdmission { cause: .Cancelled } && rejected && raw.is_none() &&
+            named is .RejectedBeforeAdmission { cause: .Cancelled } && rejected && raw is .Err(.Cancelled) &&
             s.catalog(deadline(2000)) is .Err(.Cancelled)
     }
     let same = s.state.with { mut state => state.next == before && state.pending.is_empty_linear() }
     stopped && same && !std.tasks.scope_cancelled()
 }
-priv fn exercise(s: Session, entered: std.sync.Channel<u8>, first: std.sync.Channel<bool>, second: std.sync.Channel<bool>) -> bool needs { std.tasks.Tasks } fails { vasweft.Error, vasweft_rpc.Error } {
+priv fn exercise(s: Session, entered: std.sync.Channel<u8>, first: std.sync.Channel<bool>, second: std.sync.Channel<bool>) -> bool needs { std.tasks.Tasks } fails { vasweft.Error } {
     let .Ok(ref) = s.resolve_endpoint("work", deadline(2000)) else { return false }
     if !(s.resolve_endpoint("missing", deadline(2000)) is .Err(.RemoteRejected)) { return false }
     if !(s.resolve_endpoint("", deadline(2000)) is .Err(.Invalid)) { return false }
@@ -85,21 +82,30 @@ priv fn exercise(s: Session, entered: std.sync.Channel<u8>, first: std.sync.Chan
     if !(s.invoke_named("work", [9u8], deadline(2000)) is .Uncertain { cause: .Remote }) { return false }
     if !(s.invoke_named("work", [3u8], deadline(2000)) is .Confirmed { payload: _ }) { return false }
     if !cancelled_caller(s, ref) { return false }
+    let stale = vasweft_identity.reference.Endpoint { node: vasweft_identity.reference.Identity { name: ref.node.name.clone(), incarnation: vasweft_identity.reference.Incarnation { high: 99, low: 99 } }, name: ref.name.clone(), generation: ref.generation }
+    let invalid = vasweft_identity.reference.Endpoint { node: ref.node.clone(), name: ref.name.clone(), generation: 0 }
+    let before_submit = s.state.with { mut state => state.next }
+    let stale_result = match move s.submit(one_byte(stale, 7), deadline(2000)) { .Ok(t) => { t.abandon(); false }, .Err(cause) => cause == .Stale }
+    let invalid_result = match move s.submit(one_byte(invalid, 7), deadline(2000)) { .Ok(t) => { t.abandon(); false }, .Err(cause) => cause == .Invalid }
+    let batch = Vec.new<Call>()
+    batch.push(one_byte(ref, 7)); batch.push(one_byte(stale, 7))
+    if !(stale_result && invalid_result && s.invoke_arrivals(move batch, deadline(2000)) is .Err(.Stale)) { return false }
+    if !(s.state.with { mut state => state.next == before_submit && state.pending.is_empty_linear() }) { return false }
     let expired = vasweft_service.deadline_at(0, 1)
     let before = s.state.with { mut state => state.next }
     if !(s.invoke(ref, std.bytes.Bytes.new(), expired) is .RejectedBeforeAdmission { cause: .Deadline }) { return false }
     if !(s.state.with { mut state => state.next == before && state.pending.is_empty_linear() }) { return false }
-    let a = s.submit(one_byte(ref, 1), deadline(8000))?
+    let a = require_ticket(s, one_byte(ref, 1), deadline(8000))?
     if !(entered.recv_timeout(2000000000) is .Ok(1u8)) { a.abandon(); return false }
     let id = a.id
     a.abandon()
     // Abandon must not free correlation capacity while the peer can reply.
     if !(s.state.with { mut state => state.pending.find_index(|p| p.id == id).is_some() }) { return false }
-    let fast = s.submit(one_byte(ref, 3), deadline(8000))?
+    let fast = require_ticket(s, one_byte(ref, 3), deadline(8000))?
     if !wait_reply(move fast, 3) { return false }
     // The first handler is still blocked. A second admitted call fills the
     // remaining slot, so a third must be rejected before it enters the queue.
-    let b = s.submit(one_byte(ref, 2), deadline(8000))?
+    let b = require_ticket(s, one_byte(ref, 2), deadline(8000))?
     defer { let _ = second.try_send(true) }
     let started = entered.recv_timeout(2000000000) is .Ok(2u8)
     let full = is_busy(s, ref) && s.catalog(deadline(2000)) is .Err(.Busy) && s.resolve_endpoint("work", deadline(2000)) is .Err(.Busy)
@@ -113,15 +119,15 @@ priv fn exercise(s: Session, entered: std.sync.Channel<u8>, first: std.sync.Chan
     } }
     let _ = second.try_send(true)
     let other = wait_reply(move b, 2)
-    let after = s.submit(one_byte(ref, 5), deadline(8000))?
+    let after = require_ticket(s, one_byte(ref, 5), deadline(8000))?
     let alive = wait_reply(move after, 5)
     if !(started && full && cleared.is_some() && other && alive) { return false }
     // Deadline after admission is distinct from a received Unknown. It must
     // retain correlation capacity until the already-running call replies.
-    let timed = s.submit(one_byte(ref, 2), deadline(8000))?
+    let timed = require_ticket(s, one_byte(ref, 2), deadline(8000))?
     if !(entered.recv_timeout(2000000000) is .Ok(2u8)) { timed.abandon(); return false }
     let timed_id = timed.id
-    let deadline = timed.wait(0) is .Err(.Uncertain(.Deadline))
+    let deadline = timed.wait(0) is .Uncertain { cause: .Deadline }
     let retained = s.state.with { mut state => state.pending.find_index(|p| p.id == timed_id).is_some() }
     let _ = second.try_send(true)
     let reclaimed: Option<()> = try { with_timeout(std.time.millis(2000)) {
@@ -135,8 +141,8 @@ priv fn exercise(s: Session, entered: std.sync.Channel<u8>, first: std.sync.Chan
 // Transfer only the independently owned completion, not the session. It
 // must resolve Unknown when the running scope ends with this call admitted.
 priv fn pending_at_exit(s: Session, ref: vasweft_identity.reference.Endpoint, entered: std.sync.Channel<u8>) -> Option<Ticket> {
-    let submitted: Option<Ticket> = try s.submit(one_byte(ref, 1), deadline(8000))
-    let .Some(ticket) = move submitted else { return .None }
+    let submitted = s.submit(one_byte(ref, 1), deadline(8000))
+    let .Ok(ticket) = move submitted else { return .None }
     if !(entered.recv_timeout(2000000000) is .Ok(1u8)) { ticket.abandon(); return .None }
     .Some(move ticket)
 }
@@ -208,7 +214,7 @@ priv fn run_overlap(n: vasweft_service.Node<vasweft_service.Direct>, entered: st
             // The admitted caller outlives the connection owner only as an
             // independent completion. Shutdown must deliver uncertainty.
             let response = ticket.wait(2000000000)
-            response is .Err(.Uncertain(.Interrupted)) && stopped.recv_timeout(2000000000) is .Ok(.Read(.Closed))
+            response is .Uncertain { cause: .Interrupted } && stopped.recv_timeout(2000000000) is .Ok(.Read(.Closed))
         }
     }
 }
@@ -224,7 +230,7 @@ test "native session overlaps admitted work and reclaims abandoned correlation" 
 // A real connected pair, with the writer deliberately launched only after
 // submission. This exercises the actual queue and writer without relying on
 // timing of kernel buffer occupancy to prove unsent expiration.
-priv fn queued_write() -> bool needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, vasweft.Error, vasweft_rpc.Error, std.Malformed, std.tasks.Timeout } {
+priv fn queued_write() -> bool needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, vasweft.Error, std.Malformed, std.tasks.Timeout } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
@@ -236,9 +242,9 @@ priv fn queued_write() -> bool needs { std.sys.Net, std.tasks.Tasks } fails { st
     let s = new_session(move owner, 2, HealthLimits {})
     defer close_session(move s)
     let short = deadline(300)
-    let expired = s.submit(one_byte(ref, 1), short)?
+    let expired = require_ticket(s, one_byte(ref, 1), short)?
     errdefer expired.abandon()
-    let later = s.submit(one_byte(ref, 2), deadline(4000))?
+    let later = require_ticket(s, one_byte(ref, 2), deadline(4000))?
     errdefer later.abandon()
     while short.remaining_ms(std.perf.now_ns()) > 0 { std.tasks.sleep(std.time.millis(1)) ?? (); if std.tasks.scope_cancelled() { expired.abandon(); later.abandon(); return false } }
     scope {
@@ -249,22 +255,22 @@ priv fn queued_write() -> bool needs { std.sys.Net, std.tasks.Tasks } fails { st
         let request = vasweft_rpc.message.decode_request(packet.view_of())?
         let correct = request.id == later.id && request.payload.view_of() == [2u8]
         let reclaimed = s.state.with { mut state => state.pending.len_linear() == 1 }
-        let next = s.submit(one_byte(ref, 3), deadline(4000))?
+        let next = require_ticket(s, one_byte(ref, 3), deadline(4000))?
         errdefer next.abandon()
         let packet2 = with_timeout(std.time.millis(2000)) { vasweft.recv_frame(peer, .Long)? }
         let request2 = vasweft_rpc.message.decode_request(packet2.view_of())?
         let monotonic = request2.id == next.id && next.id == later.id + 1 && request2.payload.view_of() == [3u8]
         stop_session(s)
-        let expired_ok = expired.wait(0) is .Err(.NotSent(.Deadline))
-        let uncertain = later.wait(0) is .Err(.Uncertain(.Interrupted))
-        let next_uncertain = next.wait(0) is .Err(.Uncertain(.Interrupted))
+        let expired_ok = expired.wait(0) is .RejectedBeforeAdmission { cause: .Deadline }
+        let uncertain = later.wait(0) is .Uncertain { cause: .Interrupted }
+        let next_uncertain = next.wait(0) is .Uncertain { cause: .Interrupted }
         expired_ok && correct && reclaimed && monotonic && uncertain && next_uncertain
     }
 }
 
 // The peer can predict sequential IDs. A valid-looking reply for an ID
 // which has only been reserved must retire the stream, not complete a call.
-priv fn premature_reply() -> bool needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, vasweft.Error, vasweft_rpc.Error } {
+priv fn premature_reply() -> bool needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, vasweft.Error } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
@@ -275,12 +281,12 @@ priv fn premature_reply() -> bool needs { std.sys.Net, std.tasks.Tasks } fails {
     let ref = vasweft_identity.reference.Endpoint { node: owner.clone(), name: "work", generation: 1 }
     let s = new_session(move owner, 1, HealthLimits {})
     defer close_session(move s)
-    let ticket = s.submit(one_byte(ref, 1), deadline(4000))?
+    let ticket = require_ticket(s, one_byte(ref, 1), deadline(4000))?
     errdefer ticket.abandon()
     let packet = vasweft_rpc.message.response(ticket.id, .Completed, 1, [99u8])?
     vasweft.send_frame(peer, .Long, packet.view_of())?
     read_responses(client, s) catch {
-        vasweft.Error.Invalid => { stop_session(s); return ticket.wait(0) is .Err(.NotSent(.Closed)) },
+        vasweft.Error.Invalid => { stop_session(s); return ticket.wait(0) is .RejectedBeforeAdmission { cause: .Closed } },
         std.sys.IoError { .. } | vasweft.Error.Truncated | vasweft.Error.Oversize | vasweft.Error.Closed | std.tasks.Timeout { .. } => { ticket.abandon(); return false }
     }
     ticket.abandon()
@@ -325,12 +331,12 @@ priv fn pressure_peer(listener: std.os.Fd, owner: vasweft_identity.reference.Ide
         let _ = closed.try_send(true)
     }
 }
-priv fn pressure_body(s: Session, full: std.sync.Channel<bool>, release: std.sync.Channel<bool>, closed: std.sync.Channel<bool>) -> bool needs { std.tasks.Tasks } fails { vasweft.Error, vasweft_rpc.Error } {
+priv fn pressure_body(s: Session, full: std.sync.Channel<bool>, release: std.sync.Channel<bool>, closed: std.sync.Channel<bool>) -> bool needs { std.tasks.Tasks } fails { vasweft.Error } {
     let cap = vasweft_rpc.message.MAX_IN_FLIGHT
     let ref = vasweft_identity.reference.Endpoint { node: s.peer_claim(), name: "work", generation: 1 }
     let until = deadline(8000)
-    for _ in 1..cap { s.submit(one_byte(ref, 1), until)?.abandon() }
-    let last = s.submit(one_byte(ref, 1), until)?
+    for _ in 1..cap { require_ticket(s, one_byte(ref, 1), until)?.abandon() }
+    let last = require_ticket(s, one_byte(ref, 1), until)?
     errdefer last.abandon()
     if !(full.recv_timeout(2000000000) is .Ok(true)) { last.abandon(); return false }
     let full_ok = true
@@ -341,14 +347,14 @@ priv fn pressure_body(s: Session, full: std.sync.Channel<bool>, release: std.syn
         while (s.state.with { mut state => state.pending.len_linear() == cap }) { std.tasks.sleep(std.time.millis(1))? }
     } }
     if reclaimed.is_none() { last.abandon(); return false }
-    let next = s.submit(one_byte(ref, 2), until)?
+    let next = require_ticket(s, one_byte(ref, 2), until)?
     let next_ok = next.id == cap + 1
     // No scope exit yet: the independent peer must see the owned TCP stream
     // close while this callback is still alive, not merely after it returns.
     let eof = closed.recv_timeout(2000000000) is .Ok(true)
     let stopped = s.state.with { mut state => state.closed && state.pending.is_empty_linear() }
-    let last_ok = last.wait(0) is .Err(.Uncertain(.Interrupted))
-    let next_unknown = next.wait(0) is .Err(.Uncertain(.Interrupted))
+    let last_ok = last.wait(0) is .Uncertain { cause: .Interrupted }
+    let next_unknown = next.wait(0) is .Uncertain { cause: .Interrupted }
     let closed_admission = s.invoke(ref, std.bytes.Bytes.new(), until) is .RejectedBeforeAdmission { cause: .Closed }
     full_ok && reserved && next_ok && eof && stopped && last_ok && next_unknown && closed_admission && !std.tasks.scope_cancelled()
 }
@@ -447,8 +453,8 @@ priv fn blocked_client_writer() -> bool needs { std.sys.Net, std.tasks.Tasks } f
             let data = std.bytes.Bytes.new()
             data.resize(vasweft_service.MAX_PAYLOAD, 23u8)
             let start = std.perf.now_ns()
-            let ticket = s.submit(call(ref, move data), deadline(8000))?
-            let interrupted = ticket.wait(2000000000) is .Err(.Uncertain(.Interrupted))
+            let ticket = require_ticket(s, Call { endpoint: ref, payload: data }, deadline(8000))?
+            let interrupted = ticket.wait(2000000000) is .Uncertain { cause: .Interrupted }
             let elapsed = std.perf.now_ns() - start
             let retired = s.state.with { mut state => state.closed && state.pending.is_empty_linear() }
             if !interrupted || !retired || elapsed < 150000000 || elapsed >= 2000000000 { false } else {

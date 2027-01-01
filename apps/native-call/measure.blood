@@ -1,6 +1,7 @@
 namespace native_call.measure
 
 // Bounded workload, not a scheduler or an acceptance timing threshold.
+@derive(Copy)
 priv struct Sample { pub elapsed: u64, pub verified: bool }
 priv fn sample(start: u64, result: vasweft_service.Outcome, expected: std.bytes.Bytes) -> Sample {
     let elapsed = std.perf.now_ns() - start
