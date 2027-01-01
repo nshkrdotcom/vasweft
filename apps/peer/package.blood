@@ -2,6 +2,6 @@ Package {
     name: "peer",
     version: "0.1.0",
     entry: "peer.main",
-    caps: [.Net, .Env, .Stdio],
+    caps: [.Net, .Env, .Stdio, .Scheduler],
     deps: [Dep { name: "vasweft", caps: [.Net] }]
 }

@@ -1011,20 +1011,165 @@ class Outbound(unittest.TestCase):
 
 
 class NativePeer(unittest.TestCase):
-    def test_blood_to_blood(self):
+    @staticmethod
+    def env(count=None, budget=None):
+        env = os.environ.copy()
+        for key, value in (("VASWEFT_PEER_COUNT", count), ("VASWEFT_PEER_MS", budget)):
+            env.pop(key, None)
+            if value is not None:
+                env[key] = str(value)
+        return env
+
+    def listener(self, count=None, budget=None):
         port = free_port()
-        listener = subprocess.Popen([str(BIN / "peer"), "listen", str(port)],
-                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        self.addCleanup(stop, listener)
-        # Wait for actual readiness without consuming the single accepted connection.
+        proc = subprocess.Popen([str(BIN / "peer"), "listen", str(port)],
+                                env=self.env(count, budget),
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(stop, proc)
+        # Wait for actual readiness without consuming the accepted connection.
         import select
-        self.assertTrue(select.select([listener.stdout], [], [], 5)[0])
-        self.assertIn(b"ready", listener.stdout.readline())
+        self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
+        self.assertIn(b"ready", proc.stdout.readline())
+        return proc, port
+
+    def client(self, count=None, budget=None):
+        # An independent Python listener, not a Blood protocol oracle.
+        server = socket.socket()
+        self.addCleanup(server.close)
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        server.settimeout(5)
+        proc = subprocess.Popen([str(BIN / "peer"), "ping", str(server.getsockname()[1]), "native"],
+                                env=self.env(count, budget),
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(stop, proc)
+        sock, _ = server.accept()
+        self.addCleanup(sock.close)
+        sock.settimeout(3)
+        return proc, sock
+
+    def test_blood_to_blood(self):
+        listener, port = self.listener()
         client = subprocess.run([str(BIN / "peer"), "ping", str(port), "vasweft-native"],
-                                capture_output=True, timeout=5)
+                                env=self.env(), capture_output=True, timeout=5)
         self.assertEqual(client.returncode, 0, client.stderr)
         self.assertIn(b"pong: vasweft-native", client.stdout)
         self.assertEqual(listener.wait(timeout=5), 0)
+
+    def test_native_batch_blood_to_blood(self):
+        listener, port = self.listener(count=32)
+        client = subprocess.run([str(BIN / "peer"), "ping", str(port), "vasweft-native"],
+                                env=self.env(32), capture_output=True, timeout=8)
+        self.assertEqual(client.returncode, 0, client.stderr)
+        self.assertEqual(client.stdout.splitlines(), [b"pong: vasweft-native"] * 32)
+        self.assertEqual(listener.wait(timeout=5), 0)
+
+    def test_native_batch_listener_split_and_coalesced_frames(self):
+        proc, port = self.listener(count=3, budget=15000)
+        with connect(port) as sock:
+            first = frame(b"\x01\x00\xff", 4)
+            sock.sendall(first[:2])
+            sock.sendall(first[2:] + frame(b"\x01", 4) + frame(b"\x01last", 4))
+            self.assertEqual([recv_frame(sock, 4) for _ in range(3)],
+                             [b"\x02\x00\xff", b"\x02", b"\x02last"])
+            assert_socket_closed(self, sock)
+        self.assertEqual(proc.wait(timeout=3), 0)
+
+    def test_native_batch_listener_rejects_invalid_second_request(self):
+        proc, port = self.listener(count=3, budget=15000)
+        with connect(port) as sock:
+            sock.sendall(frame(b"\x01ok", 4))
+            self.assertEqual(recv_frame(sock, 4), b"\x02ok")
+            # Queued third request must not be handled after the invalid frame.
+            sock.sendall(frame(b"\x02bad", 4) + frame(b"\x01later", 4))
+            assert_socket_closed(self, sock)
+        self.assertNotEqual(proc.wait(timeout=3), 0)
+
+    def test_native_batch_listener_rejects_early_eof(self):
+        proc, port = self.listener(count=2, budget=15000)
+        with connect(port) as sock:
+            sock.sendall(frame(b"\x01ok", 4))
+            self.assertEqual(recv_frame(sock, 4), b"\x02ok")
+            sock.sendall(u32(4) + b"\x01")
+            sock.shutdown(socket.SHUT_WR)
+            assert_socket_closed(self, sock)
+        self.assertNotEqual(proc.wait(timeout=3), 0)
+
+    def test_native_batch_listener_rejects_oversize_before_body(self):
+        proc, port = self.listener(count=2, budget=15000)
+        with connect(port) as sock:
+            sock.sendall(frame(b"\x01ok", 4))
+            self.assertEqual(recv_frame(sock, 4), b"\x02ok")
+            sock.sendall(u32(1048577))
+            assert_socket_closed(self, sock)
+        self.assertNotEqual(proc.wait(timeout=3), 0)
+
+    def test_native_batch_client_ordered_requests(self):
+        proc, sock = self.client(count=3, budget=15000)
+        for _ in range(3):
+            self.assertEqual(recv_frame(sock, 4), b"\x01native")
+            # No next request before a reply, even with a ready socket.
+            import select
+            self.assertFalse(select.select([sock], [], [], 0.1)[0])
+            reply = frame(b"\x02native", 4)
+            sock.sendall(reply[:5]); sock.sendall(reply[5:])
+        assert_socket_closed(self, sock)
+        out, err = proc.communicate(timeout=3)
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertEqual(out.splitlines(), [b"pong: native"] * 3)
+
+    def test_native_batch_client_wrong_reply_stops_before_third(self):
+        proc, sock = self.client(count=3, budget=15000)
+        self.assertEqual(recv_frame(sock, 4), b"\x01native")
+        sock.sendall(frame(b"\x02native", 4))
+        self.assertEqual(recv_frame(sock, 4), b"\x01native")
+        sock.sendall(frame(b"\x02native!", 4))
+        assert_socket_closed(self, sock)
+        out, _ = proc.communicate(timeout=3)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(out.splitlines(), [b"pong: native"])
+
+    def test_native_listener_accept_deadline(self):
+        proc, _ = self.listener(count=2, budget=500)
+        self.assertNotEqual(proc.wait(timeout=3), 0)
+
+    def test_native_listener_total_deadline_includes_completed_exchange(self):
+        proc, port = self.listener(count=2, budget=3000)
+        with connect(port) as sock:
+            # A fresh deadline after the first reply would last past the
+            # following socket timeout; the original total deadline would not.
+            time.sleep(1.8)
+            sock.sendall(frame(b"\x01ok", 4))
+            self.assertEqual(recv_frame(sock, 4), b"\x02ok")
+            sock.settimeout(1.8)
+            assert_socket_closed(self, sock)
+        self.assertNotEqual(proc.wait(timeout=3), 0)
+
+    def test_native_client_total_deadline_includes_completed_exchange(self):
+        proc, sock = self.client(count=2, budget=3000)
+        self.assertEqual(recv_frame(sock, 4), b"\x01native")
+        time.sleep(1.8)
+        sock.sendall(frame(b"\x02native", 4))
+        self.assertEqual(recv_frame(sock, 4), b"\x01native")
+        sock.settimeout(1.8)
+        assert_socket_closed(self, sock)
+        self.assertNotEqual(proc.wait(timeout=3), 0)
+
+    def test_native_invalid_count_and_budget_before_network(self):
+        with socket.socket() as server:
+            server.bind(("127.0.0.1", 0))
+            server.listen(1)
+            port = server.getsockname()[1]
+            for count, budget in ((0, 5000), (33, 5000), (1, 49), (1, 600001)):
+                for mode in ("ping", "listen"):
+                    with self.subTest(count=count, budget=budget, mode=mode):
+                        proc = subprocess.run([str(BIN / "peer"), mode, str(port)],
+                                              env=self.env(count, budget),
+                                              capture_output=True, timeout=3)
+                        self.assertEqual(proc.returncode, 2, proc.stderr)
+                        self.assertNotIn(b"ready", proc.stdout)
+            import select
+            self.assertFalse(select.select([server], [], [], 0.1)[0])
 
 
 if __name__ == "__main__":

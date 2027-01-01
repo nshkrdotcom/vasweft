@@ -1,34 +1,47 @@
 namespace peer
 
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, vasweft.Error } {
+priv fn run_listener(port: u16, count: u64) needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError, vasweft.Error } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Stdio.write_out("ready on loopback:$port\n")?
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    vasweft.serve_native_batch(fd, count)?
+}
+
+priv fn run_client(port: u16, message: str, count: u64) needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError, vasweft.Error } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let request = std.bytes.Bytes.new()
+    request.push_byte(1)
+    request.push_str(message)
+    for _i in 0..count {
+        vasweft.exchange_native(fd, request.view_of())?
+        std.sys.Stdio.write_out("pong: $message\n")?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, vasweft.Error, std.tasks.Timeout } {
     let args = std.os.args()
     if args.len() < 2 || args.len() > 3 {
-        std.sys.Stdio.write_out("usage: peer listen PORT | peer ping PORT [TEXT]\n")?
+        std.sys.Stdio.write_out("usage: peer listen PORT | peer ping PORT [TEXT] (optional VASWEFT_PEER_COUNT=1..32, VASWEFT_PEER_MS=50..600000)\n")?
         return 2
     }
     let mode = args[0]
+    if mode != "listen" && mode != "ping" { return 2 }
+    if mode == "listen" && args.len() != 2 { return 2 }
     let port = std.num.parse_u64(args[1])?
-    if port == 0 || port > 65535 { return 2 }
-    let addr = std.sys.SocketAddr.localhost(port.to_u16())
-    if mode == "listen" {
-        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
-        defer std.sys.Net.close_quiet(move listener)
-        std.sys.Stdio.write_out("ready on loopback:$port\n")?
-        let fd = std.sys.Net.accept(listener)?
-        defer std.sys.Net.close_quiet(move fd)
-        vasweft.serve_native(fd)?
-    } else if mode == "ping" {
-        let fd = std.sys.Net.connect(addr, .None)?
-        defer std.sys.Net.close_quiet(move fd)
-        let message = if args.len() == 3 { args[2] } else { "hello" }
-        let request = std.bytes.Bytes.new()
-        request.push_byte(1)
-        request.push_str(message)
-        vasweft.send_frame(fd, .Long, request.view_of())?
-        let reply = vasweft.recv_frame(fd, .Long)?
-        let expected = vasweft.native_reply(request.view_of())?
-        if reply.view_of() != expected.view_of() { return 1 }
-        std.sys.Stdio.write_out("pong: $message\n")?
-    } else { return 2 }
+    let count = std.num.parse_u64(std.sys.Env.var("VASWEFT_PEER_COUNT") ?? "1")?
+    let default_ms = if mode == "listen" { "120000" } else { "5000" }
+    let budget = std.num.parse_u64(std.sys.Env.var("VASWEFT_PEER_MS") ?? default_ms)?
+    if port == 0 || port > 65535 || count == 0 || count > vasweft.MAX_NATIVE_REQUESTS || budget < 50 || budget > 600000 { return 2 }
+    let message = if args.len() == 3 { args[2] } else { "hello" }
+    // One deadline covers listener readiness/accept and the whole batch, or
+    // client dial and every exchange. It is never reset by a completed frame.
+    provide { std.tasks.PoolTasks } {
+        with_timeout(std.time.millis(budget.to_i64())) {
+            if mode == "listen" { run_listener(port.to_u16(), count)? } else { run_client(port.to_u16(), message, count)? }
+        }
+    }
     0
 }

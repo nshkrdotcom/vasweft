@@ -43,9 +43,11 @@ request envelope and correlated reply path across echo and description clients;
 Turn 013 passed 23 Blood tests, 54 wire tests twice, zero lint findings and live
 stock OTP and native acceptance. Turn 014 passed 23 Blood tests, both 60-case
 wire runs, all three builds and live OTP/native acceptance including actual
-EPMD loss on both roles (one unused-service lint advisory). The next increment
-removes that advisory and adds a per-term ETF scanner work limit. Run the
-expanded native and live suites after changing the code.
+EPMD loss on both roles (one unused-service lint advisory). Turn 015 passed
+27 Blood tests, both 65-case wire runs, all three builds, zero lint and full
+live acceptance including broad ETF terms. The next increment extends the
+independent native peer to a bounded batch on one connection, with one total
+session deadline. Run the expanded native and live suites after changes.
 See the limitations below before experimenting.
 
 ## Build and test
@@ -194,11 +196,32 @@ the watcher, without waiting for the total deadline.
 ./build/peer ping 9901 "hello Vasweft"
 ```
 
-Expected and verified: `pong: hello Vasweft`. This path contains no Erlang wire semantics. The native protocol is intentionally trivial: 4-byte BE length, one-byte opcode (`1` request, `2` reply), then uninterpreted bytes. The listening peer serves one request and exits.
+Expected: `pong: hello Vasweft`. This path contains no Erlang wire semantics.
+The native protocol is intentionally trivial: 4-byte BE length, one-byte
+opcode (`1` request, `2` reply), then uninterpreted bytes. Both roles default
+to one exchange on one connection. Set `VASWEFT_PEER_COUNT=2..32` on both
+roles for an exact-size batch; the client prints one pong per verified reply.
+
+```sh
+# Terminal 1
+VASWEFT_PEER_COUNT=3 ./build/peer listen 9901
+# Terminal 2
+VASWEFT_PEER_COUNT=3 ./build/peer ping 9901 "hello Vasweft"
+```
+
+`VASWEFT_PEER_MS` sets a single total deadline (50–600000 ms, default
+120000 for listen, 5000 for ping), including accept or dial and all exchanges.
+The listener exits after the configured count; EOF before that count, invalid
+frames or mismatched replies fail rather than continuing. The client sends
+only one request at a time. This ordered toy protocol has no request IDs,
+unsolicited messages, retry, pipelining, or stale-reply protection. A matching
+reply is byte equality, not identity or authentication. Both roles remain
+IPv4 loopback-only.
 
 ### D. Same code, simulated transport
 
-`blood test` executes Vasweft's actual framing and native responder through the standard library's `std.sim.SimHost`. Tests cover split/coalesced frames, a partition with no delivery followed by healing and a fresh connection, and strict replay of a nonempty jitter tape. A further simulated TCP test exercises two Shunt requests on one socket and
+`blood test` executes Vasweft's actual framing and native responder through the standard library's `std.sim.SimHost`. Tests cover split/coalesced frames, a partition with no delivery followed by healing and a fresh connection, and strict replay of a nonempty jitter tape across two native exchanges. New native
+simulator cases cover coalesced batches and full-reply validation. A further simulated TCP test exercises two Shunt requests on one socket and
 rejects a stale creation identifier and a reply to the previous synthetic PID. No separate simulation networking stack is maintained.
 
 ## Code map
@@ -216,7 +239,7 @@ packages/shunt/etf.blood   bounded structural ETF scanner, reply encoders
 packages/shunt/dist.blood  registered envelopes, correlated replies, handler service
 apps/echo/handler.blood    demo echo/ping and info application layer
 apps/echo/main.blood       listener, EPMD lifetime, four scoped session workers
-apps/peer/main.blood       one-shot native TCP client and server
+apps/peer/main.blood       bounded native TCP client and server batch
 apps/probe/main.blood      bounded sequential Erlang-distribution client
 ```
 
@@ -242,6 +265,7 @@ No Erlang types or dependency in `packages/vasweft`.
 - Each accepted socket has two handshake-stage deadlines (name, then challenge/reply), both `SHUNT_HANDSHAKE_MS` (default 5000). The complete connected-frame read has `SHUNT_RECEIVE_MS` (default 120000); writes use the handshake budget. Both settings accept 50-600000 ms. These are task cancellation deadlines, not a full OTP tick scheduler or hard real-time guarantees. Echo EPMD startup uses the handshake budget separately for the TCP dial and the complete registration exchange. No readiness is announced before a successful registration. The outbound client has one total `SHUNT_PROBE_MS` deadline (default 5000, range 50-600000), covering registration, lookup, handshake, and all responses.
 - The echo server keeps one registration watcher alongside its four workers. EOF, I/O failure or unexpected data on the registered EPMD socket fails the scope and cancels and joins the workers before closing the listener and registration. There is no automatic reconnect, heartbeat, or guarantee of prompt detection of a silently partitioned TCP connection. This is a cooperative shutdown, not preemption of arbitrary handler code. The outbound probe races the same watcher against lookup, authentication and the batch under its original total deadline. The first completed result wins; this is not an atomic guarantee against remote registration loss concurrent with successful completion. Cancellation checks guard phase and reply-frame progress once native cancellation is observed. The owner closes the listener and registration after joining both arms. The one-shot lookup socket closes before the peer dial.
 - A node name can be reserved by only one pending or active session. Duplicate connections are closed without replacing the earlier session. Reservations are released on failure, EOF, or timeout. A fresh attempt may need to retry until closure has been observed. No full OTP simultaneous-connect/alive negotiation. A local unauthenticated peer can temporarily reserve a name or occupy a slot.
+- The independent native peer has one connection, one configured batch of 1–32 ordered exchanges, and a total deadline across the accept/dial and batch. It does not authenticate clients or correlate replies with independent request IDs. Both endpoints must be configured for the same count.
 - 1 MiB frame limit, 64-level ETF nesting and bounded aggregate arity. Each structural ETF scan also allows at most 65,536 term dispatches in total, including the root, nested containers, every map key/value and list tail. A binary or string is one dispatch regardless of byte length; embedded node-name atoms inside PID/ref/port leaf terms are bounded fields rather than separate dispatches. The complete message term includes its application wrapper. Each scan gets a fresh budget; unknown destinations and unrelated reply PIDs retain their ignore policy. Exceeding the budget fails the handled exchange/session, not unrelated peers. No application-level outbound queue. These are local subset limits, not an OTP protocol rule or a production security audit.
 - ETF is a structural scanner with raw payload preservation, not a complete typed term model or canonicalizing encoder. UTF-8 atoms are length-bounded but not fully semantically validated. Unsupported fun/compressed/record/cache terms are rejected on the echo path. Mandatory flags are advertised to attempt modern OTP negotiation despite this subset; full compatibility is not claimed.
 - The outbound client accepts a matching `SEND` reply for the current synthetic PID and expected application payload (exact binary for echo, fixed description tuple for describe). At most 32 sequential requests per connection; no pipelining, mailbox, arbitrary remote calls, or remote process creation. Wrong-PID and unrelated control traffic is ignored; a malformed or wrong-payload reply to the current PID aborts the batch. The deadline cannot be extended by ticks, unrelated messages, or a successful earlier exchange. PID correlation is not cryptographic authentication of an application response.

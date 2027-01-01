@@ -91,10 +91,36 @@ pub fn native_reply(data: [u8]) -> std.bytes.Bytes fails { Error } {
     b
 }
 
+// The native demonstration deliberately uses ordered, one-at-a-time exchanges.
+// No request IDs or unsolicited messages are part of this protocol.
+pub const MAX_NATIVE_REQUESTS: u64 = 32
+
 pub fn serve_native(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError, Error } {
+    if std.tasks.scope_cancelled() { fail .Closed }
     let request = recv_frame(fd, .Long)?
+    if std.tasks.scope_cancelled() { fail .Closed }
     let reply = native_reply(request.view_of())?
     send_frame(fd, .Long, reply.view_of())?
+    if std.tasks.scope_cancelled() { fail .Closed }
+}
+
+/// Serve exactly count requests on one socket. The owner supplies a total
+/// deadline and must close on error, including EOF before the final request.
+pub fn serve_native_batch(fd: std.os.Fd, count: u64) needs { std.sys.Net } fails { std.sys.IoError, Error } {
+    if count == 0 || count > MAX_NATIVE_REQUESTS { fail .Invalid }
+    for _i in 0..count { serve_native(fd)? }
+}
+
+/// One native request/reply. Verify the entire expected response before
+/// returning; never send the next request after an invalid reply.
+pub fn exchange_native(fd: std.os.Fd, request: [u8]) needs { std.sys.Net } fails { std.sys.IoError, Error } {
+    if std.tasks.scope_cancelled() { fail .Closed }
+    if request.len() > MAX_FRAME { fail .Oversize }
+    let expected = native_reply(request)?
+    send_frame(fd, .Long, request)?
+    let reply = recv_frame(fd, .Long)?
+    if std.tasks.scope_cancelled() { fail .Closed }
+    if reply.view_of() != expected.view_of() { fail .Invalid }
 }
 
 test "frame big endian and cursor" {
@@ -190,7 +216,17 @@ priv fn sim_transcript() -> Vec<u8> needs { std.sys.Net, std.sim.ClockCtrl, std.
     serve_native(b)?
     std.sim.Env.advance(std.time.millis(2))
     let reply = recv_frame(a, .Long)?
-    reply.into_vec()
+    let transcript = std.bytes.Bytes.new()
+    transcript.push_bytes(reply.view_of())
+    // A second exchange on the same connection must replay the same jitter
+    // decisions and payload as well, not merely the first response.
+    send_frame(a, .Long, [1u8, 41])?
+    std.sim.Env.advance(std.time.millis(2))
+    serve_native(b)?
+    std.sim.Env.advance(std.time.millis(2))
+    let second = recv_frame(a, .Long)?
+    transcript.push_bytes(second.view_of())
+    transcript.into_vec()
 }
 
 test "simulated native protocol strict tape replay" {
@@ -201,12 +237,54 @@ test "simulated native protocol strict tape replay" {
         trace = sim_transcript()?
         tape = std.sim.Env.draws()
     }
-    assert trace.view_of() == [2u8, 19, 23]
+    assert trace.view_of() == [2u8, 19, 23, 2, 41]
     assert tape.len() > 0
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
         std.sim.Env.replay_strict(tape)
         let replay = sim_transcript()?
         assert replay == trace
         assert std.sim.Env.check_exact() is .None
+    }
+}
+
+
+test "native batch consumes exactly its count of coalesced frames" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
+        std.sim.Env.seed(81)
+        let (a, b) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move a)
+        defer std.sys.Net.close_quiet(move b)
+        std.sys.Net.send(a, [0u8, 0, 0, 3, 1, 0, 255, 0, 0, 0, 1, 1, 0, 0, 0, 2, 1, 42])?
+        let zero: Option<()> = try serve_native_batch(b, 0)
+        let too_many: Option<()> = try serve_native_batch(b, MAX_NATIVE_REQUESTS + 1)
+        assert zero.is_none() && too_many.is_none()
+        serve_native_batch(b, 2)?
+        let first = recv_frame(a, .Long)?
+        let second = recv_frame(a, .Long)?
+        assert first.view_of() == [2u8, 0, 255]
+        assert second.view_of() == [2u8]
+        // Invalid counts consumed nothing; the third frame is still queued.
+        serve_native(b)?
+        let third = recv_frame(a, .Long)?
+        assert third.view_of() == [2u8, 42]
+    }
+}
+
+test "native exchange checks the complete reply and preserves ordered framing" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
+        std.sim.Env.seed(82)
+        let (a, b) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move a)
+        defer std.sys.Net.close_quiet(move b)
+        // Supply independent fixtures, not native_reply's own output.
+        send_frame(b, .Long, [2u8, 0, 255])?
+        exchange_native(a, [1u8, 0, 255])?
+        let first = recv_frame(b, .Long)?
+        assert first.view_of() == [1u8, 0, 255]
+        send_frame(b, .Long, [2u8, 0, 255, 0])?
+        let bad: Option<()> = try exchange_native(a, [1u8, 0, 255])
+        assert bad.is_none()
+        let second = recv_frame(b, .Long)?
+        assert second.view_of() == first.view_of()
     }
 }
