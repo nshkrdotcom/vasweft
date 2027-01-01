@@ -185,8 +185,16 @@ SHUNT_COOKIE=development-only ./build/federated-worker --control 50 federated 12
 ./build/federated-worker --control 50 federated 127.0.0.1:19002
 ```
 
-The local owner can issue `quiesce` (prints `quiescing`, then `drained` or
-`drain-pending`), `stop-shunt`, `stop-native`, and `stop`. Quiescence cuts
+The local owner can issue `status`, `quiesce` (prints `quiescing`, then
+`drained` or `drain-pending`), `stop-shunt`, `stop-native`, and `stop`.
+`status` prints one bounded local snapshot, for example
+`native:running shunt:registration-lost native-ended:2 native-last:read-protocol`.
+Projection termination status is retained after owned cleanup, including
+registration loss rather than explicit stop; repeated stops do not overwrite it.
+Native session count saturates and the last observed retirement reason replaces
+the previous one. There is no event history, peer payload, remote health proof
+or authenticated identity in this snapshot. The owner still selects what to
+do; it does not automatically exit while awaiting stdin. Quiescence cuts
 admission for both projections but leaves their sessions available for
 explicit rejection and existing replies. Stopping just one projection
 cancels and joins its listener/session scope, closes its descriptors, and
@@ -439,7 +447,21 @@ performed; configuration, cancellation, expiry and handshake failure close
 that stream. It is not a TLS stream adapter. On ingress, `serve(listener,
 policy, limits)` borrows the listener and consumes accepted sockets through
 `serve_connection(move fd, policy, limits)`; the latter also accepts an
-application-owned connected blocking stream and closes it on every exit. For multiplexing consume it using
+application-owned connected blocking stream and closes it on every exit.
+`serve_connection` reports a typed local `SessionEnd` after owned cleanup
+(handshake/read/write fault, output saturation, cancellation or internal
+failure); invalid configuration fails before I/O. The first locally observed
+cause wins before consequent cancellation, not a claim about remote failure
+order or application execution. `serve` joins its acceptors and reports an
+uncancelled accept error as `std.sys.IoError` instead of silently losing
+accept capacity. This deliberately treats any uncancelled accept error as a
+listener failure, leaving retry/restart to the owner. Ordinary session
+failures remain isolated. Select `serve_observed` with a `vasweft_rpc.Events`
+layer when local session-end observation is useful. `Events.ended` runs after
+owned socket/session cleanup and before accept-slot reuse; keep it bounded
+because it executes synchronously. `serve` selects `Quiet`. No additional
+observer task, queue, peer text or application outcome is implied.
+For multiplexing consume the client connection using
 `vasweft_rpc.client.Connection.with_running(move connection) { running => ... }`,
 which transfers the linear socket to a single pump. Reader, writer and
 oldest-in-flight monitor share its scope; retirement closes admission, completes

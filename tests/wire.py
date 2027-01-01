@@ -2233,6 +2233,59 @@ class ControlledFederation(ProjectionFixture):
             with connect(port):
                 pass
 
+    def wait_status(self, native, shunt, ended, last):
+        # The observer executes after descriptor cleanup; EOF can precede
+        # its bounded update. Observe the actual count instead of sleeping
+        # for an assumed callback order or racing the status command.
+        import select
+        expected = f"native:{native} shunt:{shunt} native-ended:{ended} native-last:{last}\n".encode()
+        until = time.monotonic() + 3
+        while time.monotonic() < until:
+            self.proc.stdin.write(b"status\n")
+            self.assertTrue(select.select([self.proc.stdout], [], [], max(0, until - time.monotonic()))[0])
+            observed = self.proc.stdout.readline()
+            if observed == expected:
+                return
+            self.assertTrue(observed.startswith(b"native:"), observed)
+            time.sleep(0.01)
+        self.fail(f"expected {expected!r}, observed {observed!r}")
+
+    def test_status_distinguishes_session_retirement_and_registration_loss(self):
+        self.wait_status("running", "running", 0, "none")
+        with self.handshake() as beam, connect(self.native_port) as native:
+            inc, gen, ref = self.endpoints(native, beam)
+            self.assertEqual(self.projected(beam, "call", b"a", ref, b"put owner retained"), self.outcome(b"a", "ok", b"stored"))
+            # A malformed hello is refused before request lanes are created.
+            with connect(self.native_port) as bad:
+                bad.sendall(frame(b"NO" + bytes(30), 4))
+                assert_socket_closed(self, bad)
+            self.wait_status("running", "running", 1, "handshake-protocol")
+            # A distinct established stream sends a malformed native request.
+            with connect(self.native_port) as bad:
+                bad.sendall(frame(b"VW\x02\x01" + bytes(range(16)) + u16(6) + b"oracle", 4))
+                self.assertEqual(recv_frame(bad, 4)[4:20], inc)
+                bad.sendall(frame(b"NO" + bytes(50), 4))
+                assert_socket_closed(self, bad)
+            self.wait_status("running", "running", 2, "read-protocol")
+            # Lose real EPMD registration, not a distribution peer or an
+            # explicit stop command. Retain the cause across repeated stop.
+            self.registration.shutdown(socket.SHUT_WR)
+            assert_socket_closed(self, beam)
+            import select
+            self.assertTrue(select.select([self.proc.stdout], [], [], 3)[0])
+            self.assertEqual(self.proc.stdout.readline(), b"shunt projection stopped: registration-lost\n")
+            self.refused_listener(self.port)
+            self.wait_status("running", "registration-lost", 2, "read-protocol")
+            self.assertEqual(self.native(native, 4, 2, inc, gen, b"get owner"), b"VW\x02\x05" + u64(2) + b"\x00" + u64(gen) + b"retained")
+            self.command(b"stop-shunt", b"shunt-stopped")
+            self.wait_status("running", "registration-lost", 2, "read-protocol")
+            self.command(b"stop-native", b"native-stopped")
+            assert_socket_closed(self, native)
+            self.refused_listener(self.native_port)
+            self.wait_status("stopped", "registration-lost", 3, "cancelled")
+            self.command(b"stop", b"shunt-stopped", b"native-stopped", b"stopped")
+            self.assertEqual(self.proc.wait(timeout=5), 0)
+
     def test_stop_native_preserves_shunt_state_and_then_quiesces(self):
         with self.handshake() as beam, connect(self.native_port) as native:
             inc, gen, ref = self.endpoints(native, beam)

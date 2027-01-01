@@ -160,7 +160,7 @@ priv fn native_overlap() -> bool needs { std.sys.Net, std.tasks.Tasks } fails { 
 }
 
 priv fn run_overlap(n: vasweft_service.Node<vasweft_service.Direct>, entered: std.sync.Channel<u8>, first: std.sync.Channel<bool>, second: std.sync.Channel<bool>, listener: std.os.Fd, port: u16, local: vasweft_identity.reference.Identity) -> bool needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, vasweft.Error, vasweft_rpc.Error, std.tasks.Timeout } {
-    let stopped = std.sync.Channel.new<bool>(1)
+    let stopped = std.sync.Channel.new<vasweft_rpc.SessionEnd>(1)
     defer { stopped.close(); std.sync.Channel.release(move stopped) }
     provide { Gated(n, entered, first, second), vasweft_service.Catalog.Disabled } {
         scope {
@@ -168,8 +168,8 @@ priv fn run_overlap(n: vasweft_service.Node<vasweft_service.Direct>, entered: st
                 for _ in 0..4 {
                     let accepted: Option<std.os.Fd> = try std.sys.Net.accept(listener)
                     if (move accepted) is .Some(fd) {
-                        let _result: Option<()> = try vasweft_rpc.serve_connection(move fd, .Expected("caller"), vasweft_rpc.Limits { per_connection: 2, idle_ms: 10000, work_ms: 8000 })
-                        let _ = stopped.try_send(true)
+                        let result: Option<vasweft_rpc.SessionEnd> = try vasweft_rpc.serve_connection(move fd, .Expected("caller"), vasweft_rpc.Limits { per_connection: 2, idle_ms: 10000, work_ms: 8000 })
+                        if result is .Some(cause) { let _ = stopped.try_send(cause) }
                     }
                 }
             }
@@ -178,11 +178,11 @@ priv fn run_overlap(n: vasweft_service.Node<vasweft_service.Direct>, entered: st
             // generic unavailable response. The server still owns its socket.
             let wrong = Peer { name: "other", address: std.sys.SocketAddr.localhost(port) }
             if !(invoke_named(wrong, local, "work", [], deadline(2000)) is .RejectedBeforeAdmission { cause: .Stale }) { return false }
-            if !(stopped.recv_timeout(2000000000) is .Ok(true)) { return false }
+            if !(stopped.recv_timeout(2000000000) is .Ok(.Read(.Closed))) { return false }
             // A handshaken connection can be closed without creating a pump.
             let unused = connect(std.sys.SocketAddr.localhost(port), local, "server", deadline(2000), 2)?
             Connection.close(move unused)
-            if !(stopped.recv_timeout(2000000000) is .Ok(true)) { return false }
+            if !(stopped.recv_timeout(2000000000) is .Ok(.Read(.Closed))) { return false }
             let .Some(ref) = n.resolve("work") else { return false }
             // A wrong claim cannot enter a handler even with a known valid
             // exact reference pipelined behind its hello. Join the refusing
@@ -193,7 +193,7 @@ priv fn run_overlap(n: vasweft_service.Node<vasweft_service.Direct>, entered: st
             let bad = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
             defer std.sys.Net.close_quiet(move bad)
             std.sys.Net.send(bad, frames.view_of())?
-            if !(stopped.recv_timeout(2000000000) is .Ok(true)) || entered.try_recv().is_ok() { return false }
+            if !(stopped.recv_timeout(2000000000) is .Ok(.Handshake(.Claim))) || entered.try_recv().is_ok() { return false }
             // The caller may establish its own route. Consume the connected
             // stream using the same original deadline, then run the ordinary pump.
             let until = deadline(2000)
@@ -208,7 +208,7 @@ priv fn run_overlap(n: vasweft_service.Node<vasweft_service.Direct>, entered: st
             // The admitted caller outlives the connection owner only as an
             // independent completion. Shutdown must deliver uncertainty.
             let response = ticket.wait(2000000000)
-            response is .Err(.Uncertain(.Interrupted)) && stopped.recv_timeout(2000000000) is .Ok(true)
+            response is .Err(.Uncertain(.Interrupted)) && stopped.recv_timeout(2000000000) is .Ok(.Read(.Closed))
         }
     }
 }

@@ -3,6 +3,26 @@ namespace vasweft_rpc
 @derive(Copy)
 pub enum Error { Configuration, WrongPeer, Busy, Closed, Cancelled, Deadline }
 
+/// Local observation only: a transport ending is not a request outcome.
+/// No peer-controlled text or payload is retained in the report.
+@derive(Copy)
+pub enum Fault { Closed, Deadline, Protocol, Io(std.sys.IoKind), Claim }
+@derive(Copy)
+pub enum SessionEnd { Handshake(Fault), Read(Fault), Write(Fault), OutputFull, Cancelled, Internal }
+/// Optional local observation after the owned socket and session have closed.
+/// Keep this callback bounded: it occupies the just-retired accept slot.
+pub shareable service Events { fn ended(cause: SessionEnd) -> (); }
+pub layer Quiet: Events { fn ended(_cause: SessionEnd) -> () {} }
+
+// First observation wins, before any consequent cancellation. It is not a
+// claim about the order of concurrent failures at the remote peer.
+priv fn record_end(end: std.sync.Mutex<Option<SessionEnd>>, cause: SessionEnd) {
+    end.with { mut first => if first.is_none() { first = .Some(cause) } }
+}
+priv fn io_fault(kind: std.sys.IoKind) -> Fault {
+    if kind == .TimedOut { .Deadline } else { .Io(kind) }
+}
+
 /// Ingress policy for a plaintext byte stream. A hello is a claim, not an
 /// authenticated principal. Expected is for a dedicated, externally protected
 /// route whose operator already binds the transport peer to this logical name.
@@ -90,13 +110,15 @@ priv fn respond(req: vasweft_rpc.message.Request, deadline: vasweft_service.Dead
 /// failure, not a reason to park an application worker or silently lose one
 /// correlated response. Cancelling the connection scope wakes both halves and
 /// all queued/running lanes; the listener's owner and siblings are unaffected.
-priv fn offer_reply(replies: std.sync.Channel<std.bytes.Bytes>, move packet: std.bytes.Bytes, move stop: std.tasks.CancelToken) -> bool needs { std.tasks.Tasks } {
-    if replies.try_send(move packet).is_ok() { return true }
-    stop.cancel()
-    false
+priv fn offer_reply(replies: std.sync.Channel<std.bytes.Bytes>, move packet: std.bytes.Bytes, end: std.sync.Mutex<Option<SessionEnd>>, move stop: std.tasks.CancelToken) -> bool needs { std.tasks.Tasks } {
+    match move replies.try_send(move packet) {
+        .Ok(_) => true,
+        .Err(.Full { item: _ }) => { record_end(end, .OutputFull); stop.cancel(); false },
+        .Err(.Closed { item: _ }) => false
+    }
 }
 /// Separate bounded queues for calls, short controls and long watches.
-priv fn read_requests(fd: std.os.Fd, limits: Limits, jobs: std.sync.Channel<QueuedRequest>, controls: std.sync.Channel<QueuedRequest>, watches: std.sync.Channel<QueuedRequest>, replies: std.sync.Channel<std.bytes.Bytes>, move stop: std.tasks.CancelToken) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, vasweft.Error, std.Malformed, std.tasks.Timeout, std.sync.ChannelClosed } {
+priv fn read_requests(fd: std.os.Fd, limits: Limits, jobs: std.sync.Channel<QueuedRequest>, controls: std.sync.Channel<QueuedRequest>, watches: std.sync.Channel<QueuedRequest>, replies: std.sync.Channel<std.bytes.Bytes>, end: std.sync.Mutex<Option<SessionEnd>>, move stop: std.tasks.CancelToken) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, vasweft.Error, std.Malformed, std.tasks.Timeout, std.sync.ChannelClosed } {
     let last = 0u64
     while !std.tasks.scope_cancelled() {
         let req = with_timeout(std.time.millis(limits.idle_ms)) {
@@ -115,7 +137,7 @@ priv fn read_requests(fd: std.os.Fd, limits: Limits, jobs: std.sync.Channel<Queu
             .Ok(_) => {},
             .Err(.Full { item }) => {
                 let packet = vasweft_rpc.message.response(item.req.id, .Busy, 0, [])?
-                if !offer_reply(replies, move packet, move stop) { return }
+                if !offer_reply(replies, move packet, end, move stop) { return }
             },
             .Err(.Closed { item: _ }) => { fail std.sync.ChannelClosed {} }
         }
@@ -128,17 +150,17 @@ priv fn write_responses(fd: std.os.Fd, limits: Limits, replies: std.sync.Channel
         with_timeout(std.time.millis(limits.write_ms)) { vasweft.send_frame(fd, .Long, packet.view_of())? }
     }
 }
-priv fn execute_one(move item: QueuedRequest, limits: Limits, replies: std.sync.Channel<std.bytes.Bytes>, move stop: std.tasks.CancelToken) -> bool needs { std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } {
+priv fn execute_one(move item: QueuedRequest, limits: Limits, replies: std.sync.Channel<std.bytes.Bytes>, end: std.sync.Mutex<Option<SessionEnd>>, move stop: std.tasks.CancelToken) -> bool needs { std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } {
     if std.tasks.scope_cancelled() { return false }
     let result: Option<std.bytes.Bytes> = try respond(item.req, item.deadline, limits)
     let packet = result ?? vasweft_rpc.message.response(item.req.id, .Unknown, 0, []) ?? std.bytes.Bytes.new()
-    offer_reply(replies, move packet, move stop)
+    offer_reply(replies, move packet, end, move stop)
 }
-priv fn execute_requests(limits: Limits, jobs: std.sync.Channel<QueuedRequest>, replies: std.sync.Channel<std.bytes.Bytes>, move stop: std.tasks.CancelToken) needs { std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } {
+priv fn execute_requests(limits: Limits, jobs: std.sync.Channel<QueuedRequest>, replies: std.sync.Channel<std.bytes.Bytes>, end: std.sync.Mutex<Option<SessionEnd>>, move stop: std.tasks.CancelToken) needs { std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } {
     while !std.tasks.scope_cancelled() {
         let next: Option<QueuedRequest> = try jobs.recv()
         let .Some(item) = next else { return }
-        if !execute_one(move item, limits, replies, move stop) { return }
+        if !execute_one(move item, limits, replies, end, move stop) { return }
     }
 }
 /// Keep only a single idle call-lane receiver per connection. The previous
@@ -146,7 +168,7 @@ priv fn execute_requests(limits: Limits, jobs: std.sync.Channel<QueuedRequest>, 
 /// streams. Each actual call uses a scoped task and returns its slot only
 /// after response admission and handler cleanup. Join before slot reuse.
 priv linear struct ActiveCall { slot: u64, task: std.tasks.Task<(), std.tasks.NoError> }
-priv fn execute_calls(limits: Limits, jobs: std.sync.Channel<QueuedRequest>, replies: std.sync.Channel<std.bytes.Bytes>, move stop: std.tasks.CancelToken) needs { std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } {
+priv fn execute_calls(limits: Limits, jobs: std.sync.Channel<QueuedRequest>, replies: std.sync.Channel<std.bytes.Bytes>, end: std.sync.Mutex<Option<SessionEnd>>, move stop: std.tasks.CancelToken) needs { std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } {
     let slots = std.sync.Channel.new<u64>(limits.per_connection)
     defer { slots.close(); std.sync.Channel.release(move slots) }
     let assigned = std.sync.Channel.new<QueuedRequest>(limits.per_connection)
@@ -168,12 +190,12 @@ priv fn execute_calls(limits: Limits, jobs: std.sync.Channel<QueuedRequest>, rep
             let next: Option<QueuedRequest> = try jobs.recv()
             let .Some(item) = next else { return }
             if std.tasks.scope_cancelled() { return }
-            if !assigned.try_send(move item).is_ok() { stop.cancel(); return }
+            if !assigned.try_send(move item).is_ok() { record_end(end, .Internal); stop.cancel(); return }
             let work = fork {
-                defer { if !slots.try_send(i).is_ok() { stop.cancel() } }
+                defer { if !slots.try_send(i).is_ok() && !std.tasks.scope_cancelled() { record_end(end, .Internal); stop.cancel() } }
                 match move assigned.try_recv() {
-                    .Ok(owned) => { let _ = execute_one(move owned, limits, replies, move stop) },
-                    .Err(_) => stop.cancel()
+                    .Ok(owned) => { let _ = execute_one(move owned, limits, replies, end, move stop) },
+                    .Err(_) => { record_end(end, .Internal); stop.cancel() }
                 }
             }
             tasks.push(ActiveCall { slot: i, task: move work })
@@ -181,15 +203,30 @@ priv fn execute_calls(limits: Limits, jobs: std.sync.Channel<QueuedRequest>, rep
     }
 }
 
-priv fn connection(fd: std.os.Fd, policy: ClaimPolicy, limits: Limits) needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } fails { std.sys.IoError, vasweft.Error, std.Malformed, std.tasks.Timeout } {
-    with_timeout(std.time.millis(limits.idle_ms)) {
+priv fn handshake(fd: std.os.Fd, policy: ClaimPolicy, limits: Limits) -> Option<Fault> needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote } {
+    try { with_timeout(std.time.millis(limits.idle_ms)) {
         let packet = vasweft.recv_frame_range(fd, .Long, 23, 22 + vasweft_identity.reference.MAX_NAME)?
         let claimed = vasweft_rpc.message.decode_hello(packet.view_of())?
-        // Check before disclosing our identity or creating any request lanes.
-        if !policy.accepts(claimed) { fail vasweft.Error.Invalid }
-        let hello = vasweft_rpc.message.hello(vasweft_service.Remote.identity())?
-        vasweft.send_frame(fd, .Long, hello.view_of())?
+        if !policy.accepts(claimed) { .Some(.Claim) } else {
+            let hello = vasweft_rpc.message.hello(vasweft_service.Remote.identity())?
+            vasweft.send_frame(fd, .Long, hello.view_of())?
+            .None
+        }
+    } } catch {
+        std.tasks.Timeout { .. } => .Some(.Deadline),
+        std.sys.IoError { kind, .. } => .Some(io_fault(kind)),
+        vasweft.Error.Closed => .Some(.Closed),
+        vasweft.Error.Truncated | vasweft.Error.Oversize | vasweft.Error.Invalid => .Some(.Protocol),
+        std.Malformed { .. } => .Some(.Protocol)
     }
+}
+
+// Established stream owner. No testing hook, second transport or new queue.
+// Both the public handshaken path and pressure contract use this same owner.
+priv fn serve_established(move fd: std.os.Fd, limits: Limits) -> SessionEnd needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } {
+    defer std.sys.Net.close_quiet(move fd)
+    let end = std.sync.Mutex.new<Option<SessionEnd>>(.None)
+    defer { let _ = std.sync.Mutex.into_inner(move end) }
     let jobs = std.sync.Channel.new<QueuedRequest>(vasweft_rpc.message.MAX_IN_FLIGHT)
     defer { jobs.close(); std.sync.Channel.release(move jobs) }
     let controls = std.sync.Channel.new<QueuedRequest>(limits.control_frames)
@@ -199,54 +236,97 @@ priv fn connection(fd: std.os.Fd, policy: ClaimPolicy, limits: Limits) needs { s
     let replies = std.sync.Channel.new<std.bytes.Bytes>(limits.output_frames)
     defer { replies.close(); std.sync.Channel.release(move replies) }
     scope {
-        run_lanes(fd, limits, jobs, controls, watches, replies, std.tasks.scope_token())
+        run_lanes(fd, limits, jobs, controls, watches, replies, end, std.tasks.scope_token())
     }
+    end.with { mut cause => cause ?? .Cancelled }
 }
 
-priv fn run_lanes(fd: std.os.Fd, limits: Limits, jobs: std.sync.Channel<QueuedRequest>, controls: std.sync.Channel<QueuedRequest>, watches: std.sync.Channel<QueuedRequest>, replies: std.sync.Channel<std.bytes.Bytes>, move stop: std.tasks.CancelToken) needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } {
+priv fn run_lanes(fd: std.os.Fd, limits: Limits, jobs: std.sync.Channel<QueuedRequest>, controls: std.sync.Channel<QueuedRequest>, watches: std.sync.Channel<QueuedRequest>, replies: std.sync.Channel<std.bytes.Bytes>, end: std.sync.Mutex<Option<SessionEnd>>, move stop: std.tasks.CancelToken) needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } {
     scope {
         let workers = fork {
-            execute_calls(limits, jobs, replies, move stop)
+            execute_calls(limits, jobs, replies, end, move stop)
         }
-        let control = fork { execute_requests(limits, controls, replies, move stop) }
-        let watch = fork { execute_requests(limits, watches, replies, move stop) }
+        let control = fork { execute_requests(limits, controls, replies, end, move stop) }
+        let watch = fork { execute_requests(limits, watches, replies, end, move stop) }
         defer { jobs.close(); controls.close(); watches.close(); replies.close(); std.tasks.Task.cancel(move watch); std.tasks.Task.cancel(move control); std.tasks.Task.cancel(move workers) }
         // Either half ending retires this session. Handle branch failures inside
         // the race to avoid 0.0.29 moving a shared socket view during lowering.
-        let _ = race { { let _result: Option<()> = try read_requests(fd, limits, jobs, controls, watches, replies, move stop) }, { let _result: Option<()> = try write_responses(fd, limits, replies) } }
+        let _ = race {
+            {
+                let cause: SessionEnd = try { read_requests(fd, limits, jobs, controls, watches, replies, end, move stop)?; .Cancelled } catch {
+                    std.tasks.Timeout { .. } => .Read(.Deadline),
+                    std.sys.IoError { kind, .. } => .Read(io_fault(kind)),
+                    vasweft.Error.Closed => .Read(.Closed),
+                    vasweft.Error.Truncated | vasweft.Error.Oversize | vasweft.Error.Invalid => .Read(.Protocol),
+                    std.Malformed { .. } => .Read(.Protocol),
+                    std.sync.ChannelClosed { .. } => .Internal
+                }
+                if !std.tasks.scope_cancelled() { record_end(end, cause) }
+            },
+            {
+                let cause: SessionEnd = try { write_responses(fd, limits, replies)?; .Cancelled } catch {
+                    std.tasks.Timeout { .. } => .Write(.Deadline),
+                    std.sys.IoError { kind, .. } => .Write(io_fault(kind)),
+                    vasweft.Error.Closed => .Write(.Closed),
+                    vasweft.Error.Truncated | vasweft.Error.Oversize | vasweft.Error.Invalid => .Write(.Protocol),
+                    std.sync.ChannelClosed { .. } => .Internal
+                }
+                if !std.tasks.scope_cancelled() { record_end(end, cause) }
+            }
+        }
     }
 }
 
-priv fn accept_loop(listener: std.os.Fd, gate: std.sync.Mutex<()>, policy: ClaimPolicy, limits: Limits) needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } {
+priv fn accept_loop(listener: std.os.Fd, gate: std.sync.Mutex<()>, policy: ClaimPolicy, limits: Limits, failed: std.sync.Mutex<Option<std.sys.IoKind>>, move stop: std.tasks.CancelToken) needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog, Events } {
     while !std.tasks.scope_cancelled() {
-        let accepted: Option<Option<std.os.Fd>> = try vasweft.accept_serial(listener, gate)
-        let .Some(result) = move accepted else { return }
-        let .Some(fd) = move result else { return }
-        let result: Option<()> = try serve_connection(move fd, policy, limits)
-        // Malformed, closed, timed out or interrupted sessions do not take
-        // down the listener or its siblings. Each owner closes its own socket.
-        if result.is_none() { continue }
+        let accepted = vasweft.accept_serial(listener, gate) catch {
+            std.sys.IoError { kind, .. } => {
+                if !std.tasks.scope_cancelled() {
+                    failed.with { mut first => if first.is_none() { first = .Some(kind) } }
+                    stop.cancel()
+                }
+                return
+            }
+        }
+        let .Some(fd) = move accepted else { return }
+        let result: Option<SessionEnd> = try serve_connection(move fd, policy, limits)
+        // Configuration is already validated. The optional observer runs only
+        // after owned stream and session cleanup, before reusing this slot.
+        if result is .Some(cause) { Events.ended(cause) }
     }
 }
 
-/// Accept until the owning scope is cancelled. Blood owns all scheduling.
-/// The caller owns the listener and Node and must keep both until this joins.
-priv fn workers(listener: std.os.Fd, policy: ClaimPolicy, limits: Limits) needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } {
+/// Accept until the owning scope is cancelled or an accept operation fails.
+/// A real listener failure retires all acceptors; session failures do not.
+pub fn serve(listener: std.os.Fd, policy: ClaimPolicy, limits: Limits) needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } fails { Error, std.sys.IoError } {
+    provide { Quiet } { serve_observed(listener, policy, limits)? }
+}
+/// Optional synchronous local observation of completed session retirement.
+/// Keep the observer short and bounded; its work occupies this accept slot.
+/// No event queue, permanent observer task, identity or remote outcome implied.
+pub fn serve_observed(listener: std.os.Fd, policy: ClaimPolicy, limits: Limits) needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog, Events } fails { Error, std.sys.IoError } {
+    if !policy.valid() || !valid_limits(limits) { fail .Configuration }
     let gate = std.sync.Mutex.new(())
     defer { let _ = std.sync.Mutex.into_inner(move gate) }
-    std.tasks.for_n_unordered(limits.connections, limits.connections, |_i| { accept_loop(listener, gate, policy, limits) })
+    let failed = std.sync.Mutex.new<Option<std.sys.IoKind>>(.None)
+    defer { let _ = std.sync.Mutex.into_inner(move failed) }
+    scope {
+        let stop = std.tasks.scope_token()
+        std.tasks.for_n_unordered(limits.connections, limits.connections, |_i| { accept_loop(listener, gate, policy, limits, failed, move stop) })
+    }
+    let kind = failed.with { mut first => first }
+    if kind is .Some(cause) { fail std.sys.io(cause, "native listener accept") }
 }
-pub fn serve(listener: std.os.Fd, policy: ClaimPolicy, limits: Limits) needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } fails { Error } {
+/// Consume one connected blocking stream from the current Net layer. Return
+/// a local termination observation after joined cleanup and descriptor closure.
+/// Configuration fails before I/O. A hello claim is not authentication.
+pub fn serve_connection(move fd: std.os.Fd, policy: ClaimPolicy, limits: Limits) -> SessionEnd needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } fails { Error } {
+    errdefer std.sys.Net.close_quiet(move fd)
     if !policy.valid() || !valid_limits(limits) { fail .Configuration }
-    workers(listener, policy, limits)
-}
-/// Consume one connected blocking stream from the current Net layer. The
-/// owner may have accepted it through a protected route, but this API does
-/// not infer authentication from the descriptor. All exits close the stream.
-pub fn serve_connection(move fd: std.os.Fd, policy: ClaimPolicy, limits: Limits) needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } fails { std.sys.IoError, vasweft.Error, std.Malformed, std.tasks.Timeout, Error } {
-    defer std.sys.Net.close_quiet(move fd)
-    if !policy.valid() || !valid_limits(limits) { fail .Configuration }
-    connection(fd, policy, limits)?
+    let fault = handshake(fd, policy, limits)
+    if std.tasks.scope_cancelled() { std.sys.Net.close_quiet(move fd); return .Cancelled }
+    if fault is .Some(cause) { std.sys.Net.close_quiet(move fd); return .Handshake(cause) }
+    serve_established(move fd, limits)
 }
 
 /// The wire projections deliberately collapse local diagnostic distinctions.

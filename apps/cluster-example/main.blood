@@ -95,7 +95,12 @@ priv fn serve_host(n: vasweft_service.Node<cluster_example.services.Binding>, to
             if has_peers { let _ = topology.await_initial(5000) }
             std.sys.Stdio.write_out("ready:$port\n")?
             if drain_ms is .Some(ms) {
-                let server = fork { vasweft_rpc.serve(listener, .TrustedNetwork, vasweft_rpc.Limits {})? }
+                let server = fork {
+                    let result: Option<()> = try vasweft_rpc.serve(listener, .TrustedNetwork, vasweft_rpc.Limits {})
+                    if result.is_none() && !std.tasks.scope_cancelled() {
+                        let _ = std.sys.Stdio.write_err_bytes(std.bytes.of_str("native listener failed\n").view_of()) ?? ()
+                    }
+                }
                 defer std.tasks.Task.cancel(move server)
                 control(n, ms)?
                 let _ = n.quiesce()

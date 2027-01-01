@@ -60,6 +60,6 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.
     provide { std.tasks.PoolTasks } { run(listener, n, policy, limits)? }
     0
 }
-priv fn run(listener: std.os.Fd, n: vasweft_service.Node<vasweft_service.Direct>, policy: vasweft_rpc.ClaimPolicy, limits: vasweft_rpc.Limits) needs { std.sys.Net, std.tasks.Tasks } fails { vasweft_rpc.Error } {
+priv fn run(listener: std.os.Fd, n: vasweft_service.Node<vasweft_service.Direct>, policy: vasweft_rpc.ClaimPolicy, limits: vasweft_rpc.Limits) needs { std.sys.Net, std.tasks.Tasks } fails { vasweft_rpc.Error, std.sys.IoError } {
     provide { Statistics(n), vasweft_service.Catalog.Disabled } { vasweft_rpc.serve(listener, policy, limits)? }
 }

@@ -54,9 +54,17 @@ priv fn worker(listener: std.os.Fd, gate: std.sync.Mutex<()>, local: shunt.Ident
         if result.is_none() { Events.closed() }
     }
 }
+/// Distinguish the registration lane from listener accept failures. These
+/// are local projection failures, not authenticated membership evidence.
+@derive(Copy)
+pub enum Error { RegistrationLost }
+priv fn registration(fd: std.os.Fd) needs { std.sys.Net } fails { Error } {
+    let observed: Option<()> = try shunt.epmd.watch_registration(fd)
+    if observed.is_none() && !std.tasks.scope_cancelled() { fail .RegistrationLost }
+}
 /// Four bounded concurrent distribution peers, with name reservations and
 /// registration-loss cancellation. The owner keeps Listener until run joins.
-pub fn Listener.run(host: Listener, cookie: std.Redacted<str>) needs { std.sys.Net, std.sys.Random, std.tasks.Tasks, shunt.dist.RegisteredHandler, Events } fails { std.sys.IoError, shunt.Error, vasweft.Error } {
+pub fn Listener.run(host: Listener, cookie: std.Redacted<str>) needs { std.sys.Net, std.sys.Random, std.tasks.Tasks, shunt.dist.RegisteredHandler, Events } fails { std.sys.IoError, shunt.Error, Error } {
     let registry: Option<vasweft_identity.endpoint.Registry> = try vasweft_identity.endpoint.registry(4)
     let .Some(owned) = registry else { fail shunt.Error.Rejected }
     let names = std.sync.Mutex.new(move owned)
@@ -64,7 +72,7 @@ pub fn Listener.run(host: Listener, cookie: std.Redacted<str>) needs { std.sys.N
     let gate = std.sync.Mutex.new(())
     defer { let _ = std.sync.Mutex.into_inner(move gate) }
     let _ = all {
-        shunt.epmd.watch_registration(host.epmd)?,
+        registration(host.epmd)?,
         worker(host.listener, gate, host.identity, cookie, names, host.limits)?,
         worker(host.listener, gate, host.identity, cookie, names, host.limits)?,
         worker(host.listener, gate, host.identity, cookie, names, host.limits)?,

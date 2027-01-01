@@ -57,6 +57,12 @@ deduction. Shunt starts a projection-local budget without changing OTP. The
 same exact-reference codec remains independent of the native RPC version.
 Abandoned or timed-out tickets retain correlation until reply, sole-writer proof of nontransmission, or session closure. The sole writer fences each reserved ID at write start under the admission lock. Reject replies to unstarted reservations; retirement and write start arbitrate under that lock. Ticket.wait separates writer-proven unsent expiry and pre-write retirement from uncertainty after possible transmission and from a received wire response; raw batch remains a wire-status convenience. Both projections enforce exact reference and byte bounds even for custom Remote layers. Read-only control results distinguish refusal/saturation from unavailable observations. Native ingress explicitly selects TrustedNetwork or Expected logical claim; a claim is never an authenticated principal. Expected rejects before server hello or request lanes and requires an independently protected dedicated route for authentication. Own connected blocking streams via connect_on or consuming serve_connection with the same Net layer; close on every failure; do not infer TLS from raw Fd. Optional external mTLS experiment uses existing socat/OpenSSL on disposable loopback endpoints only; no host provisioning, mandatory backend dependency, production security or arbitrary authenticated principal API. A linear handshaken Connection is consumed by one direct sequential exchange path, one scoped Session pump, or closed unused; never expose competing public pump starts. Bound output and protect short read-only control operations separately from admitted application work; full output retires the owning connection rather than silently losing correlated responses. Select
 replacement policy independently; explicit cancellation does not restart.
+Server SessionEnd is a first locally observed cause through joined session
+cleanup, not proof of remote execution. Uncancelled listener accept failure
+joins the accept group and surfaces IoError; do not silently lose workers or
+retry automatically. Optional Events via serve_observed must be short and
+bounded, invoked after owned session/descriptor cleanup before slot reuse.
+Quiet is the default; no event queue, payload or automatic restart policy.
 Owner-selected Node.quiesce closes registration/admission and withdraws the
 catalog atomically, releases detached bindings outside the lock, retains
 already admitted ownership through cleanup and is never reversible. Bounded
@@ -68,7 +74,10 @@ registration (where applicable), starts after all selected setups succeed,
 and closes after its session scope joins. Natural Shunt failure must not
 leave a parked listener or stop native admission. Explicit projection stop
 acknowledges actual closure; sibling state and the shared pool remain owned
-until the application stops. Admission drain remains independent of both
+until the application stops. Local federation status retains projection
+termination reason and bounded native session count/last cause; Shunt
+registration loss is distinct from explicit stop and repeated stop preserves
+that cause. Not a remote management endpoint or membership claim. Admission drain remains independent of both
 projection and worker lifetimes. No remotely callable shutdown or new
 lifecycle scheduler. Separate pre-admission rejection, completion and uncertainty;
 never retry potentially completed mutations automatically. No promise of native

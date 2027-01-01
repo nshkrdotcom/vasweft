@@ -5,7 +5,7 @@ priv layer Logging: shunt.host.Events needs { std.sys.Stdio } {
     fn closed() -> () { let _ = std.sys.Stdio.write_out("connection closed or rejected\n") ?? () }
 }
 // Loopback only. Scope owns the concurrent workers and borrows the listener.
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, shunt.Error, vasweft.Error, std.tasks.Timeout } {
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, shunt.Error, vasweft.Error, shunt.host.Error, std.tasks.Timeout } {
     let args = std.os.args()
     if args.len() != 2 {
         std.sys.Stdio.write_out("usage: echo ALIVE HOST (cookie from SHUNT_COOKIE, optional ERL_EPMD_PORT, SHUNT_HANDSHAKE_MS, SHUNT_RECEIVE_MS)\n")?

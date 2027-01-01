@@ -56,3 +56,128 @@ priv fn blocked_writer() -> bool needs { std.sys.Net, std.tasks.Tasks } fails { 
 test "native writer deadline interrupts kernel backpressure without output saturation" {
     provide { std.sys.Net.Live, std.tasks.PoolTasks } { assert blocked_writer()? }
 }
+
+// Use actual typed admission for a single maximum-payload response. Its
+// cleanup must have finished before the established stream reports ending.
+priv layer Pressure(n: vasweft_service.Node<vasweft_service.Direct>, entered: std.sync.WaitFlag): vasweft_service.Remote {
+    fn identity() -> vasweft_identity.reference.Identity { n.identity() }
+    fn resolve(name: str) -> Option<vasweft_identity.reference.Endpoint> { n.resolve(name) }
+    fn invoke(endpoint: vasweft_identity.reference.Endpoint, payload: [u8], _until: vasweft_service.Deadline) -> vasweft_service.Outcome {
+        n.invoke(endpoint, payload, { _binding, _name, _gen, _data =>
+            entered.notify_all()
+            let bytes = std.bytes.Bytes.new()
+            bytes.resize(vasweft_service.MAX_PAYLOAD, 31u8)
+            vasweft_service.completed(move bytes)
+        })
+    }
+}
+priv fn writer_session(n: vasweft_service.Node<vasweft_service.Direct>, entered: std.sync.WaitFlag, saturate: bool) -> bool needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.tasks.Timeout } {
+    let .Some(ref) = n.resolve("work") else { return false }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let peer = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+    defer std.sys.Net.close_quiet(move peer)
+    let sender = std.sys.Net.accept(listener)?
+    // Transfer only after all test setup succeeds. The production established
+    // owner takes over the same already-connected stream as after hello.
+    let prepared: Option<bool> = try {
+        if !fill_send_path(sender)? || std.sys.Net.readable(peer)? == 0 { false } else {
+            let count = if saturate { 3u64 } else { 1u64 }
+            for id in 1..=count {
+                let packet = vasweft_rpc.message.request(id, .Call, "work", ref.node.incarnation, ref.generation, [], 8000)?
+                vasweft.send_frame(peer, .Long, packet.view_of())?
+            }
+            true
+        }
+    }
+    if !(prepared ?? false) { std.sys.Net.close_quiet(move sender); return false }
+    let start = std.perf.now_ns()
+    let limits = Limits { idle_ms: 10000, write_ms: if saturate { 10000 } else { 300 }, output_frames: if saturate { 1 } else { 2 }, work_ms: 8000, per_connection: 1 }
+    let ended = provide { Pressure(n, entered), vasweft_service.Catalog.Disabled } { serve_established(move sender, limits) }
+    let elapsed = std.perf.now_ns() - start
+    let observed = if saturate { ended is .OutputFull } else { ended is .Write(.Deadline) && elapsed >= 150000000 }
+    if !observed || !entered.is_set() || elapsed >= 2000000000 { return false }
+    // One request cannot saturate the two-frame queue. In the separate
+    // saturation case, three maximum replies exceed the single queue slot
+    // plus active writer well before either 10s health deadline. Drain
+    // the deliberately prefilled bytes only AFTER the server owner returns.
+    let eof = with_timeout(std.time.millis(2000)) {
+        let buffer = std.bytes.Bytes.new()
+        loop {
+            buffer.clear()
+            if std.sys.Net.recv_upto(peer, mut buffer, 65536)? == 0 { break true }
+        }
+    }
+    let _ = n.quiesce()
+    eof && n.await_drained(100) is .Ok(true) && !std.tasks.scope_cancelled()
+}
+@tag("rpc_contract")
+@timeout(ms: 10000)
+test "native writer deadline retires entire established server scope and socket" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let identity = vasweft_identity.reference.Identity { name: "server", incarnation: vasweft_identity.reference.Incarnation { high: 1, low: 1 } }
+        let n = vasweft_service.node<vasweft_service.Direct>(identity, 1, vasweft_service.Limits { executions: 1, watchers: 0 })?
+        defer vasweft_service.Node.close(move n)
+        let lease = n.register("work", vasweft_service.Direct {})?
+        defer vasweft_service.EndpointLease.retire(move lease)
+        let entered = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move entered)
+        assert writer_session(n, entered, false)?
+    }
+}
+
+@tag("rpc_contract")
+@timeout(ms: 10000)
+test "native full output retirement preserves cause through cancellation and joins" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let identity = vasweft_identity.reference.Identity { name: "server", incarnation: vasweft_identity.reference.Incarnation { high: 1, low: 1 } }
+        let n = vasweft_service.node<vasweft_service.Direct>(identity, 1, vasweft_service.Limits { executions: 1, watchers: 0 })?
+        defer vasweft_service.Node.close(move n)
+        let lease = n.register("work", vasweft_service.Direct {})?
+        defer vasweft_service.EndpointLease.retire(move lease)
+        let entered = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move entered)
+        assert writer_session(n, entered, true)?
+    }
+}
+
+// Real invalid accept on a connected descriptor, not a mock Net layer.
+// The listener owner must observe failure instead of a success-like return
+// after all workers silently stop. The borrowed descriptor remains owned here.
+@tag("rpc_contract")
+@timeout(ms: 10000)
+test "native accept failure retires all listener workers and is reported" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let identity = vasweft_identity.reference.Identity { name: "server", incarnation: vasweft_identity.reference.Incarnation { high: 1, low: 1 } }
+        let n = vasweft_service.node<vasweft_service.Direct>(identity, 1)?
+        defer vasweft_service.Node.close(move n)
+        let entered = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move entered)
+        assert accept_failure(n, entered)?
+    }
+}
+priv fn accept_failure(n: vasweft_service.Node<vasweft_service.Direct>, entered: std.sync.WaitFlag) -> bool needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, vasweft.Error, std.tasks.Timeout } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let connected = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+    defer std.sys.Net.close_quiet(move connected)
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    // On Windows Net waits for readiness before invoking accept. Supply
+    // real readable data so the invalid accept reaches the kernel there too.
+    std.sys.Net.send(peer, [6u8])?
+    provide { Pressure(n, entered), vasweft_service.Catalog.Disabled } {
+        let failed = with_timeout(std.time.millis(2000)) {
+            try { serve(connected, .TrustedNetwork, Limits { connections: 3 })?; false } catch {
+                std.sys.IoError { .. } => true,
+                Error.Configuration | Error.WrongPeer | Error.Busy | Error.Closed | Error.Cancelled | Error.Deadline => false
+            }
+        }
+        if !failed || std.tasks.scope_cancelled() { return false }
+        // The invalid listener is still a usable connected socket, not
+        // consumed by serve. Neither pending bytes nor ownership were lost.
+        if vasweft.read_exact(connected, 1)?.view_of() != [6u8] { return false }
+        std.sys.Net.send(connected, [7u8])?
+        vasweft.read_exact(peer, 1)?.view_of() == [7u8]
+    }
+}
