@@ -10,7 +10,16 @@ priv fn command(binary: str, args: Vec<str>, env: Vec<str>) -> std.sys.Command n
     let suffix = std.sys.Env.var("VASWEFT_BIN_SUFFIX") ?? ""
     let cmd = std.sys.command("$dir/$binary$suffix")
     cmd.args = args.clone()
+    if std.os.target() is .Windows && env.len() == 0 {
+        cmd.timeout_ns = 18000000000
+        return cmd
+    }
     let entries = Vec.new<str>()
+    if std.os.target() is .Windows {
+        for key in ["SystemRoot", "SystemDrive", "WINDIR", "PATH", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA"] {
+            if std.sys.Env.var(key) is .Some(value) { entries.push("$key=$value") }
+        }
+    }
     // Pass through only the runtime worker limit when explicitly configured.
     if std.sys.Env.var("BLOOD_THREADS") is .Some(threads) { entries.push("BLOOD_THREADS=$threads") }
     for e in env { entries.push(e.clone()) }
@@ -28,7 +37,8 @@ priv fn ready(mut child: std.sys.IoChild, prefix: str, mut rest: std.bytes.Bytes
         if bytes.len() > 4096 { fail .BadReadiness }
         for i in 0..bytes.len() {
             if bytes.byte(i) == 10 {
-                let line = bytes.to_str_range(0, i)?
+                let end = if i > 0 && bytes.byte(i - 1) == 13 { i - 1 } else { i }
+                let line = bytes.to_str_range(0, end)?
                 if !std.text.starts_with(line, prefix) { fail .BadReadiness }
                 let port = std.num.parse_u64(line[prefix.len()..line.len()])?
                 if port == 0 || port > 65535 { fail .BadReadiness }
@@ -56,5 +66,7 @@ priv fn finish(mut child: std.sys.IoChild, mut rest: std.bytes.Bytes, expected: 
         fail .ChildFailed
     }
     while child.read_stdout_within(mut rest, 1000000000)? != 0 {}
-    rest.to_str()?
+    let text = rest.to_str()?
+    if std.os.target() is .Windows { return std.text.replace(text, "\r\n", "\n") }
+    text
 }

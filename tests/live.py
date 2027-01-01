@@ -61,7 +61,7 @@ def expect(lines, marker, timeout):
         if line is None:
             raise RuntimeError(f"process closed before {marker}")
         if marker in line:
-            return
+            return line
 
 
 def probe_registration_loss(port, epmd, env, cookie, host, processes):
@@ -141,7 +141,7 @@ def main():
         if not shutil.which(name):
             print(f"SKIP: {name} missing; run on the OTP 29 machine", file=sys.stderr)
             return 77
-    if not all((BIN / name).is_file() for name in ("echo", "probe")):
+    if not all((BIN / name).is_file() for name in ("echo", "probe", "runtime-node")):
         print("Run scripts/build.sh first", file=sys.stderr)
         return 2
     with socket.socket() as sock:
@@ -223,6 +223,23 @@ def main():
         info_echo.terminate()
         info_echo.wait(timeout=5)
         print("PASS: native Shunt client/acceptor, three description and three echo exchanges")
+        # Both projections execute the same live stateful service in one Blood node.
+        federated_alive = "vasweft_fed_" + secrets.token_hex(4)
+        fed, fed_lines = start([str(BIN / "runtime-node"), "federate", "federated", "127.0.0.1:0",
+                                federated_alive, host], env, "blood-federation", procs)
+        ready = expect(fed_lines, "ready:", 8)
+        expect(fed_lines, "shunt:", 5)
+        fed_env = {**env, "SHUNT_TARGET": f"{federated_alive}@{host}",
+                   "VASWEFT_RUNTIME_BIN": str(BIN / "runtime-node"),
+                   "VASWEFT_NATIVE_ADDRESS": "127.0.0.1:" + ready.split(":", 1)[1]}
+        peer, peer_lines = start(["elixir", "--name", f"federated_probe_{secrets.token_hex(3)}@{host}",
+                                  "--cookie", cookie, str(ROOT / "tests/live_federated.exs")], fed_env, "otp-federation", procs)
+        expect(peer_lines, "OTP shared native ledger, exact reference and typed outcomes OK", 25)
+        if peer.wait(timeout=5) != 0:
+            raise RuntimeError("federated OTP consumer failed")
+        fed.terminate()
+        fed.wait(timeout=5)
+        print("PASS: simultaneous stock OTP and native callers share one runtime ledger")
         # Finally verify the new lifetime policy against the actual daemon.
         # The earlier OTP clients already finished. The held independent
         # distribution peer below cannot mask registration-loss cancellation.

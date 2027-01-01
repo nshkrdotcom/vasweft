@@ -223,32 +223,42 @@ pub fn endpoint(s: Session, name: str, response: vasweft_runtime.message.Respons
     .Some(vasweft_runtime.message.Endpoint { node, name: name.clone(), generation: response.generation })
 }
 
-pub fn Session.invoke(s: Session, endpoint_ref: vasweft_runtime.message.Endpoint, move payload: std.bytes.Bytes, budget_ms: i64) -> vasweft_runtime.Outcome fails { vasweft.Error, vasweft_runtime.Error } {
-    if budget_ms <= 0 || budget_ms.to_u64() > std.u64.MAX / 1000000 { fail vasweft_runtime.Error.Configuration }
-    let ticket = s.submit(call(endpoint_ref, move payload))?
+pub fn Session.invoke(s: Session, endpoint_ref: vasweft_runtime.message.Endpoint, move payload: std.bytes.Bytes, budget_ms: i64) -> vasweft_runtime.Outcome {
+    if budget_ms <= 0 || budget_ms.to_u64() > std.u64.MAX / 1000000 { return vasweft_runtime.rejected(.Invalid) }
+    if endpoint_ref.node.name != s.remote.name || endpoint_ref.node.incarnation != s.remote.incarnation { return vasweft_runtime.rejected(.Stale) }
+    let ticket = s.submit(call(endpoint_ref, move payload)) catch {
+        vasweft_runtime.Error.Busy => { return vasweft_runtime.rejected(.Busy) },
+        vasweft_runtime.Error.Closed => { return vasweft_runtime.rejected(.Closed) },
+        vasweft_runtime.Error.Configuration | vasweft_runtime.Error.WrongPeer | vasweft.Error.Truncated | vasweft.Error.Oversize | vasweft.Error.Invalid | vasweft.Error.Closed => { return vasweft_runtime.rejected(.Invalid) }
+    }
     let reply = ticket.wait(budget_ms.to_u64() * 1000000)
-    let value = std.bytes.Bytes.new()
-    value.push_bytes(reply.payload.view_of())
-    vasweft_runtime.Outcome { status: reply.status, payload: value }
+    vasweft_runtime.from_response(reply)
 }
 
 /// Explicitly addressed named peer. No topology or application policy imposed.
 pub struct Peer { pub name: str, pub address: std.sys.SocketAddr }
 
-/// Resolve then call an exact incarnation. The budget applies to each phase.
-/// Errors thrown before submission are local failures; a missing reply is Unknown.
-pub fn invoke_named(peer: Peer, local: vasweft_runtime.message.Identity, service: str, payload: [u8], budget_ms: i64) -> vasweft_runtime.Outcome needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, vasweft.Error, std.Malformed, vasweft_runtime.Error, std.tasks.Timeout } {
-    let session = connect(peer.address, local, peer.name, budget_ms)?
+/// Resolve then call an exact incarnation. No mutating request has been sent
+/// during discovery; failure in that phase is definitively before admission.
+/// The budget applies to each phase. No automatic retry is performed.
+pub fn invoke_named(peer: Peer, local: vasweft_runtime.message.Identity, service: str, payload: [u8], budget_ms: i64) -> vasweft_runtime.Outcome needs { std.sys.Net, std.tasks.Tasks } {
+    if budget_ms <= 0 || budget_ms.to_u64() > std.u64.MAX / 1000000 || !vasweft_runtime.message.valid_name(service) || payload.len() > vasweft_runtime.message.MAX_PAYLOAD { return vasweft_runtime.rejected(.Invalid) }
+    let connected: Option<Session> = try connect(peer.address, local, peer.name, budget_ms)
+    let .Some(session) = move connected else { return vasweft_runtime.rejected(.Unavailable) }
     defer Session.close(move session)
     scope {
         let pump = fork { session.run() }
         defer std.tasks.Task.cancel(move pump)
-        if budget_ms <= 0 || budget_ms.to_u64() > std.u64.MAX / 1000000 { fail vasweft_runtime.Error.Configuration }
-        let ticket = session.submit(resolve(session, service))?
+        let submitted: Option<Ticket> = try session.submit(resolve(session, service))
+        let .Some(ticket) = move submitted else { return vasweft_runtime.rejected(.Unavailable) }
         let response = ticket.wait(budget_ms.to_u64() * 1000000)
-        let .Some(ref) = endpoint(session, service, response) else { return vasweft_runtime.outcome(response.status) }
+        let .Some(ref) = endpoint(session, service, response) else {
+            if response.status == .Busy { return vasweft_runtime.rejected(.Busy) }
+            if response.status == .Rejected { return vasweft_runtime.rejected(.Missing) }
+            return vasweft_runtime.rejected(.Unavailable)
+        }
         let bytes = std.bytes.Bytes.new()
         bytes.push_bytes(payload)
-        session.invoke(ref, move bytes, budget_ms)?
+        session.invoke(ref, move bytes, budget_ms)
     }
 }

@@ -158,3 +158,25 @@ test "native envelope owns arbitrary binary payload and exact incarnation" {
     let reply = decode_response(wire.view_of())?
     assert reply.id == 91 && reply.status == .Completed && reply.payload.view_of() == [5u8, 0, 4]
 }
+
+/// Canonical opaque endpoint reference used by any projection. This is a
+/// routing/fencing token, not an authenticated capability or authorization.
+pub fn encode_endpoint(ref: Endpoint) -> std.bytes.Bytes fails { vasweft.Error } {
+    if ref.generation == 0 { fail .Invalid }
+    let bytes = header(6)
+    put_incarnation(mut bytes, ref.node.incarnation)
+    put_name(mut bytes, ref.node.name)?
+    put_name(mut bytes, ref.name)?
+    bytes.push_u64_be(ref.generation)
+    bytes
+}
+pub fn decode_endpoint(packet: [u8]) -> Endpoint fails { vasweft.Error, std.Malformed } {
+    let c = vasweft.Cursor {}
+    check(mut c, packet, 6)?
+    let inc = read_incarnation(mut c, packet)?
+    let node = read_name(mut c, packet)?
+    let name = read_name(mut c, packet)?
+    let generation = c.u64be(packet)?
+    if generation == 0 || c.pos != packet.len() { fail vasweft.Error.Invalid }
+    Endpoint { node: Identity { name: node, incarnation: inc }, name, generation }
+}

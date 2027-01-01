@@ -13,7 +13,7 @@ priv fn node_result(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Process 
 priv fn admitted(mut child: std.sys.IoChild, mut out: std.bytes.Bytes) fails { std.sys.IoError, std.Malformed, Error } {
     let deadline = std.perf.now_ns() + 4000000000
     loop {
-        if out.to_str()? == "admitted wait\n" { return }
+        if std.text.replace(out.to_str()?, "\r\n", "\n") == "admitted wait\n" { return }
         let now = std.perf.now_ns()
         if now >= deadline || out.len() > 256 { fail .BadReadiness }
         if child.read_stdout_within(mut out, deadline - now)? == 0 { fail .BadReadiness }

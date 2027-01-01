@@ -1,0 +1,26 @@
+# Independent stock OTP consumer of the real native/ETF shared service host.
+target = System.fetch_env!("SHUNT_TARGET") |> String.to_atom()
+bin = System.fetch_env!("VASWEFT_RUNTIME_BIN")
+address = System.fetch_env!("VASWEFT_NATIVE_ADDRESS")
+true = :net_kernel.hidden_connect_node(target)
+call = fn verb, args ->
+  tag = :crypto.strong_rand_bytes(12)
+  send({:vasweft, target}, List.to_tuple([:vasweft, verb, self(), tag | args]))
+  receive do
+    {:vasweft, ^tag, status, payload} -> {status, payload}
+  after
+    5000 -> raise "federated reply timeout"
+  end
+end
+{:resolved, ref} = call.(:resolve, ["ledger"])
+{:ok, "stored"} = call.(:call, [ref, "put otp projected"])
+{"ok projected\n", 0} = System.cmd(bin, ["call", "otp-reader", "federated", address, "ledger", "get otp"])
+{"ok stored\n", 0} = System.cmd(bin, ["call", "otp-writer", "federated", address, "ledger", "put otp native"])
+{:ok, "native"} = call.(:call, [ref, "get otp"])
+<<header::binary-size(4), inc, rest::binary>> = ref
+obsolete = <<header::binary, :erlang.bxor(inc, 1), rest::binary>>
+{:stale, ""} = call.(:call, [obsolete, "delete otp"])
+{:rejected, ""} = call.(:resolve, ["unknown"])
+{:application_error, "not found"} = call.(:call, [ref, "get missing"])
+{:ok, "native"} = call.(:call, [ref, "get otp"])
+IO.puts("OTP shared native ledger, exact reference and typed outcomes OK")

@@ -194,14 +194,17 @@ are deliberately horizontal:
 
 - `message`: versioned binary envelopes, names, node incarnations, endpoint
   references, correlation and response status.
-- Root runtime: bounded node registration, concurrent connection ownership,
-  dispatch through the application-provided `Handler` service, and admission.
+- `host`: protocol-independent registration, owner-issued leases, exact-reference
+  validation and shared bounded admission through `Handler`.
+- `service`: typed confirmed, application-failure, pre-admission rejection and
+  uncertain outcomes.
+- Root runtime: native concurrent connection ownership and wire projection.
 - `client`: a persistent connection with one reader, one writer, bounded
   pending operations and independently owned completion tickets.
 - `mailbox`: an optional task-backed policy with bounded admission and a
   distinct reply sink per admitted work item. Direct handlers need no mailbox.
 
-An application creates a `Node`, registers names, supplies a shareable
+An application creates a `Node`, retains its sealed registration leases, supplies a shareable
 `Handler` implementation through a Blood layer, and owns the listener and
 scope running `serve`. The handler receives the registered name, exact
 local generation and opaque payload. A stateful consumer can own a mailbox
@@ -231,8 +234,8 @@ admission can return `Busy`; an invalid or retired exact reference returns
 `Stale`. A successful response is `Completed`; application-defined failure
 is `ApplicationError`; a known refusal is `Rejected`. Loss after possible
 submission, an interrupted handler, or a timed-out admitted mailbox call is
-`Unknown`. Local errors before enqueue are separate from these remote
-outcomes. A caller abandoning a ticket does not cancel or undo remote work.
+`Unknown`. The high-level `Session.invoke` and `invoke_named` APIs return typed `Outcome`
+values; local pre-admission causes remain distinct from generic remote rejection. A caller abandoning a ticket does not cancel or undo remote work.
 The owner must close a failed session and join its pump before releasing its
 resources. A timed-out ticket can occupy a pending slot until a reply or
 session closure. No automatic replay, global fencing, authentication,
@@ -262,6 +265,36 @@ checks surviving nodes, rejects a stale reference and reconnects after restart.
 payloads, duplicate IDs and stale incarnations. Both targets are intended to build
 from the same source; successful cross-environment execution must be reported
 from the actual workstation, not inferred from Linux results.
+
+## Shared native and Erlang execution
+
+`packages/shunt-runtime` is an optional adapter over the same runtime host and
+Shunt. The Shunt package remains usable independently. The native wire and
+ETF projection share the `Node.invoke` admission boundary, exact endpoint
+references, handler and optional mailbox state; neither transport implements
+a second execution model. `Node.register` returns a sealed `EndpointLease`.
+Its reference is transferable, but retirement requires the local lease and
+matching node incarnation and generation. This is local ownership, not
+partition-safe distributed authority or authentication.
+
+The example node can expose its services to both transports at once:
+
+```sh
+SHUNT_COOKIE=development-cookie ./build/runtime-node federate alpha 127.0.0.1:19001 alpha 127.0.0.1
+```
+
+Use an existing local EPMD daemon (optionally set `ERL_EPMD_PORT`). The
+registered Erlang ingress is `:vasweft`. Send `{vasweft,resolve,Pid,Tag,Name}`
+with binary name and nonempty binary correlation tag of at most 64 bytes,
+then `{vasweft,call,Pid,Tag,EndpointRef,Payload}` with the returned opaque
+reference. Replies are `{vasweft,Tag,Status,PayloadOrRef}` with status
+`resolved`, `ok`, `application_error`, `rejected`, `stale`, `busy`, or
+`unknown`. The embedded PID must match the distribution control sender.
+Native and Erlang clients can mutate and read the same task-owned ledger.
+EPMD loss stops the Shunt projection without retiring the native host.
+The projection is loopback-only and does not implement BEAM process monitors,
+virtual PIDs, transparent retries, or production transport security. Application
+failure may follow mutation; uncertainty does not authorize replay.
 
 ## Shared request lifecycle
 
@@ -643,7 +676,11 @@ apps/runtime-demo ----------> packages/vasweft    | Live / SimHost
 apps/runtime-demo ----------> Blood std.tasks / std.sync.Channel
 apps/runtime-node ----------> packages/vasweft-runtime -> packages/vasweft
 packages/vasweft-runtime/message.blood  versioned native envelope and identities
-packages/vasweft-runtime/lib.blood      concurrent node and admission contracts
+packages/vasweft-runtime/lib.blood      native connection projection
+packages/vasweft-runtime/host.blood     common host, leases and admission
+packages/vasweft-runtime/service.blood  protocol-independent typed outcomes
+packages/shunt-runtime/lib.blood        optional ETF projection of shared host
+packages/shunt/host.blood               reusable EPMD and peer lifetime owner
 packages/vasweft-runtime/client.blood   persistent multiplexed client and tickets
 packages/vasweft-runtime/mailbox.blood  optional task-backed request completion
 apps/runtime-node/services.blood       direct and stateful application policies
@@ -656,7 +693,7 @@ packages/shunt/probe.blood echo and description application protocols
 packages/shunt/etf.blood   bounded structural ETF scanner, reply encoders
 packages/shunt/dist.blood  registered envelopes, correlated replies, handler service
 apps/echo/handler.blood    demo echo/ping and info application layer
-apps/echo/main.blood       listener, EPMD lifetime, four scoped session workers
+apps/echo/main.blood       application composition of reusable Shunt host
 apps/peer/main.blood       bounded native TCP client and server batch
 apps/probe/main.blood      bounded sequential Erlang-distribution client
 apps/runtime-demo/main.blood  local workers and experimental native service adapter

@@ -1,0 +1,116 @@
+namespace vasweft_runtime
+
+@derive(Copy)
+pub enum Error { Configuration, WrongPeer, Busy, Closed }
+
+@derive(Copy)
+pub struct Limits {
+    pub connections: u64 = 8,
+    pub executions: u64 = 32,
+    pub per_connection: u64 = 8,
+    pub idle_ms: i64 = 30000,
+    pub work_ms: i64 = 10000
+}
+priv fn valid_limits(limits: Limits) -> bool {
+    limits.connections > 0 && limits.connections <= 64 && limits.executions > 0 && limits.executions <= 1024 &&
+    limits.per_connection > 0 && limits.per_connection <= vasweft_runtime.message.MAX_IN_FLIGHT && limits.idle_ms > 0 && limits.work_ms > 0
+}
+
+/// The owner supplies the lifetime. Registration and retirement are atomic
+/// with respect to admission; already admitted work may finish after retirement.
+pub struct Node {
+    pub identity: vasweft_runtime.message.Identity,
+    priv names: std.sync.Mutex<vasweft.endpoint.Registry>,
+    priv permits: std.sync.Semaphore,
+    priv limits: Limits
+}
+pub fn node(name: str, capacity: u64, limits: Limits = Limits {}) -> Node needs { std.sys.Random } fails { Error, vasweft.endpoint.Error, std.os.Errno } {
+    if !vasweft_runtime.message.valid_name(name) || !valid_limits(limits) { fail .Configuration }
+    let identity = vasweft_runtime.message.Identity { name: name.clone(), incarnation: vasweft_runtime.message.incarnation()? }
+    let registry = vasweft.endpoint.registry(capacity)?
+    Node { identity, names: std.sync.Mutex.new(move registry), permits: std.sync.Semaphore.new(limits.executions), limits }
+}
+/// Owner-issued registration token. A remote reference is not a lease.
+@sealed pub struct EndpointLease {
+    priv node: vasweft_runtime.message.Identity,
+    priv name: str,
+    priv generation: u64
+}
+pub fn EndpointLease.reference(lease: EndpointLease) -> vasweft_runtime.message.Endpoint {
+    vasweft_runtime.message.Endpoint { node: lease.node.clone(), name: lease.name.clone(), generation: lease.generation }
+}
+pub fn Node.register(n: Node, name: str) -> EndpointLease fails { Error, vasweft.endpoint.Error } {
+    if !vasweft_runtime.message.valid_name(name) { fail .Configuration }
+    let generation = n.names.with { mut names => names.claim(name)? }
+    EndpointLease { node: n.identity.clone(), name: name.clone(), generation }
+}
+pub fn Node.resolve(n: Node, name: str) -> Option<vasweft_runtime.message.Endpoint> {
+    let .Some(generation) = n.names.with { mut names => names.resolve(name) } else { return .None }
+    let node = vasweft_runtime.message.Identity { name: n.identity.name.clone(), incarnation: n.identity.incarnation }
+    .Some(vasweft_runtime.message.Endpoint { node, name: name.clone(), generation })
+}
+pub fn Node.retire(n: Node, move lease: EndpointLease) -> bool {
+    if lease.node.name != n.identity.name || lease.node.incarnation != n.identity.incarnation { return false }
+    n.names.with { mut names => names.release(lease.name, lease.generation) }
+}
+pub fn Node.close(move n: Node) {
+    let Node { identity: _, names, permits: _, limits: _ } = move n
+    let _ = std.sync.Mutex.into_inner(move names)
+}
+
+/// One common admission fence and execution budget for every projection.
+/// Never hold a registry lock while running application code or doing I/O.
+priv fn dispatch(identity: vasweft_runtime.message.Identity, names: std.sync.Mutex<vasweft.endpoint.Registry>, permits: std.sync.Semaphore, limits: Limits, endpoint: vasweft_runtime.message.Endpoint, payload: [u8]) -> Outcome needs { Handler, std.tasks.Tasks } {
+    if endpoint.node.name != identity.name || endpoint.node.incarnation != identity.incarnation { return rejected(.Stale) }
+    if payload.len() > vasweft_runtime.message.MAX_PAYLOAD || !vasweft_runtime.message.valid_name(endpoint.name) { return rejected(.Invalid) }
+    if (names.with { mut registry => registry.resolve(endpoint.name) }) != .Some(endpoint.generation) { return rejected(.Stale) }
+    if !permits.try_acquire_one() { return rejected(.Busy) }
+    defer permits.release(1)
+    // Recheck at admission. Once admitted, retirement does not undo work.
+    if (names.with { mut registry => registry.resolve(endpoint.name) }) != .Some(endpoint.generation) { return rejected(.Stale) }
+    let result: Option<Outcome> = try { with_timeout(std.time.millis(limits.work_ms)) { Handler.handle(endpoint.name, endpoint.generation, payload) } }
+    let .Some(value) = result else { return uncertain(.Deadline) }
+    if value.payload().len() > vasweft_runtime.message.MAX_PAYLOAD { return uncertain(.Oversize) }
+    value
+}
+
+/// Local and alternate-protocol callers execute through the very same host.
+pub fn Node.invoke(n: Node, endpoint: vasweft_runtime.message.Endpoint, payload: [u8]) -> Outcome needs { Handler, std.tasks.Tasks } {
+    dispatch(n.identity, n.names, n.permits, n.limits, endpoint, payload)
+}
+
+priv layer ContractEcho: Handler {
+    fn handle(_name: str, _generation: u64, payload: [u8]) -> Outcome {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_bytes(payload)
+        completed(move bytes)
+    }
+}
+
+/// Use the real host and endpoint codec under Blood's deterministic effects.
+/// This is a local contract check, not a claim of full concurrent DST coverage.
+@tag("runtime_contract")
+test "owner leases and alternate projections share exact admission fencing" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, std.tasks.Tasks.Deterministic, ContractEcho } {
+        std.sim.Env.seed(72)
+        let n = node("one", 2)?
+        defer Node.close(move n)
+        let lease = n.register("work")?
+        let ref = lease.reference()
+        let wire = vasweft_runtime.message.encode_endpoint(ref)?
+        let decoded = vasweft_runtime.message.decode_endpoint(wire.view_of())?
+        let result = n.invoke(decoded, [0u8, 255, 12])
+        assert result.status() == .Completed && result.payload().view_of() == [0u8, 255, 12]
+        assert n.retire(move lease)
+        assert n.invoke(ref, [1u8]).status() == .Stale
+        let replacement = n.register("work")?
+        assert replacement.reference().generation != ref.generation
+        assert n.invoke(ref, [2u8]).status() == .Stale
+        assert n.invoke(replacement.reference(), [3u8]).status() == .Completed
+        let sibling = node("one", 2)?
+        defer Node.close(move sibling)
+        let other = sibling.register("work")?
+        assert !n.retire(move other)
+        assert n.invoke(replacement.reference(), [4u8]).status() == .Completed
+    }
+}

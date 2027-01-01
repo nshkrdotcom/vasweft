@@ -1,0 +1,72 @@
+namespace shunt.host
+
+/// Owner-scoped distribution listener and EPMD registration. The codec and
+/// distribution session stay independent of any native runtime or service policy.
+@derive(Copy)
+pub struct Limits { pub handshake_ms: i64 = 5000, pub receive_ms: i64 = 120000 }
+pub shareable service Events {
+    fn authenticated() -> ();
+    fn closed() -> ();
+}
+pub layer Quiet: Events {
+    fn authenticated() -> () {}
+    fn closed() -> () {}
+}
+
+pub struct Listener {
+    priv listener: std.os.Fd,
+    priv epmd: std.os.Fd,
+    pub identity: shunt.Identity,
+    pub port: u16,
+    priv limits: Limits
+}
+pub fn open(alive: str, host: str, epmd_port: u16, limits: Limits = Limits {}) -> Listener needs { std.sys.Net, std.tasks.Tasks } fails { shunt.Error, vasweft.Error, std.sys.IoError, std.tasks.Timeout } {
+    if alive.len() == 0 || alive.len() > 255 || alive.contains("@") || host.len() == 0 || host.contains("@") || epmd_port == 0 || limits.handshake_ms < 50 || limits.handshake_ms > 600000 || limits.receive_ms < 50 || limits.receive_ms > 600000 { fail shunt.Error.Malformed }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let timeout = std.os.Timespec { sec: limits.handshake_ms / 1000, nsec: (limits.handshake_ms % 1000) * 1000000 }
+    let epmd = std.sys.Net.connect(std.sys.SocketAddr.localhost(epmd_port), .Some(timeout))?
+    errdefer std.sys.Net.close_quiet(move epmd)
+    let creation = with_timeout(std.time.millis(limits.handshake_ms)) { shunt.register(epmd, alive, port)? }
+    Listener { listener, epmd, identity: shunt.Identity { name: "$alive@$host", creation }, port, limits }
+}
+pub fn Listener.close(move host: Listener) needs { std.sys.Net } {
+    let Listener { listener, epmd, identity: _, port: _, limits: _ } = move host
+    std.sys.Net.close_quiet(move epmd)
+    std.sys.Net.close_quiet(move listener)
+}
+
+priv fn session(fd: std.os.Fd, local: shunt.Identity, cookie: std.Redacted<str>, names: std.sync.Mutex<vasweft.endpoint.Registry>, limits: Limits) needs { std.sys.Net, std.sys.Random, std.tasks.Tasks, shunt.dist.RegisteredHandler, Events } fails { shunt.Error, vasweft.Error, std.sys.IoError, std.Malformed, std.os.Errno, std.tasks.Timeout } {
+    let peer = with_timeout(std.time.millis(limits.handshake_ms)) { shunt.receive_name(fd)? }
+    let claimed = names.with { mut live => let result: Option<u64> = try live.claim(peer.name); result }
+    let .Some(generation) = claimed else { fail shunt.Error.Rejected }
+    defer { names.with { mut live => let _ = live.release(peer.name, generation) } }
+    with_timeout(std.time.millis(limits.handshake_ms)) { shunt.finish_handshake(fd, local, cookie)? }
+    Events.authenticated()
+    shunt.dist.serve(fd, peer, limits.receive_ms, limits.handshake_ms)?
+}
+priv fn worker(listener: std.os.Fd, local: shunt.Identity, cookie: std.Redacted<str>, names: std.sync.Mutex<vasweft.endpoint.Registry>, limits: Limits) needs { std.sys.Net, std.sys.Random, std.tasks.Tasks, shunt.dist.RegisteredHandler, Events } fails { std.sys.IoError } {
+    while !std.tasks.scope_cancelled() {
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        if std.tasks.scope_cancelled() { return }
+        let result: Option<()> = try session(fd, local, cookie, names, limits)
+        if result.is_none() { Events.closed() }
+    }
+}
+/// Four bounded concurrent distribution peers, with name reservations and
+/// registration-loss cancellation. The owner keeps Listener until run joins.
+pub fn Listener.run(host: Listener, cookie: std.Redacted<str>) needs { std.sys.Net, std.sys.Random, std.tasks.Tasks, shunt.dist.RegisteredHandler, Events } fails { std.sys.IoError, shunt.Error, vasweft.Error } {
+    let registry: Option<vasweft.endpoint.Registry> = try vasweft.endpoint.registry(4)
+    let .Some(owned) = registry else { fail shunt.Error.Rejected }
+    let names = std.sync.Mutex.new(move owned)
+    defer { let _ = std.sync.Mutex.into_inner(move names) }
+    let _ = all {
+        shunt.epmd.watch_registration(host.epmd)?,
+        worker(host.listener, host.identity, cookie, names, host.limits)?,
+        worker(host.listener, host.identity, cookie, names, host.limits)?,
+        worker(host.listener, host.identity, cookie, names, host.limits)?,
+        worker(host.listener, host.identity, cookie, names, host.limits)?
+    }
+}

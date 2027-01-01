@@ -1,0 +1,53 @@
+namespace vasweft_runtime
+
+/// Protocol-independent service outcomes. No failure variant carries success
+/// data, and uncertainty is never a retry authorization. Application failure
+/// is a completed execution which may already have changed state.
+@derive(Copy, std.Eq)
+pub enum Rejection { Invalid, Missing, Stale, Busy, Closed, Unavailable, RemoteRejected }
+@derive(Copy, std.Eq)
+pub enum Uncertainty { Interrupted, Deadline, Remote, Oversize }
+pub enum Outcome {
+    Confirmed { payload: std.bytes.Bytes },
+    ApplicationFailure { payload: std.bytes.Bytes },
+    RejectedBeforeAdmission { cause: Rejection },
+    Uncertain { cause: Uncertainty }
+}
+pub fn completed(move payload: std.bytes.Bytes) -> Outcome { .Confirmed { payload } }
+pub fn application_error(move payload: std.bytes.Bytes) -> Outcome { .ApplicationFailure { payload } }
+pub fn rejected(cause: Rejection) -> Outcome { .RejectedBeforeAdmission { cause } }
+pub fn uncertain(cause: Uncertainty) -> Outcome { .Uncertain { cause } }
+
+/// The wire projections deliberately collapse local diagnostic distinctions.
+/// Callers in Blood can pattern-match the more precise typed outcome instead.
+pub fn Outcome.status(result: Outcome) -> vasweft_runtime.message.Status {
+    match result {
+        .Confirmed { payload: _ } => .Completed,
+        .ApplicationFailure { payload: _ } => .ApplicationError,
+        .RejectedBeforeAdmission { cause } => match cause { .Stale => .Stale, .Busy => .Busy, _ => .Rejected },
+        .Uncertain { cause: _ } => .Unknown
+    }
+}
+pub fn Outcome.payload(result: Outcome) -> std.bytes.Bytes {
+    match result {
+        .Confirmed { payload } => payload.clone(),
+        .ApplicationFailure { payload } => payload.clone(),
+        _ => std.bytes.Bytes.new()
+    }
+}
+pub fn from_response(reply: vasweft_runtime.message.Response) -> Outcome {
+    match reply.status {
+        .Completed => completed(reply.payload.clone()),
+        .ApplicationError => application_error(reply.payload.clone()),
+        .Rejected => rejected(.RemoteRejected),
+        .Stale => rejected(.Stale),
+        .Busy => rejected(.Busy),
+        .Unknown => uncertain(.Remote)
+    }
+}
+
+/// Execution policy is independent of native framing and ETF. A handler may
+/// run directly, submit to a task-owned mailbox or compose other services.
+pub shareable service Handler {
+    fn handle(name: str, generation: u64, payload: [u8]) -> Outcome;
+}

@@ -1,0 +1,57 @@
+namespace shunt_runtime
+
+/// The Erlang projection uses one registered ingress, not invented BEAM PIDs
+/// for native services. An opaque exact endpoint reference is obtained first.
+/// A caller-selected binary tag is echoed to correlate independent requests.
+/// Requests: {vasweft,resolve,Pid,Tag,Name} or
+///           {vasweft,call,Pid,Tag,EndpointRef,Payload}.
+/// Replies:  {vasweft,Tag,Status,PayloadOrRef}.
+/// The control PID is authenticated by Shunt; the embedded PID must match.
+pub const MAX_TAG: u64 = 64
+pub const MAX_REFERENCE: u64 = 288
+
+priv fn result(tag: [u8], status: str, payload: [u8]) -> std.bytes.Bytes fails { shunt.Error, vasweft.Error } {
+    let bytes = std.bytes.Bytes.new()
+    shunt.etf.push_small_tuple(mut bytes, 4)
+    shunt.etf.push_atom(mut bytes, "vasweft")?
+    shunt.etf.push_binary(mut bytes, tag)?
+    shunt.etf.push_atom(mut bytes, status)?
+    shunt.etf.push_binary(mut bytes, payload)?
+    bytes
+}
+priv fn outcome_atom(outcome: vasweft_runtime.Outcome) -> str {
+    match outcome.status() { .Completed => "ok", .ApplicationError => "application_error", .Rejected => "rejected", .Stale => "stale", .Busy => "busy", .Unknown => "unknown" }
+}
+
+/// No native wire codec, transport session, or mailbox is implemented here.
+/// The owner must keep the common Node and Handler alive for this projection.
+pub layer Projection(n: vasweft_runtime.Node): shunt.dist.RegisteredHandler needs { vasweft_runtime.Handler, std.tasks.Tasks } {
+    fn accepts(destination: [u8]) -> bool { destination == std.bytes.of_str("vasweft").view_of() }
+    fn respond(_destination: [u8], sender: [u8], payload: [u8]) -> Option<std.bytes.Bytes> fails { shunt.Error, vasweft.Error } {
+        let c = vasweft.Cursor {}
+        let arity = shunt.etf.tuple_arity(mut c, payload)?
+        if arity != 5 && arity != 6 { fail shunt.Error.Malformed }
+        if shunt.etf.atom(mut c, payload)? != std.bytes.of_str("vasweft").view_of() { fail shunt.Error.Malformed }
+        let verb = shunt.etf.atom(mut c, payload)?
+        if shunt.etf.pid(mut c, payload)? != sender { fail shunt.Error.Rejected }
+        let tag = shunt.etf.binary(mut c, payload, MAX_TAG)?
+        if tag.len() == 0 { fail shunt.Error.Malformed }
+        if arity == 5 && verb == std.bytes.of_str("resolve").view_of() {
+            let name = shunt.etf.binary(mut c, payload, vasweft_runtime.message.MAX_NAME)?
+            if c.pos != payload.len() { fail shunt.Error.Malformed }
+            let text: Option<str> = try std.text.from_utf8_slice(name)
+            let .Some(service) = text else { return .Some(result(tag, "rejected", [])?) }
+            let .Some(ref) = n.resolve(service) else { return .Some(result(tag, "rejected", [])?) }
+            let encoded = vasweft_runtime.message.encode_endpoint(ref)?
+            return .Some(result(tag, "resolved", encoded.view_of())?)
+        }
+        if arity != 6 || verb != std.bytes.of_str("call").view_of() { fail shunt.Error.Malformed }
+        let reference = shunt.etf.binary(mut c, payload, MAX_REFERENCE)?
+        let data = shunt.etf.binary(mut c, payload, vasweft_runtime.message.MAX_PAYLOAD)?
+        if c.pos != payload.len() { fail shunt.Error.Malformed }
+        let decoded: Option<vasweft_runtime.message.Endpoint> = try vasweft_runtime.message.decode_endpoint(reference)
+        let .Some(ref) = decoded else { return .Some(result(tag, "rejected", [])?) }
+        let outcome = n.invoke(ref, data)
+        .Some(result(tag, outcome_atom(outcome), outcome.payload().view_of())?)
+    }
+}

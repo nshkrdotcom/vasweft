@@ -42,7 +42,7 @@ pub fn ledger_worker(queue: std.sync.Channel<vasweft_runtime.mailbox.Work>, gene
     while !std.tasks.scope_cancelled() {
         let next: Option<vasweft_runtime.mailbox.Work> = try queue.recv()
         let .Some(work) = move next else { return }
-        let result = if work.generation == generation { ledger(mut entries, work.payload.view_of()) } else { vasweft_runtime.outcome(.Stale) }
+        let result = if work.generation == generation { ledger(mut entries, work.payload.view_of()) } else { vasweft_runtime.rejected(.Stale) }
         work.complete(move result)
     }
 }
@@ -60,9 +60,7 @@ priv fn analyze(payload: [u8]) -> vasweft_runtime.Outcome {
 /// Resolve by logical service name, then call the exact incarnation. This is
 /// ordinary client API use from a handler, not a special server-side shortcut.
 priv fn remote(local: vasweft_runtime.message.Identity, peer: vasweft_runtime.client.Peer, service: str, payload: [u8]) -> vasweft_runtime.Outcome needs { std.sys.Net, std.tasks.Tasks } {
-    let result: Option<vasweft_runtime.Outcome> = try vasweft_runtime.client.invoke_named(peer, local, service, payload, 3000)
-    let .Some(reply) = result else { return bad("peer or local request unavailable") }
-    reply
+    vasweft_runtime.client.invoke_named(peer, local, service, payload, 3000)
 }
 
 /// The handler selects independent execution policies. The runtime has no
@@ -85,9 +83,9 @@ pub layer Services(move queue: std.sync.Sink<vasweft_runtime.mailbox.Work>, move
             let .Some(ms) = delay else { return bad("invalid wait") }
             if ms > 8000 { return bad("wait too long") }
             let logged: Option<()> = try std.sys.Stdio.write_out("admitted wait\n")
-            if logged.is_none() { return vasweft_runtime.outcome(.Unknown) }
+            if logged.is_none() { return vasweft_runtime.uncertain(.Interrupted) }
             let slept: Option<()> = try std.tasks.sleep(std.time.millis(ms.to_i64()))
-            if slept.is_none() { return vasweft_runtime.outcome(.Unknown) }
+            if slept.is_none() { return vasweft_runtime.uncertain(.Interrupted) }
             return vasweft_runtime.completed(bytes("waited"))
         }
         let text: Option<str> = try std.text.from_utf8_slice(payload)
@@ -101,11 +99,11 @@ pub layer Services(move queue: std.sync.Sink<vasweft_runtime.mailbox.Work>, move
         if name == "job" {
             if peers.len() < 2 || !vasweft_runtime.message.valid_name(fields[0]) { return bad("job unavailable or invalid key") }
             let stats = remote(local, peers[0], "analyze", std.bytes.of_str(fields[1]).view_of())
-            if stats.status != .Completed { return stats }
-            let value: Option<str> = try stats.payload.to_str()
+            if stats.status() != .Completed { return stats }
+            let value: Option<str> = try stats.payload().to_str()
             let .Some(summary) = value else { return bad("invalid analysis") }
             let stored = remote(local, peers[1], "ledger", std.bytes.of_str("put ${fields[0]} $summary").view_of())
-            if stored.status != .Completed { return stored }
+            if stored.status() != .Completed { return stored }
             return stats
         }
         bad("no handler")

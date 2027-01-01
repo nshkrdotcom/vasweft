@@ -1,52 +1,9 @@
 namespace echo
 
-@derive(Copy)
-priv struct Limits {
-    handshake_ms: i64,
-    receive_ms: i64
+priv layer Logging: shunt.host.Events needs { std.sys.Stdio } {
+    fn authenticated() -> () { let _ = std.sys.Stdio.write_out("peer authenticated\n") ?? () }
+    fn closed() -> () { let _ = std.sys.Stdio.write_out("connection closed or rejected\n") ?? () }
 }
-
-priv fn serve(fd: std.os.Fd, local: shunt.Identity, cookie: std.Redacted<str>, names: std.sync.Mutex<vasweft.endpoint.Registry>, limits: Limits) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, shunt.dist.RegisteredHandler } fails { shunt.Error, vasweft.Error, std.sys.IoError, std.Malformed, std.os.Errno, std.tasks.Timeout } {
-    let peer = with_timeout(std.time.millis(limits.handshake_ms)) { shunt.receive_name(fd)? }
-    // Reserve by node name (not creation). A competing connection cannot
-    // displace an established peer. Never hold this lock across I/O.
-    let claimed = names.with { mut live => let result: Option<u64> = try live.claim(peer.name); result }
-    let .Some(generation) = claimed else { fail shunt.Error.Rejected }
-    defer { names.with { mut live => let _ = live.release(peer.name, generation) } }
-    with_timeout(std.time.millis(limits.handshake_ms)) { shunt.finish_handshake(fd, local, cookie)? }
-    std.sys.Stdio.write_out("peer authenticated\n")?
-    shunt.dist.serve(fd, peer, limits.receive_ms, limits.handshake_ms)?
-}
-
-priv fn worker(listener: std.os.Fd, local: shunt.Identity, cookie: std.Redacted<str>, names: std.sync.Mutex<vasweft.endpoint.Registry>, limits: Limits) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, shunt.dist.RegisteredHandler } fails { std.sys.IoError } {
-    while !std.tasks.scope_cancelled() {
-        let fd = std.sys.Net.accept(listener)?
-        defer std.sys.Net.close_quiet(move fd)
-        if std.tasks.scope_cancelled() { return }
-        // One owned socket per worker. Malformed/failed sessions must not
-        // cancel siblings, and their reservation is released before reuse.
-        let result: Option<()> = try serve(fd, local, cookie, names, limits)
-        if result.is_none() { std.sys.Stdio.write_out("connection closed or rejected\n")? }
-    }
-}
-
-priv fn accept_peers(listener: std.os.Fd, epmd: std.os.Fd, local: shunt.Identity, cookie: std.Redacted<str>, limits: Limits) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, shunt.dist.RegisteredHandler } fails { std.sys.IoError, shunt.Error, vasweft.Error } {
-    let registry: Option<vasweft.endpoint.Registry> = try vasweft.endpoint.registry(4)
-    let .Some(owned) = registry else { fail shunt.Error.Rejected }
-    let names = std.sync.Mutex.new(move owned)
-    defer { let _ = std.sync.Mutex.into_inner(move names) }
-    // Four long-lived scoped workers and one registration watcher. Loss of
-    // registration fails this scope, cancelling and joining every worker.
-    // The main function owns both descriptors until the scope has joined.
-    let _ = all {
-        shunt.epmd.watch_registration(epmd)?,
-        worker(listener, local, cookie, names, limits)?,
-        worker(listener, local, cookie, names, limits)?,
-        worker(listener, local, cookie, names, limits)?,
-        worker(listener, local, cookie, names, limits)?
-    }
-}
-
 // Loopback only. Scope owns the concurrent workers and borrows the listener.
 pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, shunt.Error, vasweft.Error, std.tasks.Timeout } {
     let args = std.os.args()
@@ -71,20 +28,12 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.St
     let handshake_ms = std.num.parse_u64(std.sys.Env.var("SHUNT_HANDSHAKE_MS") ?? "5000")?
     let receive_ms = std.num.parse_u64(std.sys.Env.var("SHUNT_RECEIVE_MS") ?? "120000")?
     if handshake_ms < 50 || handshake_ms > 600000 || receive_ms < 50 || receive_ms > 600000 { return 2 }
-    let limits = Limits { handshake_ms: handshake_ms.to_i64(), receive_ms: receive_ms.to_i64() }
-    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
-    defer std.sys.Net.close_quiet(move listener)
-    let local_port = std.sys.Net.local_port(listener)?
-    // Separate bounded dial and complete ALIVE2 exchange, both using the
-    // existing handshake budget. Do not publish readiness before registration.
-    let dial_timeout = std.os.Timespec { sec: limits.handshake_ms / 1000, nsec: (limits.handshake_ms % 1000) * 1000000 }
-    let epmd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()), .Some(dial_timeout))?
-    defer std.sys.Net.close_quiet(move epmd)
-    provide { std.tasks.PoolTasks, echo.handler.Demo } {
-        let creation = with_timeout(std.time.millis(limits.handshake_ms)) { shunt.register(epmd, alive, local_port)? }
-        let local = shunt.Identity { name: "$alive@$host", creation }
-        std.sys.Stdio.write_out("listening: ${local.name} on 127.0.0.1:$local_port\n")?
-        accept_peers(listener, epmd, local, cookie, limits)?
+    let limits = shunt.host.Limits { handshake_ms: handshake_ms.to_i64(), receive_ms: receive_ms.to_i64() }
+    provide { std.tasks.PoolTasks, echo.handler.Demo, Logging } {
+        let listener = shunt.host.open(alive, host, port.to_u16(), limits)?
+        defer shunt.host.Listener.close(move listener)
+        std.sys.Stdio.write_out("listening: ${listener.identity.name} on 127.0.0.1:${listener.port}\n")?
+        listener.run(cookie)?
     }
     0
 }

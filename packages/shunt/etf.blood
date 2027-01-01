@@ -305,3 +305,17 @@ pub fn matches_pid(encoded: [u8], node: shunt.Identity, id: u32, serial: u32) ->
     let expected: [u8] = node.name
     name == expected && id == got_id && serial == got_serial && creation == node.creation && c.pos == encoded.len()
 }
+
+/// BINARY_EXT with a caller-selected bound, not an arbitrary ETF term.
+pub fn binary(mut c: vasweft.Cursor, data: [u8], limit: u64) -> [u8] from { data } fails { shunt.Error, vasweft.Error } {
+    if c.byte(data)? != 109 { fail shunt.Error.Malformed }
+    let n = c.u32be(data)?.to_u64()
+    if n > limit { fail vasweft.Error.Oversize }
+    c.take(data, n)?
+}
+pub fn push_binary(mut b: std.bytes.Bytes, data: [u8]) fails { vasweft.Error } {
+    if data.len() > vasweft.MAX_FRAME || b.len() > vasweft.MAX_FRAME - data.len() || vasweft.MAX_FRAME - b.len() - data.len() < 5 { fail .Oversize }
+    b.push_byte(109)
+    b.push_u32_be(data.len().to_u32())
+    b.push_bytes(data)
+}

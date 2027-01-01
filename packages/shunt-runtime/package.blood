@@ -1,0 +1,6 @@
+Package {
+    name: "shunt_runtime",
+    version: "0.1.0",
+    caps: [.Net, .Random, .Scheduler],
+    deps: [Dep { name: "vasweft", caps: [.Net] }, Dep { name: "vasweft_runtime", caps: [.Net, .Random, .Scheduler] }, Dep { name: "shunt", caps: [.Net, .Random] }]
+}

@@ -21,7 +21,7 @@ pub fn open(capacity: u64) -> std.sync.Channel<Work> fails { vasweft_runtime.Err
 /// A queue-full or closed rejection is before admission. After enqueue, a
 /// timeout or closed reply is Unknown: the worker may have committed state.
 pub fn submit(queue: std.sync.Sink<Work>, generation: u64, payload: [u8], budget_ns: u64) -> vasweft_runtime.Outcome {
-    if budget_ns == 0 || payload.len() > vasweft_runtime.message.MAX_PAYLOAD { return vasweft_runtime.outcome(.Rejected) }
+    if budget_ns == 0 || payload.len() > vasweft_runtime.message.MAX_PAYLOAD { return vasweft_runtime.rejected(.Invalid) }
     let response = std.sync.Channel.new<vasweft_runtime.Outcome>(1)
     defer { response.close(); std.sync.Channel.release(move response) }
     let completion = response.sink()
@@ -31,22 +31,22 @@ pub fn submit(queue: std.sync.Sink<Work>, generation: u64, payload: [u8], budget
     match queue.try_send(move w) {
         .Ok(_) => {},
         .Err(.Full { item }) => {
-            item.complete(vasweft_runtime.outcome(.Busy))
-            return vasweft_runtime.outcome(.Busy)
+            item.complete(vasweft_runtime.rejected(.Busy))
+            return vasweft_runtime.rejected(.Busy)
         },
         .Err(.Closed { item }) => {
-            item.complete(vasweft_runtime.outcome(.Rejected))
-            return vasweft_runtime.outcome(.Rejected)
+            item.complete(vasweft_runtime.rejected(.Closed))
+            return vasweft_runtime.rejected(.Closed)
         }
     }
     match response.recv_timeout(budget_ns) {
         .Ok(result) => result,
-        .Err(_) => vasweft_runtime.outcome(.Unknown)
+        .Err(_) => vasweft_runtime.uncertain(.Interrupted)
     }
 }
 
 /// The owner closes admission, joins the consumer, then drains work without
 /// replaying it into another incarnation. A queued admitted operation is Unknown.
 pub fn close(move queue: std.sync.Channel<Work>) {
-    std.sync.Channel.close_drain(move queue) { move item => item.complete(vasweft_runtime.outcome(.Unknown)) }
+    std.sync.Channel.close_drain(move queue) { move item => item.complete(vasweft_runtime.uncertain(.Interrupted)) }
 }

@@ -1,0 +1,38 @@
+namespace runtime_node.federation
+
+/// Application composition: one native host, one optional Shunt projection.
+/// Both are independently owned listeners, not a forwarding proxy.
+pub struct Config {
+    pub alive: str,
+    pub host: str,
+    pub cookie: std.Redacted<str>,
+    pub epmd_port: u16
+}
+pub fn config(alive: str, host: str) -> Option<Config> needs { std.sys.Env } {
+    let .Some(secret) = std.sys.Env.var("SHUNT_COOKIE") else { return .None }
+    let port: Option<u64> = try std.num.parse_u64(std.sys.Env.var("ERL_EPMD_PORT") ?? "4369")
+    let .Some(p) = port else { return .None }
+    if secret.len() == 0 || secret.len() > 255 || p == 0 || p > 65535 || alive.len() == 0 || host != "127.0.0.1" { return .None }
+    .Some(Config { alive: alive.clone(), host: host.clone(), cookie: std.Redacted.new(move secret), epmd_port: p.to_u16() })
+}
+priv fn projection(listener: shunt.host.Listener, n: vasweft_runtime.Node, cookie: std.Redacted<str>) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, vasweft_runtime.Handler } {
+    provide { shunt_runtime.Projection(n), shunt.host.Quiet } {
+        let result: Option<()> = try listener.run(cookie)
+        if result.is_none() && !std.tasks.scope_cancelled() {
+            let _ = std.sys.Stdio.write_out("shunt projection stopped; native host remains available\n") ?? ()
+        }
+    }
+}
+
+/// Loopback-only Shunt registration. Loss of EPMD retires the Shunt projection;
+/// it does not stop the native listener or destroy the shared execution host.
+pub fn serve(listener: std.os.Fd, n: vasweft_runtime.Node, config: Config, port: u16) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, vasweft_runtime.Handler } fails { std.sys.IoError, shunt.Error, vasweft.Error, std.tasks.Timeout } {
+    let dist = shunt.host.open(config.alive, config.host, config.epmd_port)?
+    defer shunt.host.Listener.close(move dist)
+    std.sys.Stdio.write_out("ready:$port\nshunt:${dist.identity.name}\n")?
+    scope {
+        let pump = fork { projection(dist, n, config.cookie) }
+        defer std.tasks.Task.cancel(move pump)
+        vasweft_runtime.serve(listener, n)
+    }
+}

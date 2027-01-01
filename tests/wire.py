@@ -1348,5 +1348,70 @@ class RuntimeEnvelope(unittest.TestCase):
         assert_socket_closed(self, sock)
 
 
+class FederatedRuntime(EchoFixture):
+    """The same mailbox and exact endpoint reference through two real listeners."""
+    def setUp(self):
+        import select
+        self.cookie = secrets.token_hex(16)
+        self.epmd = socket.socket()
+        self.addCleanup(self.epmd.close)
+        self.epmd.bind(("127.0.0.1", 0))
+        self.epmd.listen()
+        self.epmd.settimeout(5)
+        env = {**os.environ, "SHUNT_COOKIE": self.cookie,
+               "ERL_EPMD_PORT": str(self.epmd.getsockname()[1])}
+        self.proc = subprocess.Popen([str(BIN / "runtime-node"), "federate", "federated", "127.0.0.1:0",
+                                      "shunt_echo", "127.0.0.1"], env=env,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(stop, self.proc)
+        self.registration, _ = self.epmd.accept()
+        self.addCleanup(self.registration.close)
+        self.registration.settimeout(3)
+        packet = recv_frame(self.registration, 2)
+        self.port = int.from_bytes(packet[1:3], "big")
+        self.assertEqual(packet, b"x" + u16(self.port) + b"H\x00\x00\x06\x00\x06" + u16(10) + b"shunt_echo" + u16(0))
+        self.registration.sendall(b"v\x00" + u32(CREATION))
+        self.assertTrue(select.select([self.proc.stdout], [], [], 5)[0])
+        self.native_port = int(self.proc.stdout.readline().split(b":", 1)[1])
+        self.assertEqual(self.proc.stdout.readline(), b"shunt:shunt_echo@127.0.0.1\n")
+
+    def test_shared_state_exact_reference_and_projection_isolation(self):
+        with self.handshake() as beam, connect(self.native_port) as native:
+            native.sendall(frame(b"VW\x01\x01" + bytes(range(16)) + u16(6) + b"oracle", 4))
+            hello = recv_frame(native, 4)
+            self.assertEqual(hello[20:], u16(9) + b"federated")
+            inc = hello[4:20]
+            def request(kind, ident, generation, data=b""):
+                return frame(b"VW\x01" + bytes([kind]) + u64(ident) + inc + u64(generation) + u16(6) + b"ledger" + data, 4)
+            def native_reply(ident, generation, data):
+                return b"VW\x01\x05" + u64(ident) + b"\x00" + u64(generation) + data
+            def projected(verb, tag, *args):
+                msg = tup(atom("vasweft"), atom(verb), pid(), binary(tag), *(binary(a) for a in args))
+                beam.sendall(frame(reg("vasweft", msg), 4))
+                return recv_frame(beam, 4)
+            def projected_reply(tag, status, data=b""):
+                return response(tup(atom("vasweft"), binary(tag), atom(status), binary(data)))
+            native.sendall(request(3, 1, 0))
+            found = recv_frame(native, 4)
+            gen = int.from_bytes(found[13:21], "big")
+            self.assertGreater(gen, 0)
+            self.assertEqual(found, native_reply(1, gen, b""))
+            ref = b"VW\x01\x06" + inc + u16(9) + b"federated" + u16(6) + b"ledger" + u64(gen)
+            self.assertEqual(projected("resolve", b"a", b"ledger"), projected_reply(b"a", "resolved", ref))
+            self.assertEqual(projected("call", b"b", ref, b"put cross projected"), projected_reply(b"b", "ok", b"stored"))
+            native.sendall(request(4, 2, gen, b"get cross"))
+            self.assertEqual(recv_frame(native, 4), native_reply(2, gen, b"projected"))
+            native.sendall(request(4, 3, gen, b"put cross native"))
+            self.assertEqual(recv_frame(native, 4), native_reply(3, gen, b"stored"))
+            self.assertEqual(projected("call", b"c", ref, b"get cross"), projected_reply(b"c", "ok", b"native"))
+            stale = ref[:4] + bytes([ref[4] ^ 1]) + ref[5:]
+            self.assertEqual(projected("call", b"d", stale, b"delete cross"), projected_reply(b"d", "stale"))
+            self.assertEqual(projected("resolve", b"e", b"absent"), projected_reply(b"e", "rejected"))
+            self.registration.shutdown(socket.SHUT_WR)
+            assert_socket_closed(self, beam)
+            native.sendall(request(4, 4, gen, b"get cross"))
+            self.assertEqual(recv_frame(native, 4), native_reply(4, gen, b"native"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
