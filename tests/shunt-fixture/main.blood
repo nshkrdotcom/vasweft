@@ -1,0 +1,276 @@
+namespace shunt_fixture
+
+// A test-only EPMD and distribution peer. Fixed names, disposable cookie,
+// literal protocol fields, standard-library sockets and digest only. No
+// production framing, ETF, handshake, or registration code is imported.
+@derive(Copy)
+priv enum FixtureError { UnexpectedEof, UnexpectedBytes, InvalidCase }
+
+priv fn exact(fd: std.os.Fd, size: u64) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError, FixtureError } {
+    let b = std.bytes.Bytes.with_capacity(size)
+    while b.len() < size {
+        let n = std.sys.Net.recv_upto(fd, mut b, size - b.len())?
+        if n == 0 { fail .UnexpectedEof }
+    }
+    b
+}
+
+priv fn expect(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Net } fails { std.sys.IoError, FixtureError } {
+    if exact(fd, bytes.len())?.view_of() != bytes { fail .UnexpectedBytes }
+}
+
+priv fn closed(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError, FixtureError } {
+    let b = std.bytes.Bytes.new()
+    let n = std.sys.Net.recv_upto(fd, mut b, 1) catch {
+        std.sys.IoError { kind, path } => {
+            if kind == (std.sys.IoKind.Other { code: std.os.ECONNRESET }) { 0u64 }
+            else { fail std.sys.IoError { kind: kind, path: path } }
+        }
+    }
+    if std.tasks.scope_cancelled() || n != 0 { fail .UnexpectedBytes }
+}
+
+// On a connected TCP socket, a nonblocking read must report WouldBlock,
+// not EOF, data, reset, or another error. Restore blocking mode afterwards.
+priv fn still_waiting(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError, FixtureError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let b = std.bytes.Bytes.new()
+    let n = std.sys.Net.recv_upto(fd, mut b, 1) catch {
+        std.sys.IoError { kind, path } => {
+            if kind == std.sys.IoKind.WouldBlock { 2u64 }
+            else { fail std.sys.IoError { kind: kind, path: path } }
+        }
+    }
+    std.sys.Net.set_nonblocking(fd, false)?
+    if n != 2 { fail .UnexpectedBytes }
+}
+
+// Check a listening socket independently of byte readiness: an unexpected
+// queued connection must be rejected even if the subject already closed it.
+priv fn no_connection(listener: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError, FixtureError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let pending = std.sys.Net.accept(listener) catch {
+        std.sys.IoError { kind, path } => {
+            if kind != std.sys.IoKind.WouldBlock { fail std.sys.IoError { kind: kind, path: path } }
+            std.sys.Net.set_nonblocking(listener, false)?
+            return
+        }
+    }
+    std.sys.Net.close_quiet(move pending)
+    fail .UnexpectedBytes
+}
+
+priv fn fragmented(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    for i in 0..bytes.len() { std.sys.Net.send(fd, bytes[i..i + 1])? }
+}
+
+priv fn registration(fd: std.os.Fd, alive: str) -> u16 needs { std.sys.Net } fails { std.sys.IoError, FixtureError } {
+    // ALIVE2_REQ: length, tag, variable listener port, hidden node,
+    // TCP, version 6..6, exact alive name, empty extra field.
+    let n = alive.len()
+    expect(fd, [0u8, (13 + n).to_u8(), 120])?
+    let port = exact(fd, 2)?
+    let p = std.bytes.load_u16_be(port.view_of(), 0)
+    if p == 0 { fail .UnexpectedBytes }
+    expect(fd, [72u8, 0, 0, 6, 0, 6, 0, n.to_u8()])?
+    let name: [u8] = alive
+    expect(fd, name)?
+    expect(fd, [0u8, 0])?
+    p
+}
+
+priv fn digest(challenge: u32) -> [u8; 16] {
+    // Erlang's cookie followed by the unsigned decimal challenge. The
+    // separate Python oracle uses hashlib rather than Blood's MD5 primitive.
+    let b = std.bytes.Bytes.new()
+    b.push_str("fixture-only-cookie")
+    b.push_u64(challenge.to_u64())
+    std.crypto.md5(b.view_of())
+}
+
+priv fn echo_handshake(fd: std.os.Fd, creation: [u8], wrong: bool) needs { std.sys.Net } fails { std.sys.IoError, FixtureError } {
+    // N, mandatory flags, creation, 17-byte name, trailing extension.
+    let name = std.bytes.Bytes.new()
+    name.push_bytes([0u8, 33, 78, 0, 0, 0, 4, 7, 7, 15, 148, 0, 0, 0, 9, 0, 17])
+    name.push_str("fixture@127.0.0.1")
+    name.push_byte(42)
+    fragmented(fd, name.view_of())?
+    expect(fd, [0u8, 3, 115, 111, 107, 0, 33, 78, 0, 0, 0, 4, 7, 7, 15, 148])?
+    let challenge = exact(fd, 4)?
+    expect(fd, creation)?
+    expect(fd, [0u8, 14])?
+    expect(fd, std.bytes.of_str("echo@127.0.0.1").view_of())?
+    let reply = std.bytes.Bytes.new()
+    reply.push_bytes([0u8, 21, 114, 222, 173, 190, 239])
+    let d = digest(std.bytes.load_u32_be(challenge.view_of(), 0))
+    if wrong {
+        reply.push_byte(d[0] ^ 1)
+        reply.push_bytes(d[1..16])
+        std.sys.Net.send(fd, reply.view_of())?
+        closed(fd)?
+        return
+    }
+    reply.push_bytes(d)
+    std.sys.Net.send(fd, reply.view_of())?
+    expect(fd, [0u8, 17, 97])?
+    expect(fd, digest(0xdeadbeef))?
+    // A connected four-byte zero frame is a tick, not a handshake packet.
+    std.sys.Net.send(fd, [0u8, 0, 0, 0])?
+    expect(fd, [0u8, 0, 0, 0])?
+}
+
+priv fn drive_echo(reg: std.os.Fd, port: u16, scenario: str) needs { std.sys.Net } fails { std.sys.IoError, FixtureError } {
+    match scenario {
+        "rejected" => std.sys.Net.send(reg, [118u8, 1])?,
+        "bad-tag" => std.sys.Net.send(reg, [117u8, 0])?,
+        "truncated" => {
+            std.sys.Net.send(reg, [118u8, 0, 1, 2])?
+            std.sys.Net.shutdown_write(reg)?
+        },
+        "modern-loss" | "legacy-data" | "bad-cookie" => {
+            let legacy = scenario == "legacy-data"
+            let creation = if legacy { [0u8, 0, 18, 52] } else { [1u8, 2, 3, 4] }
+            if legacy { fragmented(reg, [121u8, 0, 18, 52])? }
+            else { fragmented(reg, [118u8, 0, 1, 2, 3, 4])? }
+            if scenario == "bad-cookie" {
+                let bad = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+                defer std.sys.Net.close_quiet(move bad)
+                echo_handshake(bad, creation, true)?
+            }
+            let peer = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+            defer std.sys.Net.close_quiet(move peer)
+            echo_handshake(peer, creation, false)?
+            // The authenticated session is idle, with its own 15s receive
+            // budget. EPMD loss must cancel it before our 5s fixture bound.
+            if legacy { std.sys.Net.send(reg, [42u8])? }
+            else { std.sys.Net.shutdown_write(reg)? }
+            closed(peer)?
+        },
+        _ => fail .InvalidCase
+    }
+    closed(reg)?
+}
+
+priv fn probe_handshake(fd: std.os.Fd, scenario: str) needs { std.sys.Net } fails { std.sys.IoError, FixtureError } {
+    // Expect the creation assigned by registration, not a fixture guess
+    // about the subject's random challenge value.
+    expect(fd, [0u8, 30, 78, 0, 0, 0, 4, 7, 7, 15, 148, 1, 2, 3, 4, 0, 15])?
+    expect(fd, std.bytes.of_str("probe@127.0.0.1").view_of())?
+    let ch = std.bytes.Bytes.new()
+    ch.push_bytes([0u8, 3, 115, 111, 107, 0, 36, 78, 0, 0, 0, 4, 7, 7, 15, 148, 0, 192, 255, 238, 0, 0, 0, 9, 0, 16])
+    ch.push_str(if scenario == "wrong-node" { "targex@127.0.0.1" } else { "target@127.0.0.1" })
+    ch.push_byte(42)
+    fragmented(fd, ch.view_of())?
+    if scenario == "wrong-node" { closed(fd)?; return }
+    expect(fd, [0u8, 21, 114])?
+    let response = exact(fd, 4)?
+    expect(fd, digest(0xc0ffee))?
+    let ack = std.bytes.Bytes.new()
+    ack.push_bytes([0u8, 17, 97])
+    let d = digest(std.bytes.load_u32_be(response.view_of(), 0))
+    if scenario == "bad-ack" { ack.push_byte(d[0] ^ 1); ack.push_bytes(d[1..16]) }
+    else { ack.push_bytes(d) }
+    std.sys.Net.send(fd, ack.view_of())?
+    if scenario == "bad-ack" { closed(fd)?; return }
+    // Exact REG_SEND to vasweft_info with a literal NEW_PID_EXT (id=1,
+    // serial=0, creation from registration) and atom describe. Then a
+    // tick barrier and correlated SEND containing {vasweft,native,1}.
+    let pid = std.bytes.Bytes.new()
+    pid.push_bytes([88u8, 119, 15])
+    pid.push_str("probe@127.0.0.1")
+    pid.push_bytes([0u8, 0, 0, 1, 0, 0, 0, 0, 1, 2, 3, 4])
+    let req = std.bytes.Bytes.new()
+    req.push_bytes([0u8, 0, 0, 63, 112, 131, 104, 4, 97, 6])
+    req.push_bytes(pid.view_of())
+    req.push_bytes([119u8, 0, 119, 12])
+    req.push_str("vasweft_info")
+    req.push_bytes([131u8, 119, 8])
+    req.push_str("describe")
+    expect(fd, req.view_of())?
+    std.sys.Net.send(fd, [0u8, 0, 0, 0])?
+    expect(fd, [0u8, 0, 0, 0])?
+    let reply = std.bytes.Bytes.new()
+    reply.push_bytes([0u8, 0, 0, 60, 112, 131, 104, 3, 97, 2, 119, 0])
+    reply.push_bytes(pid.view_of())
+    reply.push_bytes([131u8, 104, 3, 119, 7])
+    reply.push_str("vasweft")
+    reply.push_bytes([119u8, 6])
+    reply.push_str("native")
+    reply.push_bytes([97u8, 1])
+    std.sys.Net.send(fd, reply.view_of())?
+    closed(fd)?
+}
+
+priv fn drive_probe(epmd: std.os.Fd, reg: std.os.Fd, scenario: str) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, FixtureError, std.tasks.Cancelled } {
+    fragmented(reg, [118u8, 0, 1, 2, 3, 4])?
+    let lookup = std.sys.Net.accept(epmd)?
+    defer std.sys.Net.close_quiet(move lookup)
+    expect(lookup, [0u8, 7, 122, 116, 97, 114, 103, 101, 116])?
+    if scenario == "registration-loss" {
+        std.sys.Net.shutdown_write(reg)?
+        closed(lookup)?
+        closed(reg)?
+        return
+    }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let response = std.bytes.Bytes.new()
+    if scenario == "missing" { response.push_bytes([119u8, 1]) }
+    else if scenario == "bad-status" { response.push_bytes([118u8, 0]) }
+    else {
+        response.push_bytes([119u8, 0])
+        response.push_u16_be(if scenario == "zero-port" { 0 } else { port })
+        response.push_bytes([if scenario == "kind" { 76u8 } else { 77u8 }, if scenario == "protocol" { 1 } else { 0 }, 0, if scenario == "high-version" { 5 } else { 6 }, 0, if scenario == "version" { 7 } else { 5 }, 0, if scenario == "name-length" { 7 } else { 6 }])
+        if scenario != "zero-port" && scenario != "protocol" && scenario != "version" && scenario != "high-version" && scenario != "kind" && scenario != "name-length" {
+            response.push_str(if scenario == "wrong-name" { "targex" } else if scenario == "truncated-name" { "targ" } else { "target" })
+            if scenario != "wrong-name" && scenario != "truncated-name" {
+                response.push_bytes([0u8, 3, 42])
+                if scenario != "truncated-extra" && scenario != "success" { response.push_bytes([43u8, 44]) }
+            }
+        }
+    }
+    fragmented(lookup, response.view_of())?
+    if scenario == "truncated-extra" || scenario == "truncated-name" { std.sys.Net.shutdown_write(lookup)? }
+    if scenario == "success" {
+        // The final two advertised extra bytes have not been sent. A lookup
+        // that returns before consuming them closes this socket prematurely.
+        std.tasks.sleep(std.time.millis(200))?
+        still_waiting(lookup)?
+        still_waiting(reg)?
+        no_connection(listener)?
+        std.sys.Net.send(lookup, [43u8, 44])?
+    }
+    // The one-shot lookup must be closed by the subject, not by the fixture.
+    closed(lookup)?
+    if scenario == "success" || scenario == "bad-ack" || scenario == "wrong-node" {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        probe_handshake(peer, scenario)?
+    }
+    closed(reg)?
+    no_connection(listener)?
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, FixtureError, std.tasks.Timeout, std.tasks.Cancelled } {
+    let args = std.os.args()
+    if args.len() != 2 { return 2 }
+    let role = args[0]
+    let scenario = args[1]
+    if role != "echo" && role != "probe" { return 2 }
+    provide { std.tasks.PoolTasks } {
+        with_timeout(std.time.millis(5000)) {
+            let epmd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move epmd)
+            let actual = std.sys.Net.local_port(epmd)?
+            std.sys.Stdio.write_out("ready:$actual\n")?
+            let reg = std.sys.Net.accept(epmd)?
+            defer std.sys.Net.close_quiet(move reg)
+            let port = registration(reg, role)?
+            if role == "echo" { drive_echo(reg, port, scenario)? }
+            else { drive_probe(epmd, reg, scenario)? }
+        }
+    }
+    std.sys.Stdio.write_out("PASS: $role $scenario\n")?
+    0
+}

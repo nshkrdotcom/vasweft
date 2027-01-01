@@ -10,7 +10,11 @@
   resized and center-cropped without stretching to GitHub's recommended
   social-preview dimensions. It is under 1 MB.
 
-The SVG is the canonical mark. Raster versions derive from the maintainer's
+- `vasweft-architecture.svg` is a separate, editable technical diagram of the
+  current package and wire boundaries, embedded in the root README. It is not
+  a replacement logo or social-preview image.
+
+`vasweft-icon.svg` is the canonical mark. Raster versions derive from the maintainer's
 supplied attachments; no replacement AI-generated artwork is used here.
 
 ## GitHub social preview

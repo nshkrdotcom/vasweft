@@ -24,6 +24,18 @@ The longer-term research direction is composable distributed runtimes, with
 BEAM compatibility as one possible projection rather than the core architecture.
 This is not a BEAM implementation, a complete Erlang node, or an actor framework.
 
+## Architecture
+
+![Vasweft architecture: native Blood peers and Erlang/Elixir distribution share the Vasweft core and Blood standard library](assets/vasweft-architecture.svg)
+
+The native `peer` app uses the core directly. The `echo` and `probe` apps use
+Shunt to interoperate with stock Erlang/Elixir nodes. Shunt owns EPMD discovery,
+cookie authentication, ETF and distribution routing; Vasweft owns shared
+bounded framing, byte cursors and the native wire protocol. Both paths use the
+Blood standard library. Downward arrows show package dependencies; the top
+bidirectional arrows show wire interoperability. This depicts the current
+experiment, not a proposed full actor runtime.
+
 ## Current status
 
 The initial import was validated with Blood 0.0.29 and stock Erlang/OTP 29 on
@@ -62,6 +74,12 @@ full stock OTP/native acceptance. The shared inclusive-length framing policy
 now also rejects impossible variable-length handshake headers, without
 restricting trailing extensions. Turn 020 passed 37 Blood tests, both 86-case
 wire runs, zero lint, all three builds and full stock OTP/native acceptance.
+Turn 021 passed the new 12-case Blood socket fixture twice and the 86-case
+independent wire suite twice, with full live acceptance. Turn 022 passed the
+20-case Blood native fixture and 88-case independent wire suite twice, 37 Blood
+unit tests, zero lint findings, four builds, and live OTP/native acceptance.
+Turn 023 adds a separate Blood fixture for EPMD and distribution handshakes;
+run both fixture suites as well as the independent Python and live OTP suites.
 Run the expanded suites after changes.
 See the limitations below before experimenting.
 
@@ -71,7 +89,8 @@ Requirements: Blood **0.0.29**, Clang 16+, Linux x86-64 (tested); Python 3 for e
 
 ```sh
 ./scripts/build.sh
-python3 tests/native_fixture.py   # Blood raw-wire fixture, process supervision only
+python3 tests/native_fixture.py   # Blood native-wire fixture
+python3 tests/shunt_fixture.py    # Blood EPMD and distribution fixture
 python3 tests/wire.py
 python3 tests/live.py             # opt-in, needs stock OTP and Elixir
 ```
@@ -83,16 +102,22 @@ BLOOD="$HOME/.blood/bin/blood" ./scripts/build.sh
 ```
 
 The build script runs `blood check`, `blood test`, `blood lint`, and builds `build/echo`, `build/peer`, `build/probe`, and the test-only
-`build/native-fixture`. The Blood fixture has no dependency on Vasweft or Shunt:
-it sends literal native-wire transcripts and verifies every received byte,
+`build/native-fixture` and `build/shunt-fixture`. Neither fixture has a dependency
+on Vasweft or Shunt. The native fixture sends literal native-wire transcripts and verifies every received byte,
 including a maximum-length payload. It drives the real peer in both directions
 and tests 32-exchange batches, representative no-pipelining boundaries, total
 deadlines across completed exchanges, malformed headers, same-length incorrect
 replies, and partial EOF. Both fixture directions use OS-assigned listener
 ports to avoid a reserve-and-release race.
-Its Python launcher only supervises child processes and checks exit status and
-output. The separate wire suite uses independent Python sockets and hashlib;
-neither fixture is a substitute for the live OTP test. `tests/live.py` returns 77 if OTP or Elixir is missing.
+The Shunt fixture independently implements fixed EPMD ALIVE2 and PORT2
+transcripts, both handshake roles, challenge digests, a tick barrier and a
+correlated description exchange. It checks legacy and modern creation values,
+registration loss, malformed lookup fields, premature lookup completion,
+wrong node identities and invalid digests. It uses only disposable loopback
+sockets and a fixture-specific cookie. Python launchers only supervise child
+processes and check exit status and output. The separate wire suite uses
+independent Python sockets and hashlib; neither Blood fixture is a substitute
+for the live OTP test. `tests/live.py` returns 77 if OTP or Elixir is missing.
 
 ## Four experiments
 

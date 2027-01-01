@@ -14,3 +14,4 @@ mkdir -p build
 "$BLOOD" build peer.main -o build/peer
 "$BLOOD" build probe.main -o build/probe
 "$BLOOD" build native_fixture.main -o build/native-fixture
+"$BLOOD" build shunt_fixture.main -o build/shunt-fixture
