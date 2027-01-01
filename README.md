@@ -6,7 +6,7 @@
 
 **Early pre-alpha.** Blood has no backward compatibility before 1.0, its
 ownership checker has known gaps, and its crypto and TLS implementations are
-unaudited. Vasweft is experimental, loopback-only, and not for production.
+unaudited. Vasweft is experimental and not for production. Use loopback by default; explicit private-interface addresses are for controlled development only. The native runtime protocol has no authentication or encryption.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Blood](https://img.shields.io/badge/written_in-Blood-ff1739?style=flat-square)](https://blood-lang.org)
@@ -18,9 +18,7 @@ Vasweft explores how reusable, protocol-independent building blocks can serve
 both native Blood programs and existing Erlang/Elixir systems. Its first
 experiment is a hidden Erlang distribution endpoint (Shunt) and a native Blood
 peer, sharing bounded framing, byte cursors, a sequential request lifecycle,
-and the Blood standard library's real and simulated networking. A bounded
-runtime demo shares an endpoint registry with the Shunt listener and now
-supports caller-driven requests between two native processes.
+and the Blood standard library's real and simulated networking. The reusable native runtime hosts application-defined services, resolves incarnation-fenced endpoints, and multiplexes concurrent requests across real TCP connections. The older bounded runtime demo remains a regression fixture.
 
 The longer-term research direction is composable distributed runtimes, with
 BEAM compatibility as one possible projection rather than the core architecture.
@@ -36,10 +34,7 @@ cookie authentication, ETF and distribution routing; Vasweft owns shared
 bounded framing, byte cursors, a sequential request lifecycle, a bounded local
 endpoint registry and the native wire protocol. The probe also uses the core
 lifecycle directly; the echo listener uses the endpoint registry for peer-name
-reservations. Shunt remains responsible for PID and ETF correlation. The local
-`runtime-demo` uses the registry and request lifecycle with Blood tasks and
-bounded request/reply channels, either locally or through its own loopback
-request adapter. Downward arrows show the main package dependencies; apps
+reservations. Shunt remains responsible for PID and ETF correlation. The `vasweft_runtime` package adds versioned native messaging, node identity, concurrent dispatch, connection ownership, and an optional task-backed mailbox above the core. `runtime-node` consumes it; `runtime-demo` retains the older local and remote experiments. Downward arrows show the main package dependencies; apps
 also use Blood std directly. The top bidirectional arrows show wire
 interoperability. This depicts the current experiment, not a proposed full
 actor runtime.
@@ -116,7 +111,8 @@ Requirements: Blood **0.0.29**, Clang 16+, Linux x86-64 (tested); Python 3 for e
 ./scripts/build.sh
 ./scripts/test-fixture.sh native  # 20 real native socket tests
 ./scripts/test-fixture.sh shunt   # 38 real Shunt socket tests
-./scripts/test-fixture.sh runtime # 32 real runtime service socket tests
+./scripts/test-fixture.sh runtime # legacy runtime regressions
+./scripts/test-fixture.sh cluster # real three-node distributed execution
 python3 tests/wire.py
 python3 tests/live.py             # opt-in, needs stock OTP and Elixir
 ```
@@ -130,7 +126,7 @@ BLOOD="$HOME/.blood/bin/blood" ./scripts/build.sh
 The build script runs `blood check`, `blood test`, the tagged local call
 tests on `--engine native`, `blood lint`, checks and
 lints the standalone process-fixture package, and builds `build/echo`,
-`build/peer`, `build/probe`, `build/runtime-demo` and the test-only
+`build/peer`, `build/probe`, `build/runtime-demo`, `build/runtime-node` and the test-only
 `build/native-fixture` and `build/shunt-fixture`. Neither fixture has a dependency
 on Vasweft or Shunt. The native fixture sends literal native-wire transcripts and verifies every received byte,
 including a maximum-length payload. It drives the real peer in both directions
@@ -149,7 +145,7 @@ replies, exact and one-over ETF dispatch budgets across siblings/list tails/map
 keys and values, opaque binary bytes, session isolation and registration loss
 while a reply is withheld. It uses only disposable loopback
 sockets and a fixture-specific cookie. The standalone `tests/process-fixture`
-package contains 90 named integration tests using Blood's `std.sys.spawn_io`,
+package contains native, Shunt, legacy runtime and multi-node integration tests using Blood's `std.sys.spawn_io`,
 timed reads, exit-status waits and owned child cleanup. It imports neither
 runtime package. The runtime lane checks actual two-process calls and both
 roles against independently encoded fixed-width frames, including stale
@@ -183,11 +179,89 @@ external executables can change without test-source changes. Unit and
 simulated tests keep their existing engine selection and replay behavior.
 The standalone integration package is deliberately not a root workspace
 member, so ordinary `blood test` from the root needs no built executables.
-Run all three tagged integration suites after building, twice for full acceptance.
+Run all four tagged integration suites after building. Repeat only to investigate a failure or when additional evidence is justified.
 Independent Python wire and stock OTP acceptance remain separate and are not
 parallelized by a custom scheduler. Blood's own job policy is authoritative;
 its exact automatic worker count and resource limits can vary by environment.
 
+
+## Native distributed runtime
+
+`packages/vasweft-runtime` is a reusable package, not a framework-specific
+counter protocol. It depends on the small Vasweft core and Blood's Net,
+Random and Scheduler capabilities; Shunt does not depend on it. Its modules
+are deliberately horizontal:
+
+- `message`: versioned binary envelopes, names, node incarnations, endpoint
+  references, correlation and response status.
+- Root runtime: bounded node registration, concurrent connection ownership,
+  dispatch through the application-provided `Handler` service, and admission.
+- `client`: a persistent connection with one reader, one writer, bounded
+  pending operations and independently owned completion tickets.
+- `mailbox`: an optional task-backed policy with bounded admission and a
+  distinct reply sink per admitted work item. Direct handlers need no mailbox.
+
+An application creates a `Node`, registers names, supplies a shareable
+`Handler` implementation through a Blood layer, and owns the listener and
+scope running `serve`. The handler receives the registered name, exact
+local generation and opaque payload. A stateful consumer can own a mailbox
+and use `mailbox.submit`; it must join the consumer before final draining.
+Clients `connect` to an explicit named peer, run `Session.run` once in their
+owning scope, resolve a service and `submit` an operation for an exact
+endpoint. Each ticket is consumed by `wait` or `abandon`. `batch` is only
+an API convenience; there are no wave markers or synchronization barriers
+on the wire. `invoke_named` is a convenience for a single resolve-and-call
+conversation, not a transparent reconnection or retry policy.
+
+Native protocol v1 uses the existing four-byte length frame. Each body starts
+with `VW`, version 1 and a message kind. A hello carries a 128-bit random
+process incarnation and a bounded name. Resolve/call requests carry a
+strictly increasing nonzero u64 connection-local ID, target incarnation,
+endpoint generation, length-prefixed name and opaque payload. Responses
+carry the request ID, status, generation and payload. Names are 1–128 ASCII
+letters, digits, slash, dot, underscore or hyphen; payloads are at most 64
+KiB. There is no requirement for a particular application serialization.
+
+A node may serve incoming connections while making outgoing requests.
+Defaults are eight concurrent connection owners, eight execution workers
+per connection, 32 global execution permits, 32 queued requests and 32
+queued responses per connection, 30 s read-idle and 10 s work/write
+budgets. The client has at most 32 pending operations by default. Full
+admission can return `Busy`; an invalid or retired exact reference returns
+`Stale`. A successful response is `Completed`; application-defined failure
+is `ApplicationError`; a known refusal is `Rejected`. Loss after possible
+submission, an interrupted handler, or a timed-out admitted mailbox call is
+`Unknown`. Local errors before enqueue are separate from these remote
+outcomes. A caller abandoning a ticket does not cancel or undo remote work.
+The owner must close a failed session and join its pump before releasing its
+resources. A timed-out ticket can occupy a pending slot until a reply or
+session closure. No automatic replay, global fencing, authentication,
+exactly-once execution, durable state or distributed membership is provided.
+
+### Working composition
+
+Run the following on separate terminals after building; use the actual
+`ready:PORT` emitted by each host in subsequent commands. Fixed ports here
+are only a readable example; the integration harness uses OS-assigned ports.
+
+```sh
+./build/runtime-node host alpha 127.0.0.1:19001
+./build/runtime-node host beta 127.0.0.1:19002 alpha 127.0.0.1:19001
+./build/runtime-node host gamma 127.0.0.1:19003 alpha 127.0.0.1:19001 beta 127.0.0.1:19002
+./build/runtime-node call caller gamma 127.0.0.1:19003 job 'one abc' job 'two xyz'
+./build/runtime-node call caller beta 127.0.0.1:19002 ledger 'get one' ledger 'get two'
+```
+
+Gamma sends analysis work to alpha and records its results in beta's
+independently owned volatile ledger. All nodes host binary echo, analysis,
+ledger, bounded wait, relay and job services; peer configuration belongs to
+the example, not to the library. The native cluster acceptance drives the
+same binary, observes an out-of-order response, kills an admitted node,
+checks surviving nodes, rejects a stale reference and reconnects after restart.
+`tests/wire.py` also checks the new wire independently, including maximum binary
+payloads, duplicate IDs and stale incarnations. Both targets are intended to build
+from the same source; successful cross-environment execution must be reported
+from the actual workstation, not inferred from Linux results.
 
 ## Shared request lifecycle
 
@@ -567,6 +641,12 @@ apps/probe ---------^
 apps/peer  -----------------> packages/vasweft -> Blood std.sys.Net
 apps/runtime-demo ----------> packages/vasweft    | Live / SimHost
 apps/runtime-demo ----------> Blood std.tasks / std.sync.Channel
+apps/runtime-node ----------> packages/vasweft-runtime -> packages/vasweft
+packages/vasweft-runtime/message.blood  versioned native envelope and identities
+packages/vasweft-runtime/lib.blood      concurrent node and admission contracts
+packages/vasweft-runtime/client.blood   persistent multiplexed client and tickets
+packages/vasweft-runtime/mailbox.blood  optional task-backed request completion
+apps/runtime-node/services.blood       direct and stateful application policies
 packages/vasweft/lib.blood    checked cursor, length framing, native protocol
 packages/vasweft/sequence.blood  connection-local sequential request lifecycle
 packages/vasweft/endpoint.blood  bounded name reservations and generations
@@ -600,7 +680,7 @@ No Erlang types or dependency in `packages/vasweft`.
 
 ## Limits / safety
 
-- Local IPv4 loopback only; no TLS. Do not connect to production clusters, expose a port, or reuse a real Erlang cookie.
+- Legacy peer and Shunt use IPv4 loopback only. The new runtime node accepts explicit bind/connect addresses for controlled development; there is no native authentication or TLS. Do not expose ports to unrelated networks, connect to production clusters, or reuse a real Erlang cookie.
 - Four fixed session workers, one owned socket each, no application-level admission queue. Further connections wait in the OS listen backlog. The separate outbound client supports one loopback connection through EPMD; it does not accept connections or share the echo server's workers.
 - Each accepted socket has two handshake-stage deadlines (name, then challenge/reply), both `SHUNT_HANDSHAKE_MS` (default 5000). The complete connected-frame read has `SHUNT_RECEIVE_MS` (default 120000); writes use the handshake budget. Both settings accept 50-600000 ms. These are task cancellation deadlines, not a full OTP tick scheduler or hard real-time guarantees. Echo EPMD startup uses the handshake budget separately for the TCP dial and the complete registration exchange. No readiness is announced before a successful registration. The outbound client has one total `SHUNT_PROBE_MS` deadline (default 5000, range 50-600000), covering registration, lookup, handshake, and all responses.
 - The echo server keeps one registration watcher alongside its four workers. EOF, I/O failure or unexpected data on the registered EPMD socket fails the scope and cancels and joins the workers before closing the listener and registration. There is no automatic reconnect, heartbeat, or guarantee of prompt detection of a silently partitioned TCP connection. This is a cooperative shutdown, not preemption of arbitrary handler code. The outbound probe races the same watcher against lookup, authentication and the batch under its original total deadline. The first completed result wins; this is not an atomic guarantee against remote registration loss concurrent with successful completion. Cancellation checks guard phase and reply-frame progress once native cancellation is observed. The owner closes the listener and registration after joining both arms. The one-shot lookup socket closes before the peer dial.

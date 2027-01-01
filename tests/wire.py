@@ -1300,5 +1300,53 @@ class NativePeer(unittest.TestCase):
             self.assertFalse(select.select([server], [], [], 0.1)[0])
 
 
+class RuntimeEnvelope(unittest.TestCase):
+    """Independent v1 bytes against the actual generic node listener."""
+
+    def test_binary_correlation_and_stale_incarnation(self):
+        proc = subprocess.Popen([str(BIN / "runtime-node"), "host", "oracle-node", "127.0.0.1:0"],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(stop, proc)
+        import select
+        self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
+        ready = proc.stdout.readline()
+        self.assertTrue(ready.startswith(b"ready:"), ready)
+        port = int(ready.split(b":", 1)[1])
+        sock = connect(port)
+        self.addCleanup(sock.close)
+        sock.sendall(frame(b"VW\x01\x01" + bytes(range(16)) + u16(6) + b"oracle", 4))
+        hello = recv_frame(sock, 4)
+        self.assertEqual(hello[:4], b"VW\x01\x01")
+        self.assertEqual(hello[20:], u16(11) + b"oracle-node")
+        inc = hello[4:20]
+
+        def request(kind, ident, name, generation, payload=b"", incarnation=inc):
+            return frame(b"VW\x01" + bytes([kind]) + u64(ident) + incarnation +
+                         u64(generation) + u16(len(name)) + name + payload, 4)
+
+        def response(ident, status, generation, payload=b""):
+            return b"VW\x01\x05" + u64(ident) + bytes([status]) + u64(generation) + payload
+
+        sock.sendall(request(3, 1, b"echo", 0))
+        resolved = recv_frame(sock, 4)
+        self.assertEqual(len(resolved), 21)
+        generation = struct.unpack(">Q", resolved[13:21])[0]
+        self.assertGreater(generation, 0)
+        self.assertEqual(resolved, response(1, 0, generation))
+        binary_data = bytes(range(256)) * 256
+        obsolete = bytes([inc[0] ^ 1]) + inc[1:]
+        # No wave delimiters: coalesced independent calls, arbitrary bytes,
+        # maximum payload, stale reference and unregistered endpoint.
+        sock.sendall(request(4, 2, b"echo", generation, binary_data) +
+                     request(4, 3, b"echo", generation, b"stale", obsolete) +
+                     request(3, 4, b"unregistered", 0))
+        actual = {recv_frame(sock, 4) for _ in range(3)}
+        self.assertEqual(actual, {response(2, 0, generation, binary_data),
+                                  response(3, 3, 0), response(4, 2, 0)})
+        # A duplicate request id is a protocol violation, not re-execution.
+        sock.sendall(request(4, 4, b"echo", generation, b"duplicate"))
+        assert_socket_closed(self, sock)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

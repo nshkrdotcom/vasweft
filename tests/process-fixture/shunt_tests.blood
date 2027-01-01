@@ -1,0 +1,329 @@
+namespace process_fixture
+priv fn shunt_case(role: str, scenario: str, authenticated: u64 = 0, registered: u64 = 0, success: bool = false, count: u64 = 1, completed: Option<u64> = .None) needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.Overflow, Error } {
+    let fixture = std.sys.spawn_io(command("shunt-fixture", [role.clone(), scenario.clone()], []), std.sys.SpawnOptions.piped())?
+    defer std.sys.IoChild.abort(move fixture)
+    let rest = std.bytes.Bytes.new()
+    let port = ready(mut fixture, "ready:", mut rest)?
+    let env: Vec<str> = ["SHUNT_COOKIE=fixture-only-cookie", "ERL_EPMD_PORT=$port", "SHUNT_HANDSHAKE_MS=15000", "SHUNT_RECEIVE_MS=15000", "SHUNT_PROBE_MS=15000", "SHUNT_PROBE_MODE=describe", "SHUNT_PROBE_COUNT=$count"]
+    let cmd = if role == "echo" { command("echo", ["echo", "127.0.0.1"], env) } else { command("probe", ["probe", "target", "vasweft_info"], env) }
+    let subject = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    defer std.sys.IoChild.abort(move subject)
+    if finish(mut fixture, mut rest, 0, 6000000000)? != "PASS: $role $scenario\n" { fail .ChildFailed }
+    let expected_code = if success { 0u8 } else { 1u8 }
+    let expected_replies = completed ?? (if success { count } else { 0u64 })
+    let subject_out = std.bytes.Bytes.new()
+    let out = finish(mut subject, mut subject_out, expected_code, 6000000000)?
+    let lines = std.text.split(out, "\n")
+    if std.text.count(out, "listening:") != registered ||
+        std.text.count(out, "peer authenticated") != authenticated ||
+        lines.count(|line| line == "describe: vasweft native 1") != expected_replies {
+        dbg(out); fail .ChildFailed
+    }
+}
+
+@tag("shunt_socket")
+@timeout(ms: 25000)
+test "echo rejected registration" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        shunt_case("echo", "rejected")?
+    }
+}
+
+@tag("shunt_socket")
+@timeout(ms: 25000)
+test "echo bad registration tag" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        shunt_case("echo", "bad-tag")?
+    }
+}
+
+@tag("shunt_socket")
+@timeout(ms: 25000)
+test "echo truncated creation" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        shunt_case("echo", "truncated")?
+    }
+}
+
+@tag("shunt_socket")
+@timeout(ms: 25000)
+test "echo modern creation and registration eof" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        shunt_case("echo", "modern-loss", 1, 1)?
+    }
+}
+
+@tag("shunt_socket")
+@timeout(ms: 25000)
+test "echo legacy creation and unexpected registration data" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        shunt_case("echo", "legacy-data", 1, 1)?
+    }
+}
+
+@tag("shunt_socket")
+@timeout(ms: 25000)
+test "echo bad cookie then reauthenticate" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        shunt_case("echo", "bad-cookie", 1, 1)?
+    }
+}
+
+@tag("shunt_socket")
+@timeout(ms: 25000)
+test "echo routes and preserves nested etf" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        shunt_case("echo", "routing", 1, 1)?
+    }
+}
+
+@tag("shunt_socket")
+@timeout(ms: 25000)
+test "echo etf sibling budget exact reset and over" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        shunt_case("echo", "budget-siblings", 2, 1)?
+    }
+}
+
+@tag("shunt_socket")
+@timeout(ms: 25000)
+test "echo etf budget counts list tail" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        shunt_case("echo", "budget-list", 1, 1)?
+    }
+}
+
+@tag("shunt_socket")
+@timeout(ms: 25000)
+test "echo etf budget counts map keys values and children" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        shunt_case("echo", "budget-map", 1, 1)?
+    }
+}
+
+@tag("shunt_socket")
+@timeout(ms: 25000)
+test "echo opaque binary not dispatch count" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        shunt_case("echo", "opaque-binary", 1, 1)?
+    }
+}
+
+@tag("shunt_socket")
+@timeout(ms: 25000)
+test "echo rejects foreign control pid" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        shunt_case("echo", "foreign-pid", 1, 1)?
+    }
+}
+
+@tag("shunt_socket")
+@timeout(ms: 25000)
+test "echo rejects stale control creation" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        shunt_case("echo", "stale-creation", 1, 1)?
+    }
+}
+
+@tag("shunt_socket")
+@timeout(ms: 25000)
+test "echo rejects mismatched embedded pid" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        shunt_case("echo", "embedded-pid", 1, 1)?
+    }
+}
+
+@tag("shunt_socket")
+@timeout(ms: 25000)
+test "echo rejects trailing term" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        shunt_case("echo", "trailing-term", 1, 1)?
+    }
+}
+
+@tag("shunt_socket")
+@timeout(ms: 25000)
+test "echo rejects truncated term" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        shunt_case("echo", "truncated-term", 1, 1)?
+    }
+}
+
+@tag("shunt_socket")
+@timeout(ms: 25000)
+test "echo rejects unsupported term" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        shunt_case("echo", "unsupported-term", 1, 1)?
+    }
+}
+
+@tag("shunt_socket")
+@timeout(ms: 25000)
+test "probe lookup missing" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        shunt_case("probe", "missing")?
+    }
+}
+
+@tag("shunt_socket")
+@timeout(ms: 25000)
+test "probe lookup bad status" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        shunt_case("probe", "bad-status")?
+    }
+}
+
+@tag("shunt_socket")
+@timeout(ms: 25000)
+test "probe lookup zero port" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        shunt_case("probe", "zero-port")?
+    }
+}
+
+@tag("shunt_socket")
+@timeout(ms: 25000)
+test "probe lookup wrong protocol" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        shunt_case("probe", "protocol")?
+    }
+}
+
+@tag("shunt_socket")
+@timeout(ms: 25000)
+test "probe lookup incompatible version" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        shunt_case("probe", "version")?
+    }
+}
+
+@tag("shunt_socket")
+@timeout(ms: 25000)
+test "probe lookup wrong kind" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        shunt_case("probe", "kind")?
+    }
+}
+
+@tag("shunt_socket")
+@timeout(ms: 25000)
+test "probe lookup high version too low" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        shunt_case("probe", "high-version")?
+    }
+}
+
+@tag("shunt_socket")
+@timeout(ms: 25000)
+test "probe lookup wrong name length" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        shunt_case("probe", "name-length")?
+    }
+}
+
+@tag("shunt_socket")
+@timeout(ms: 25000)
+test "probe lookup truncated name" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        shunt_case("probe", "truncated-name")?
+    }
+}
+
+@tag("shunt_socket")
+@timeout(ms: 25000)
+test "probe lookup wrong name" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        shunt_case("probe", "wrong-name")?
+    }
+}
+
+@tag("shunt_socket")
+@timeout(ms: 25000)
+test "probe lookup truncated extra" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        shunt_case("probe", "truncated-extra")?
+    }
+}
+
+@tag("shunt_socket")
+@timeout(ms: 25000)
+test "probe registration loss during lookup" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        shunt_case("probe", "registration-loss")?
+    }
+}
+
+@tag("shunt_socket")
+@timeout(ms: 25000)
+test "probe wrong challenge identity" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        shunt_case("probe", "wrong-node")?
+    }
+}
+
+@tag("shunt_socket")
+@timeout(ms: 25000)
+test "probe bad ack digest" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        shunt_case("probe", "bad-ack")?
+    }
+}
+
+@tag("shunt_socket")
+@timeout(ms: 25000)
+test "probe lookup authenticate tick and describe" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        shunt_case("probe", "success", 1, 0, true)?
+    }
+}
+
+@tag("shunt_socket")
+@timeout(ms: 25000)
+test "probe correlates all pid fields and ignores control" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        shunt_case("probe", "correlation", 1, 0, true, 3)?
+    }
+}
+
+@tag("shunt_socket")
+@timeout(ms: 25000)
+test "probe registration loss during second exchange" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        shunt_case("probe", "connected-loss", 1, 0, false, 3, .Some(1))?
+    }
+}
+
+@tag("shunt_socket")
+@timeout(ms: 25000)
+test "probe reply trailing" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        shunt_case("probe", "reply-trailing", 1)?
+    }
+}
+
+@tag("shunt_socket")
+@timeout(ms: 25000)
+test "probe reply truncated" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        shunt_case("probe", "reply-truncated", 1)?
+    }
+}
+
+@tag("shunt_socket")
+@timeout(ms: 25000)
+test "probe reply unsupported" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        shunt_case("probe", "reply-unsupported", 1)?
+    }
+}
+
+@tag("shunt_socket")
+@timeout(ms: 25000)
+test "probe reply wrong value" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        shunt_case("probe", "reply-wrong-value", 1)?
+    }
+}
+
+// Independent runtime-demo wire oracle: standard bytes and TCP only, no
+// Vasweft dependency. Values chosen independently of its encoder/decoder.

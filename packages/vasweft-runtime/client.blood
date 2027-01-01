@@ -1,0 +1,254 @@
+namespace vasweft_runtime.client
+
+/// A persistent, bounded request stream. One task owns reads, one owns writes;
+/// independent callers enqueue requests without holding locks across I/O.
+priv linear struct Pending {
+    id: u64,
+    generation: u64,
+    resolve: bool,
+    completion: std.sync.Sink<vasweft_runtime.message.Response>
+}
+priv linear struct State {
+    next: u64 = 1,
+    closed: bool = false,
+    pending: Vec<Pending>
+}
+pub struct Session {
+    priv fd: std.os.Fd,
+    pub remote: vasweft_runtime.message.Identity,
+    priv state: std.sync.Mutex<State>,
+    priv outgoing: std.sync.Channel<Vec<std.bytes.Bytes>>,
+    priv capacity: u64
+}
+
+pub fn connect(address: std.sys.SocketAddr, local: vasweft_runtime.message.Identity, expected: str, budget_ms: i64, capacity: u64 = vasweft_runtime.message.MAX_IN_FLIGHT) -> Session needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, vasweft.Error, std.Malformed, vasweft_runtime.Error, std.tasks.Timeout } {
+    if budget_ms <= 0 || !vasweft_runtime.message.valid_name(expected) || capacity == 0 || capacity > vasweft_runtime.message.MAX_IN_FLIGHT { fail vasweft_runtime.Error.Configuration }
+    let dial = std.os.Timespec { sec: budget_ms / 1000, nsec: (budget_ms % 1000) * 1000000 }
+    let fd = std.sys.Net.connect(address, .Some(dial))?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let remote = with_timeout(std.time.millis(budget_ms)) {
+        let hello = vasweft_runtime.message.hello(local)?
+        vasweft.send_frame(fd, .Long, hello.view_of())?
+        let packet = vasweft.recv_frame_range(fd, .Long, 23, 22 + vasweft_runtime.message.MAX_NAME)?
+        let remote = vasweft_runtime.message.decode_hello(packet.view_of())?
+        if remote.name != expected { fail vasweft_runtime.Error.WrongPeer }
+        remote
+    }
+    Session { fd, remote, state: std.sync.Mutex.new(State { pending: Vec.new<Pending>() }), outgoing: std.sync.Channel.new<Vec<std.bytes.Bytes>>(capacity), capacity }
+}
+
+priv fn unknown(id: u64) -> vasweft_runtime.message.Response {
+    vasweft_runtime.message.Response { id, status: .Unknown, generation: 0, payload: std.bytes.Bytes.new() }
+}
+priv fn finish(move entry: Pending, move response: vasweft_runtime.message.Response) {
+    let Pending { id: _, generation: _, resolve: _, completion } = move entry
+    let _ = completion.try_send(move response)
+    std.sync.Sink.release(move completion)
+}
+/// Close admission and complete every unresolved request. The connection owner
+/// joins the pump before consuming the session; no new work can enter afterward.
+pub fn Session.stop(s: Session) {
+    s.state.with { mut state =>
+        state.closed = true
+        s.outgoing.close()
+        while !state.pending.is_empty_linear() {
+            let entry: Option<Pending> = try state.pending.pop()
+            let .Some(item) = move entry else { break }
+            let id = item.id
+            finish(move item, unknown(id))
+        }
+    }
+}
+pub fn Session.close(move s: Session) needs { std.sys.Net } {
+    s.stop()
+    let Session { fd, remote: _, state, outgoing, capacity: _ } = move s
+    let State { next: _, closed: _, pending } = std.sync.Mutex.into_inner(move state)
+    std.Vec.drain_with(move pending, |move item| { let id = item.id; finish(move item, unknown(id)) })
+    std.sync.Channel.release(move outgoing)
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub struct Operation {
+    pub name: str,
+    pub target: str,
+    pub incarnation: vasweft_runtime.message.Incarnation,
+    pub generation: u64,
+    pub resolve: bool,
+    pub payload: std.bytes.Bytes
+}
+pub fn resolve(s: Session, name: str) -> Operation {
+    Operation { name: name.clone(), target: s.remote.name.clone(), incarnation: s.remote.incarnation, generation: 0, resolve: true, payload: std.bytes.Bytes.new() }
+}
+pub fn call(endpoint: vasweft_runtime.message.Endpoint, move payload: std.bytes.Bytes) -> Operation {
+    Operation { name: endpoint.name.clone(), target: endpoint.node.name.clone(), incarnation: endpoint.node.incarnation, generation: endpoint.generation, resolve: false, payload }
+}
+
+/// Atomically reserve correlation entries and enqueue frames, not network I/O.
+/// A thrown error means this group never entered the outgoing queue.
+priv fn enqueue(s: Session, ops: Vec<Operation>, completions: std.sync.Channel<vasweft_runtime.message.Response>) -> u64 fails { vasweft.Error, vasweft_runtime.Error } {
+    let count = ops.len()
+    if count == 0 || count > s.capacity { fail vasweft_runtime.Error.Configuration }
+    s.state.with { mut state =>
+        if state.closed { fail vasweft_runtime.Error.Closed }
+        if count > s.capacity - state.pending.len_linear() { fail vasweft_runtime.Error.Busy }
+        if count > std.u64.MAX - state.next { fail vasweft_runtime.Error.Configuration }
+        let first = state.next
+        let packets = Vec.new<std.bytes.Bytes>()
+        for i in 0..count {
+            let op = ops[i]
+            if op.target != s.remote.name { fail vasweft_runtime.Error.WrongPeer }
+            packets.push(vasweft_runtime.message.request(first + i, op.resolve, op.name, op.incarnation, op.generation, op.payload.view_of())?)
+        }
+        // The reader must acquire this same lock before resolving a response,
+        // so it cannot see a frame without its pending entry.
+        match s.outgoing.try_send(move packets) {
+            .Ok(_) => {},
+            .Err(.Full { item: _ }) => { fail vasweft_runtime.Error.Busy },
+            .Err(.Closed { item: _ }) => { fail vasweft_runtime.Error.Closed }
+        }
+        for i in 0..count {
+            let op = ops[i]
+            state.pending.push(Pending { id: first + i, generation: op.generation, resolve: op.resolve, completion: completions.sink() })
+        }
+        state.next += count
+        first
+    }
+}
+
+priv fn read_responses(fd: std.os.Fd, shared: std.sync.Mutex<State>) needs { std.sys.Net } fails { std.sys.IoError, vasweft.Error } {
+    while !std.tasks.scope_cancelled() {
+        let packet = vasweft.recv_frame_range(fd, .Long, 21, vasweft_runtime.message.MAX_PACKET)?
+        let response = vasweft_runtime.message.decode_response(packet.view_of())?
+        let entry = shared.with { mut state =>
+            let index = state.pending.find_index(|p| { p.id == response.id })
+            let .Some(i) = index else { fail vasweft.Error.Invalid }
+            let p = state.pending[i]
+            if response.status == .Completed || response.status == .ApplicationError {
+                if p.resolve {
+                    if response.status != .Completed || response.generation == 0 || response.payload.len() != 0 { fail vasweft.Error.Invalid }
+                } else if response.generation != p.generation { fail vasweft.Error.Invalid }
+            }
+            let item: Option<Pending> = try state.pending.swap_remove(i)
+            let .Some(entry) = move item else { fail vasweft.Error.Invalid }
+            move entry
+        }
+        finish(move entry, move response)
+    }
+}
+priv fn write_requests(fd: std.os.Fd, outgoing: std.sync.Channel<Vec<std.bytes.Bytes>>) needs { std.sys.Net } fails { std.sys.IoError, vasweft.Error, std.sync.ChannelClosed } {
+    while !std.tasks.scope_cancelled() {
+        let packets = outgoing.recv()?
+        for packet in packets { vasweft.send_frame(fd, .Long, packet.view_of())? }
+    }
+}
+/// Run exactly once in the owning scope, alongside callers. Failure of either
+/// transport direction cancels the other and resolves pending calls as Unknown.
+pub fn Session.run(s: Session) needs { std.sys.Net, std.tasks.Tasks } {
+    defer s.stop()
+    let _result: Option<()> = try { race { read_responses(s.fd, s.state)?, write_requests(s.fd, s.outgoing)? } }
+}
+
+/// A single independently admitted operation, with a privately owned reply.
+/// Abandoning a ticket is not remote cancellation or evidence of non-execution.
+pub linear struct Ticket {
+    pub id: u64,
+    priv response: std.sync.Channel<vasweft_runtime.message.Response>
+}
+pub fn Session.submit(s: Session, move op: Operation) -> Ticket fails { vasweft.Error, vasweft_runtime.Error } {
+    let response = std.sync.Channel.new<vasweft_runtime.message.Response>(1)
+    errdefer { response.close(); std.sync.Channel.release(move response) }
+    let ops = Vec.new<Operation>()
+    ops.push(move op)
+    let id = enqueue(s, ops, response)?
+    Ticket { id, response }
+}
+pub fn Ticket.wait(move t: Ticket, budget_ns: u64) -> vasweft_runtime.message.Response {
+    let Ticket { id, response } = move t
+    defer { response.close(); std.sync.Channel.release(move response) }
+    match response.recv_timeout(budget_ns) { .Ok(reply) => reply, .Err(_) => unknown(id) }
+}
+pub fn Ticket.abandon(move t: Ticket) {
+    let Ticket { id: _, response } = move t
+    response.close()
+    std.sync.Channel.release(move response)
+}
+
+pub struct BatchResult {
+    pub first: u64,
+    pub responses: Vec<vasweft_runtime.message.Response>,
+    pub interrupted: bool
+}
+/// Results are in arrival order; the ID identifies the originating operation.
+pub fn BatchResult.index(r: BatchResult, operation: u64) -> Option<u64> {
+    if operation > std.u64.MAX - r.first { return .None }
+    for i in 0..r.responses.len() { if r.responses[i].id == r.first + operation { return .Some(i) } }
+    .None
+}
+priv fn collect(completions: std.sync.Channel<vasweft_runtime.message.Response>, count: u64, results: std.sync.Mutex<Vec<vasweft_runtime.message.Response>>, budget_ms: i64) -> Option<()> needs { std.tasks.Tasks } {
+    try {
+        with_timeout(std.time.millis(budget_ms)) {
+            for _ in 0..count {
+                let response = completions.recv()?
+                results.with { mut collected => collected.push(move response) }
+            }
+        }
+    }
+}
+/// Convenience for grouped requests on the same live stream. No wave marker,
+/// barriers or global synchronization are part of the wire protocol.
+pub fn Session.batch(s: Session, ops: Vec<Operation>, budget_ms: i64) -> BatchResult needs { std.tasks.Tasks } fails { vasweft.Error, vasweft_runtime.Error } {
+    if budget_ms <= 0 { fail vasweft_runtime.Error.Configuration }
+    let count = ops.len()
+    let completions = std.sync.Channel.new<vasweft_runtime.message.Response>(s.capacity)
+    defer { completions.close(); std.sync.Channel.release(move completions) }
+    let first = enqueue(s, ops, completions)?
+    let collected = std.sync.Mutex.new(Vec.new<vasweft_runtime.message.Response>())
+    let ok = collect(completions, count, collected, budget_ms)
+    let responses = std.sync.Mutex.into_inner(move collected)
+    let interrupted = ok.is_none()
+    for i in 0..count {
+        let present = false
+        for response in responses {
+            if response.status == .Unknown { interrupted = true }
+            if response.id == first + i { present = true }
+        }
+        if !present { responses.push(unknown(first + i)) }
+    }
+    BatchResult { first, responses, interrupted }
+}
+
+pub fn endpoint(s: Session, name: str, response: vasweft_runtime.message.Response) -> Option<vasweft_runtime.message.Endpoint> {
+    if response.status != .Completed || response.generation == 0 || response.payload.len() != 0 { return .None }
+    let node = vasweft_runtime.message.Identity { name: s.remote.name.clone(), incarnation: s.remote.incarnation }
+    .Some(vasweft_runtime.message.Endpoint { node, name: name.clone(), generation: response.generation })
+}
+
+pub fn Session.invoke(s: Session, endpoint_ref: vasweft_runtime.message.Endpoint, move payload: std.bytes.Bytes, budget_ms: i64) -> vasweft_runtime.Outcome fails { vasweft.Error, vasweft_runtime.Error } {
+    if budget_ms <= 0 || budget_ms.to_u64() > std.u64.MAX / 1000000 { fail vasweft_runtime.Error.Configuration }
+    let ticket = s.submit(call(endpoint_ref, move payload))?
+    let reply = ticket.wait(budget_ms.to_u64() * 1000000)
+    let value = std.bytes.Bytes.new()
+    value.push_bytes(reply.payload.view_of())
+    vasweft_runtime.Outcome { status: reply.status, payload: value }
+}
+
+/// Explicitly addressed named peer. No topology or application policy imposed.
+pub struct Peer { pub name: str, pub address: std.sys.SocketAddr }
+
+/// Resolve then call an exact incarnation. The budget applies to each phase.
+/// Errors thrown before submission are local failures; a missing reply is Unknown.
+pub fn invoke_named(peer: Peer, local: vasweft_runtime.message.Identity, service: str, payload: [u8], budget_ms: i64) -> vasweft_runtime.Outcome needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, vasweft.Error, std.Malformed, vasweft_runtime.Error, std.tasks.Timeout } {
+    let session = connect(peer.address, local, peer.name, budget_ms)?
+    defer Session.close(move session)
+    scope {
+        let pump = fork { session.run() }
+        defer std.tasks.Task.cancel(move pump)
+        if budget_ms <= 0 || budget_ms.to_u64() > std.u64.MAX / 1000000 { fail vasweft_runtime.Error.Configuration }
+        let ticket = session.submit(resolve(session, service))?
+        let response = ticket.wait(budget_ms.to_u64() * 1000000)
+        let .Some(ref) = endpoint(session, service, response) else { return vasweft_runtime.outcome(response.status) }
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_bytes(payload)
+        session.invoke(ref, move bytes, budget_ms)?
+    }
+}

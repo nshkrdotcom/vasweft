@@ -1,0 +1,123 @@
+namespace runtime_node
+
+priv fn host(name: str, address: std.sys.SocketAddr, move peers: Vec<vasweft_runtime.client.Peer>) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { vasweft_runtime.Error, vasweft.endpoint.Error, std.os.Errno, std.sys.IoError } {
+    let n = vasweft_runtime.node(name, 32)?
+    defer vasweft_runtime.Node.close(move n)
+    let _ = n.register("echo")?
+    let _ = n.register("analyze")?
+    let generation = n.register("ledger")?
+    let _ = n.register("wait")?
+    let _ = n.register("relay")?
+    let _ = n.register("job")?
+    let queue = vasweft_runtime.mailbox.open(32)?
+    defer vasweft_runtime.mailbox.close(move queue)
+    let listener = std.sys.Net.listen(address, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let local = vasweft_runtime.message.Identity { name: n.identity.name.clone(), incarnation: n.identity.incarnation }
+    let sink = queue.sink()
+    provide { runtime_node.services.Services(move sink, move local, move peers) } {
+        scope {
+            let worker = fork { runtime_node.services.ledger_worker(queue, generation) }
+            defer std.tasks.Task.cancel(move worker)
+            std.sys.Stdio.write_out("ready:$port\n")?
+            vasweft_runtime.serve(listener, n)
+            queue.close()
+        }
+    }
+}
+
+priv fn status_name(status: vasweft_runtime.message.Status) -> str {
+    match status { .Completed => "ok", .ApplicationError => "application-error", .Rejected => "rejected", .Stale => "stale", .Busy => "busy", .Unknown => "unknown" }
+}
+
+priv fn run_calls(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.os.Errno, vasweft.Error, vasweft_runtime.Error, std.tasks.Timeout } {
+    let local = vasweft_runtime.message.Identity { name: args[1].clone(), incarnation: vasweft_runtime.message.incarnation()? }
+    let address = std.sys.SocketAddr.parse(args[3])?
+    let session = vasweft_runtime.client.connect(address, local, args[2], 5000)?
+    defer vasweft_runtime.client.Session.close(move session)
+    scope {
+        let pump = fork { session.run() }
+        defer std.tasks.Task.cancel(move pump)
+        call_session(session, args)?
+    }
+}
+
+priv fn call_session(session: vasweft_runtime.client.Session, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, vasweft.Error, vasweft_runtime.Error } {
+    if args[0] == "ref" {
+        let ops = Vec.new<vasweft_runtime.client.Operation>()
+        ops.push(vasweft_runtime.client.resolve(session, args[4]))
+        let result = session.batch(ops, 5000)?
+        let .Some(ref) = vasweft_runtime.client.endpoint(session, args[4], result.responses[0]) else { return 3 }
+        std.sys.Stdio.write_out("${ref.node.incarnation.high} ${ref.node.incarnation.low} ${ref.generation}\n")?
+        return 0
+    }
+    if args[0] == "invoke-ref" {
+        let high: Option<u64> = try std.num.parse_u64(args[5])
+        let low: Option<u64> = try std.num.parse_u64(args[6])
+        let generation: Option<u64> = try std.num.parse_u64(args[7])
+        if high.is_none() || low.is_none() || generation.is_none() { return 2 }
+        let node = vasweft_runtime.message.Identity { name: args[2].clone(), incarnation: vasweft_runtime.message.Incarnation { high: high ?? 0, low: low ?? 0 } }
+        let endpoint = vasweft_runtime.message.Endpoint { node, name: args[4].clone(), generation: generation ?? 0 }
+        let calls = Vec.new<vasweft_runtime.client.Operation>()
+        calls.push(vasweft_runtime.client.call(endpoint, runtime_node.services.bytes(args[8])))
+        let result = session.batch(calls, 10000)?
+        let reply = result.responses[0]
+        std.sys.Stdio.write_out("${status_name(reply.status)} ${reply.payload.to_str()?}\n")?
+        return 0
+    }
+    let count = (args.len() - 4) / 2
+    let resolutions = Vec.new<vasweft_runtime.client.Operation>()
+    for i in 0..count { resolutions.push(vasweft_runtime.client.resolve(session, args[4 + 2 * i])) }
+    let resolved = session.batch(resolutions, 5000)?
+    let calls = Vec.new<vasweft_runtime.client.Operation>()
+    for i in 0..count {
+        let .Some(index) = resolved.index(i) else { return 3 }
+        let .Some(endpoint) = vasweft_runtime.client.endpoint(session, args[4 + 2 * i], resolved.responses[index]) else { return 3 }
+        calls.push(vasweft_runtime.client.call(endpoint, runtime_node.services.bytes(args[5 + 2 * i])))
+    }
+    if args[0] == "arrivals" {
+        let result = session.batch(calls, 10000)?
+        for reply in result.responses {
+            std.sys.Stdio.write_out("${reply.id - result.first} ${status_name(reply.status)} ${reply.payload.to_str()?}\n")?
+        }
+        return 0
+    }
+    // Independent callers share the session, each owning its own ticket.
+    // Batch is a convenience, not a synchronization requirement of the wire.
+    let results = std.tasks.for_n_bounded(count, count, |i| {
+        let result: Option<vasweft_runtime.message.Response> = try {
+            let ticket = session.submit(calls[i].clone())?
+            ticket.wait(10000000000)
+        }
+        result
+    })
+    for result in results {
+        let .Some(reply) = result else { return 3 }
+        std.sys.Stdio.write_out("${status_name(reply.status)} ${reply.payload.to_str()?}\n")?
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.os.Errno, vasweft.Error, vasweft_runtime.Error, vasweft.endpoint.Error, std.tasks.Timeout } {
+    let args = std.os.args()
+    if args.len() == 0 { return 2 }
+    let mode = args[0]
+    if mode == "host" {
+        if args.len() < 3 || args.len() > 7 || args.len() % 2 == 0 { return 2 }
+        let peers = Vec.new<vasweft_runtime.client.Peer>()
+        for i in 0..((args.len() - 3) / 2) {
+            let name = args[3 + i * 2]
+            if !vasweft_runtime.message.valid_name(name) { return 2 }
+            peers.push(vasweft_runtime.client.Peer { name: name.clone(), address: std.sys.SocketAddr.parse(args[4 + i * 2])? })
+        }
+        let address = std.sys.SocketAddr.parse(args[2])?
+        provide { std.tasks.PoolTasks } { host(args[1], address, move peers)? }
+        return 0
+    }
+    if mode == "ref" && args.len() != 5 { return 2 }
+    if mode == "invoke-ref" && args.len() != 9 { return 2 }
+    if (mode == "call" || mode == "arrivals") && (args.len() < 6 || args.len() % 2 != 0 || args.len() > 4 + 2 * vasweft_runtime.message.MAX_IN_FLIGHT) { return 2 }
+    if mode != "ref" && mode != "invoke-ref" && mode != "call" && mode != "arrivals" { return 2 }
+    provide { std.tasks.PoolTasks } { run_calls(args)? }
+}

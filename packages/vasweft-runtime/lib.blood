@@ -1,0 +1,167 @@
+namespace vasweft_runtime
+
+/// A policy returns application data or an explicit admission/completion outcome.
+/// The service layer owns execution; the node owns protocol, routing and bounds.
+pub struct Outcome {
+    pub status: vasweft_runtime.message.Status,
+    pub payload: std.bytes.Bytes
+}
+pub fn completed(move payload: std.bytes.Bytes) -> Outcome { Outcome { status: .Completed, payload } }
+pub fn application_error(move payload: std.bytes.Bytes) -> Outcome { Outcome { status: .ApplicationError, payload } }
+pub fn outcome(status: vasweft_runtime.message.Status) -> Outcome { Outcome { status, payload: std.bytes.Bytes.new() } }
+
+pub shareable service Handler {
+    fn handle(name: str, generation: u64, payload: [u8]) -> Outcome;
+}
+
+@derive(Copy)
+pub enum Error { Configuration, WrongPeer, Busy, Closed }
+
+@derive(Copy)
+pub struct Limits {
+    pub connections: u64 = 8,
+    pub executions: u64 = 32,
+    pub per_connection: u64 = 8,
+    pub idle_ms: i64 = 30000,
+    pub work_ms: i64 = 10000
+}
+priv fn valid_limits(limits: Limits) -> bool {
+    limits.connections > 0 && limits.connections <= 64 && limits.executions > 0 && limits.executions <= 1024 &&
+    limits.per_connection > 0 && limits.per_connection <= vasweft_runtime.message.MAX_IN_FLIGHT && limits.idle_ms > 0 && limits.work_ms > 0
+}
+
+/// The owner supplies the lifetime. Registration and retirement are atomic
+/// with respect to admission; already admitted work may finish after retirement.
+pub linear struct Node {
+    pub identity: vasweft_runtime.message.Identity,
+    priv names: std.sync.Mutex<vasweft.endpoint.Registry>,
+    priv permits: std.sync.Semaphore,
+    priv limits: Limits
+}
+pub fn node(name: str, capacity: u64, limits: Limits = Limits {}) -> Node needs { std.sys.Random } fails { Error, vasweft.endpoint.Error, std.os.Errno } {
+    if !vasweft_runtime.message.valid_name(name) || !valid_limits(limits) { fail .Configuration }
+    let identity = vasweft_runtime.message.Identity { name: name.clone(), incarnation: vasweft_runtime.message.incarnation()? }
+    let registry = vasweft.endpoint.registry(capacity)?
+    Node { identity, names: std.sync.Mutex.new(move registry), permits: std.sync.Semaphore.new(limits.executions), limits }
+}
+pub fn Node.register(n: Node, name: str) -> u64 fails { Error, vasweft.endpoint.Error } {
+    if !vasweft_runtime.message.valid_name(name) { fail .Configuration }
+    n.names.with { mut names => names.claim(name)? }
+}
+pub fn Node.resolve(n: Node, name: str) -> Option<vasweft_runtime.message.Endpoint> {
+    let .Some(generation) = n.names.with { mut names => names.resolve(name) } else { return .None }
+    let node = vasweft_runtime.message.Identity { name: n.identity.name.clone(), incarnation: n.identity.incarnation }
+    .Some(vasweft_runtime.message.Endpoint { node, name: name.clone(), generation })
+}
+pub fn Node.retire(n: Node, name: str, generation: u64) -> bool {
+    n.names.with { mut names => names.release(name, generation) }
+}
+pub fn Node.close(move n: Node) {
+    let Node { identity: _, names, permits: _, limits: _ } = move n
+    let _ = std.sync.Mutex.into_inner(move names)
+}
+
+priv fn reply(req: vasweft_runtime.message.Request, identity: vasweft_runtime.message.Identity, names: std.sync.Mutex<vasweft.endpoint.Registry>, permits: std.sync.Semaphore) -> std.bytes.Bytes needs { Handler } fails { vasweft.Error } {
+    let id = req.id
+    if req.incarnation != identity.incarnation { return vasweft_runtime.message.response(id, .Stale, 0, [])? }
+    let found = names.with { mut names => names.resolve(req.name) }
+    if req.resolve {
+        if found is .Some(generation) { return vasweft_runtime.message.response(id, .Completed, generation, [])? }
+        return vasweft_runtime.message.response(id, .Rejected, 0, [])?
+    }
+    if found != .Some(req.generation) { return vasweft_runtime.message.response(id, .Stale, 0, [])? }
+    if !permits.try_acquire_one() { return vasweft_runtime.message.response(id, .Busy, 0, [])? }
+    defer permits.release(1)
+    // Recheck after obtaining execution capacity. The lookup is the admission
+    // fence, not a lock held across application code or network I/O.
+    if (names.with { mut names => names.resolve(req.name) }) != .Some(req.generation) {
+        return vasweft_runtime.message.response(id, .Stale, 0, [])?
+    }
+    let result = Handler.handle(req.name, req.generation, req.payload.view_of())
+    if result.payload.len() > vasweft_runtime.message.MAX_PAYLOAD { return vasweft_runtime.message.response(id, .Unknown, 0, [])? }
+    let generation = if result.status == .Completed || result.status == .ApplicationError { req.generation } else { 0u64 }
+    // Application policy can reject before its own admission (e.g. a full mailbox).
+    if generation == 0 { return vasweft_runtime.message.response(id, result.status, 0, [])? }
+    vasweft_runtime.message.response(id, result.status, generation, result.payload.view_of())?
+}
+
+/// Separate ownership for the reader, application workers, and single writer.
+/// A slow request never prevents admission of later independent frames.
+priv fn read_requests(fd: std.os.Fd, limits: Limits, jobs: std.sync.Channel<vasweft_runtime.message.Request>, replies: std.sync.Channel<std.bytes.Bytes>) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, vasweft.Error, std.Malformed, std.tasks.Timeout, std.sync.ChannelClosed } {
+    let last = 0u64
+    while !std.tasks.scope_cancelled() {
+        let req = with_timeout(std.time.millis(limits.idle_ms)) {
+            let packet = vasweft.recv_frame_range(fd, .Long, 39, vasweft_runtime.message.MAX_PACKET)?
+            vasweft_runtime.message.decode_request(packet.view_of())?
+        }
+        if req.id <= last { fail vasweft.Error.Invalid }
+        last = req.id
+        match jobs.try_send(move req) {
+            .Ok(_) => {},
+            .Err(.Full { item }) => {
+                let packet = vasweft_runtime.message.response(item.id, .Busy, 0, [])?
+                if replies.send(move packet).is_err() { fail std.sync.ChannelClosed {} }
+            },
+            .Err(.Closed { item: _ }) => { fail std.sync.ChannelClosed {} }
+        }
+    }
+}
+priv fn write_responses(fd: std.os.Fd, limits: Limits, replies: std.sync.Channel<std.bytes.Bytes>) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, vasweft.Error, std.tasks.Timeout, std.sync.ChannelClosed } {
+    while !std.tasks.scope_cancelled() {
+        let packet = replies.recv()?
+        with_timeout(std.time.millis(limits.work_ms)) { vasweft.send_frame(fd, .Long, packet.view_of())? }
+    }
+}
+priv fn execute_requests(identity: vasweft_runtime.message.Identity, names: std.sync.Mutex<vasweft.endpoint.Registry>, permits: std.sync.Semaphore, limits: Limits, jobs: std.sync.Channel<vasweft_runtime.message.Request>, replies: std.sync.Channel<std.bytes.Bytes>) needs { std.tasks.Tasks, Handler } {
+    while !std.tasks.scope_cancelled() {
+        let next: Option<vasweft_runtime.message.Request> = try jobs.recv()
+        let .Some(req) = next else { return }
+        let result: Option<std.bytes.Bytes> = try { with_timeout(std.time.millis(limits.work_ms)) { reply(req, identity, names, permits)? } }
+        let packet = result ?? vasweft_runtime.message.response(req.id, .Unknown, 0, []) ?? std.bytes.Bytes.new()
+        if replies.send(move packet).is_err() { return }
+    }
+}
+
+priv fn connection(fd: std.os.Fd, identity: vasweft_runtime.message.Identity, names: std.sync.Mutex<vasweft.endpoint.Registry>, permits: std.sync.Semaphore, limits: Limits) needs { std.sys.Net, std.tasks.Tasks, Handler } fails { std.sys.IoError, vasweft.Error, std.Malformed, std.tasks.Timeout, std.sync.ChannelClosed } {
+    with_timeout(std.time.millis(limits.idle_ms)) {
+        let packet = vasweft.recv_frame_range(fd, .Long, 23, 22 + vasweft_runtime.message.MAX_NAME)?
+        let _ = vasweft_runtime.message.decode_hello(packet.view_of())?
+        let hello = vasweft_runtime.message.hello(identity)?
+        vasweft.send_frame(fd, .Long, hello.view_of())?
+    }
+    let jobs = std.sync.Channel.new<vasweft_runtime.message.Request>(vasweft_runtime.message.MAX_IN_FLIGHT)
+    defer { jobs.close(); std.sync.Channel.release(move jobs) }
+    let replies = std.sync.Channel.new<std.bytes.Bytes>(vasweft_runtime.message.MAX_IN_FLIGHT)
+    defer { replies.close(); std.sync.Channel.release(move replies) }
+    scope {
+        let workers = fork {
+            std.tasks.for_n_unordered(limits.per_connection, limits.per_connection, |_i| { execute_requests(identity, names, permits, limits, jobs, replies) })
+        }
+        defer { jobs.close(); replies.close(); std.tasks.Task.cancel(move workers) }
+        let _ = race { read_requests(fd, limits, jobs, replies)?, write_responses(fd, limits, replies)? }
+    }
+}
+
+priv fn accept_loop(listener: std.os.Fd, identity: vasweft_runtime.message.Identity, names: std.sync.Mutex<vasweft.endpoint.Registry>, permits: std.sync.Semaphore, limits: Limits) needs { std.sys.Net, std.tasks.Tasks, Handler } {
+    while !std.tasks.scope_cancelled() {
+        let accepted: Option<std.os.Fd> = try std.sys.Net.accept(listener)
+        let .Some(fd) = move accepted else { return }
+        defer std.sys.Net.close_quiet(move fd)
+        let result: Option<()> = try connection(fd, identity, names, permits, limits)
+        // Malformed, closed, timed out or interrupted sessions do not take
+        // down the listener or its siblings. Each owner closes its own socket.
+        if result.is_none() { continue }
+    }
+}
+
+/// Accept until the owning scope is cancelled. Blood owns all scheduling.
+/// The caller owns the listener and Node and must keep both until this joins.
+priv fn workers(listener: std.os.Fd, identity: vasweft_runtime.message.Identity, names: std.sync.Mutex<vasweft.endpoint.Registry>, permits: std.sync.Semaphore, limits: Limits) needs { std.sys.Net, std.tasks.Tasks, Handler } {
+    std.tasks.for_n_unordered(limits.connections, limits.connections, |_i| { accept_loop(listener, identity, names, permits, limits) })
+}
+pub fn serve(listener: std.os.Fd, n: Node) needs { std.sys.Net, std.tasks.Tasks, Handler } {
+    workers(listener, n.identity, n.names, n.permits, n.limits)
+}
+pub fn serve_connection(fd: std.os.Fd, n: Node) needs { std.sys.Net, std.tasks.Tasks, Handler } fails { std.sys.IoError, vasweft.Error, std.Malformed, std.tasks.Timeout, std.sync.ChannelClosed } {
+    connection(fd, n.identity, n.names, n.permits, n.limits)?
+}

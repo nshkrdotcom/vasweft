@@ -22,6 +22,7 @@ BLOOD_ABS=$(realpath "$(command -v "$BLOOD")")
 "$BLOOD" build native_fixture.main -o build/native-fixture
 "$BLOOD" build shunt_fixture.main -o build/shunt-fixture
 "$BLOOD" build runtime_demo.main -o build/runtime-demo
+"$BLOOD" build runtime_node.main -o build/runtime-node
 # Independent CLI smoke expectation; the demo itself checks every transition.
 output=$(timeout 15s build/runtime-demo)
 if [[ "$output" != 'restarted counter: 5; sibling: 11' ]]; then

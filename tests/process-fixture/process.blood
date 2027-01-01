@@ -1,0 +1,60 @@
+namespace process_fixture
+
+// Test-only process orchestration. Independent of both production packages
+// and the socket fixture implementations. No new scheduler or wire codec.
+@derive(Copy)
+priv enum Error { BadReadiness, ChildFailed }
+
+priv fn command(binary: str, args: Vec<str>, env: Vec<str>) -> std.sys.Command needs { std.sys.Env } {
+    let dir = std.sys.Env.var("VASWEFT_BIN_DIR") ?? "../../build"
+    let suffix = std.sys.Env.var("VASWEFT_BIN_SUFFIX") ?? ""
+    let cmd = std.sys.command("$dir/$binary$suffix")
+    cmd.args = args.clone()
+    let entries = Vec.new<str>()
+    // Pass through only the runtime worker limit when explicitly configured.
+    if std.sys.Env.var("BLOOD_THREADS") is .Some(threads) { entries.push("BLOOD_THREADS=$threads") }
+    for e in env { entries.push(e.clone()) }
+    cmd.env = .Some(entries)
+    cmd.timeout_ns = 18000000000
+    cmd
+}
+
+priv fn ready(mut child: std.sys.IoChild, prefix: str, mut rest: std.bytes.Bytes) -> u64 fails { std.sys.IoError, std.Malformed, std.Overflow, Error } {
+    // A pipe read can return a partial line or more than one line.
+    // Preserve any following stdout; never assume one write == one read.
+    let bytes = std.bytes.Bytes.new()
+    let deadline = std.perf.now_ns() + 5000000000
+    loop {
+        if bytes.len() > 4096 { fail .BadReadiness }
+        for i in 0..bytes.len() {
+            if bytes.byte(i) == 10 {
+                let line = bytes.to_str_range(0, i)?
+                if !std.text.starts_with(line, prefix) { fail .BadReadiness }
+                let port = std.num.parse_u64(line[prefix.len()..line.len()])?
+                if port == 0 || port > 65535 { fail .BadReadiness }
+                rest.push_bytes(bytes.view_range(i + 1, bytes.len()))
+                return port
+            }
+        }
+        let now = std.perf.now_ns()
+        if now >= deadline { fail .BadReadiness }
+        if child.read_stdout_within(mut bytes, deadline - now)? == 0 { fail .BadReadiness }
+    }
+}
+
+// Wait using the standard library (which drains both pipes), then consume
+// captured stdout. The enclosing defer aborts/reaps on all structured exits.
+priv fn finish(mut child: std.sys.IoChild, mut rest: std.bytes.Bytes, expected: u8, budget_ns: u64) -> str fails { std.sys.IoError, std.Malformed, Error } {
+    let status = child.wait_within(budget_ns)?
+    if status != .Some(.Code { code: expected }) {
+        dbg(status)
+        let err = std.bytes.Bytes.new()
+        // A single bounded diagnostic read; never wait unbounded on failure.
+        let diagnostic: Option<u64> = try child.read_stderr_within(mut err, 100000000)
+        if diagnostic.is_none() { dbg("stderr diagnostic unavailable") }
+        dbg(err.to_str()?)
+        fail .ChildFailed
+    }
+    while child.read_stdout_within(mut rest, 1000000000)? != 0 {}
+    rest.to_str()?
+}
