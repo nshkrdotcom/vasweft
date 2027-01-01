@@ -18,10 +18,7 @@ priv fn run_calls(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Random, std
 
 priv fn call_session(session: vasweft_rpc.client.Session, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, vasweft.Error, vasweft_rpc.Error } {
     if args[0] == "ref" {
-        let ops = Vec.new<vasweft_rpc.client.Operation>()
-        ops.push(vasweft_rpc.client.resolve(session, args[4]))
-        let result = session.batch(ops, 5000)?
-        let .Some(ref) = vasweft_rpc.client.endpoint(session, args[4], result.responses[0]) else { return 3 }
+        let .Ok(ref) = session.resolve_endpoint(args[4], 5000) else { return 3 }
         std.sys.Stdio.write_out("${ref.node.incarnation.high} ${ref.node.incarnation.low} ${ref.generation}\n")?
         return 0
     }
@@ -61,7 +58,11 @@ priv fn call_session(session: vasweft_rpc.client.Session, args: Vec<str>) -> u8 
     let results = std.tasks.for_n_bounded(count, count, |i| {
         let result: Option<vasweft_rpc.message.Response> = try {
             let ticket = session.submit(calls[i].clone())?
-            ticket.wait(10000000000)
+            let id = ticket.id
+            match ticket.wait(10000000000) {
+                .Ok(reply) => reply,
+                .Err(_) => vasweft_rpc.message.Response { id, status: .Unknown, generation: 0, payload: std.bytes.Bytes.new() }
+            }
         }
         result
     })

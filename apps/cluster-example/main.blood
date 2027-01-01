@@ -3,7 +3,7 @@ namespace cluster_example
 /// Discovery is a choice of this composition, not part of invoking a worker.
 priv layer Catalog(n: vasweft_service.Node<worker_projection.Binding>): vasweft_service.Catalog {
     fn snapshot() -> Option<vasweft_identity.endpoint.Snapshot> { .Some(n.catalog()) }
-    fn watch(since: u64, wait_ms: u32) -> vasweft_service.CatalogChange { n.watch(since, wait_ms) }
+    fn watch(since: u64, wait_ms: u32) -> std.Result<vasweft_service.CatalogChange, vasweft_service.Rejection> { n.watch(since, wait_ms) }
 }
 
 priv fn run_ledger(n: vasweft_service.Node<worker_projection.Binding>, ready: std.sync.Channel<bool>, managed: bool) needs { std.tasks.Tasks } {

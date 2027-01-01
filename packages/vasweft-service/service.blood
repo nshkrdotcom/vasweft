@@ -46,16 +46,36 @@ pub shareable service Remote {
 /// None means observation is not offered, never an authoritative empty view.
 pub shareable service Catalog {
     fn snapshot() -> Option<vasweft_identity.endpoint.Snapshot>;
-    fn watch(since: u64, wait_ms: u32) -> CatalogChange;
+    fn watch(since: u64, wait_ms: u32) -> std.Result<CatalogChange, Rejection>;
 }
 pub layer Catalog.Disabled: Catalog {
     fn snapshot() -> Option<vasweft_identity.endpoint.Snapshot> { .None }
-    fn watch(_since: u64, _wait_ms: u32) -> CatalogChange { .Invalid }
+    fn watch(_since: u64, _wait_ms: u32) -> std.Result<CatalogChange, Rejection> { .Err(.Invalid) }
 }
 
-/// Apply a remote caller's execution budget at the projection boundary.
+/// Resolve only an exact, well-formed reference belonging to this projection.
+/// A layer may refuse disclosure; neither transport may silently substitute
+/// its own identity/name for an inconsistent result from that layer.
+pub fn resolve_remote(name: str) -> Option<vasweft_identity.reference.Endpoint> needs { Remote } {
+    if !vasweft_identity.reference.valid_name(name) { return .None }
+    let .Some(endpoint) = Remote.resolve(name) else { return .None }
+    let owner = Remote.identity()
+    if !vasweft_identity.reference.valid_name(owner.name) || endpoint.node != owner || endpoint.name != name || endpoint.generation == 0 { return .None }
+    .Some(endpoint)
+}
+
+/// A too-large completed response is not a pre-admission rejection: the
+/// handler may already have executed. Both byte projections share this rule.
+pub fn bounded_outcome(move result: Outcome) -> Outcome {
+    if result.payload_len() > MAX_PAYLOAD { uncertain(.Oversize) } else { move result }
+}
+
+/// Validate the exact target and byte envelope even for application-defined
+/// Remote implementations which do not use Node. Apply the caller budget.
+/// The layer remains responsible for atomically admitting its exact binding.
 pub fn invoke_remote(endpoint: vasweft_identity.reference.Endpoint, payload: [u8], work_ms: i64) -> Outcome needs { Remote, std.tasks.Tasks } {
-    if work_ms <= 0 || work_ms.to_u64() > std.i64.MAX.to_u64() / 1000000 { return rejected(.Invalid) }
+    if work_ms <= 0 || work_ms.to_u64() > std.i64.MAX.to_u64() / 1000000 || payload.len() > MAX_PAYLOAD || !vasweft_identity.reference.valid_name(endpoint.node.name) || !vasweft_identity.reference.valid_name(endpoint.name) || endpoint.generation == 0 { return rejected(.Invalid) }
+    if endpoint.node != Remote.identity() { return rejected(.Stale) }
     let result: Option<Outcome> = try { with_timeout(std.time.millis(work_ms)) { Remote.invoke(endpoint, payload) } }
-    result ?? uncertain(.Deadline)
+    bounded_outcome(result ?? uncertain(.Deadline))
 }

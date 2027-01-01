@@ -23,28 +23,24 @@ priv fn report(t: vasweft_topology.Topology<std.sys.SocketAddr>, slot: u64, epoc
 /// A successful connection retains its own watch revision. Reconnection must
 /// obtain a full catalog before comparing revisions; a reboot may reset them.
 priv fn watch_session(t: vasweft_topology.Topology<std.sys.SocketAddr>, slot: u64, epoch: u64, session: vasweft_rpc.client.Session, limits: ObserveLimits) -> bool {
-    let .Some(initial) = session.catalog(limits.budget_ms) else {
-        let _ = report(t, slot, epoch, .NoCatalog)
-        return false
+    let initial = match session.catalog(limits.budget_ms) {
+        .Ok(snapshot) => snapshot.clone(),
+        .Err(cause) => { let _ = report(t, slot, epoch, catalog_failure(cause)); return false }
     }
     if !report(t, slot, epoch, .Observed(vasweft_topology.Catalog { owner: session.peer_identity(), snapshot: initial.clone() })) { return false }
     let revision = initial.revision
     while !std.tasks.scope_cancelled() {
         let .Some(probe) = t.issue(slot, epoch) else { return true }
         match session.watch(revision, limits.watch_ms, limits.budget_ms) {
-            .Changed(snapshot) => {
+            .Ok(.Changed(snapshot)) => {
                 revision = snapshot.revision
                 t.apply(probe, .Observed(vasweft_topology.Catalog { owner: session.peer_identity(), snapshot }))
             },
-            .Unchanged(_) => {},
-            .Busy => {
-                // Watch saturation is not application admission failure.
-                // Yield this connection to another observer before retrying.
-                t.apply(probe, .NoCatalog)
-                return true
-            },
-            .Invalid => {
-                t.apply(probe, .NoCatalog)
+            .Ok(.Unchanged(_)) => {},
+            .Err(cause) => {
+                // Watch saturation is not application admission failure;
+                // neither an absent reply nor a refusal is a fresh catalog.
+                t.apply(probe, catalog_failure(cause))
                 return true
             }
         }

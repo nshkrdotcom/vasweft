@@ -22,15 +22,21 @@ priv fn connect_peer(peer: vasweft_topology.Peer<std.sys.SocketAddr>, local: vas
     }
     .Ok(move session)
 }
+/// A refused or busy catalog is not an empty catalog. A failed stream or
+/// unreadable reply supplies no reachability evidence for a current catalog.
+priv fn catalog_failure(cause: vasweft_service.Rejection) -> vasweft_topology.Health {
+    match cause { .Unavailable | .Closed | .Stale => .Unreachable, _ => .NoCatalog }
+}
 pub fn observe(peer: vasweft_topology.Peer<std.sys.SocketAddr>, local: vasweft_identity.reference.Identity, budget_ms: i64) -> vasweft_topology.Observation<std.sys.SocketAddr> needs { std.sys.Net, std.tasks.Tasks } {
     let session = match move connect_peer(peer, local, budget_ms) {
         .Ok(s) => move s,
         .Err(health) => { return vasweft_topology.Observation<std.sys.SocketAddr> { peer: peer.clone(), health } }
     }
     let health: vasweft_topology.Health = vasweft_rpc.client.Connection.with_running(move session) { session =>
-        if session.catalog(budget_ms) is .Some(snapshot) {
-            .Observed(vasweft_topology.Catalog { owner: session.peer_identity(), snapshot })
-        } else { .NoCatalog }
+        match session.catalog(budget_ms) {
+            .Ok(snapshot) => .Observed(vasweft_topology.Catalog { owner: session.peer_identity(), snapshot }),
+            .Err(cause) => catalog_failure(cause)
+        }
     }
     vasweft_topology.Observation<std.sys.SocketAddr> { peer: peer.clone(), health }
 }

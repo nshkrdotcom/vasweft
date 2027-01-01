@@ -41,20 +41,20 @@ test "revision watches distinguish unchanged empty and changed catalogs" {
         std.sim.Env.seed(73)
         let n = node<Direct>(test_identity("watch"), 2)?
         defer Node.close(move n)
-        assert n.watch(0, 1) is .Unchanged(0)
-        assert n.watch(1, 1) is .Invalid
-        assert n.watch(0, 0) is .Invalid
+        assert n.watch(0, 1) is .Ok(.Unchanged(0))
+        assert n.watch(1, 1) is .Err(.Invalid)
+        assert n.watch(0, 0) is .Err(.Invalid)
         let _registered = {
             let lease = n.register("worker", Direct {})?
             defer EndpointLease.retire(move lease)
             let changed = n.watch(0, 1)
-            assert changed is .Changed(_)
-            if changed is .Changed(s) { assert s.revision == 1 && s.entries.len() == 1 }
+            assert changed is .Ok(.Changed(_))
+            if changed is .Ok(.Changed(s)) { assert s.revision == 1 && s.entries.len() == 1 }
         }
         let empty = n.watch(1, 1)
-        assert empty is .Changed(_)
-        if empty is .Changed(s) { assert s.revision == 2 && s.entries.is_empty() }
-        assert n.watch(2, 1) is .Unchanged(2)
+        assert empty is .Ok(.Changed(_))
+        if empty is .Ok(.Changed(s)) { assert s.revision == 2 && s.entries.is_empty() }
+        assert n.watch(2, 1) is .Ok(.Unchanged(2))
     }
 }
 
@@ -171,7 +171,7 @@ priv fn cancelled_admission() -> bool needs { std.tasks.Tasks } fails { Error, v
     // retained resource and permit must be gone; the sibling is still live.
     result && released.recv_timeout(2000000000) is .Ok("cancelled") &&
         n.admit(old, marker) is .Err(.Stale) && n.admit(second, marker) is .Ok("sibling") &&
-        n.watch(0, 1) is .Invalid
+        n.watch(0, 1) is .Err(.Invalid)
 }
 
 @tag("runtime_contract")
@@ -205,4 +205,50 @@ test "caller-selected owner identity fences identical names and generations" {
     assert next.admit(a, |_binding| 7u64) is .Err(.Stale)
     assert first.admit(b, |_binding| 7u64) is .Err(.Stale)
     assert next.admit(b, |_binding| 7u64) is .Ok(7u64)
+}
+
+// A plain application layer, without Node, demonstrates that projection
+// invariants are enforced even for independently supplied implementations.
+priv layer BoundaryProbe(owner: vasweft_identity.reference.Identity): Remote {
+    fn identity() -> vasweft_identity.reference.Identity { owner.clone() }
+    fn resolve(name: str) -> Option<vasweft_identity.reference.Endpoint> {
+        let node = owner.clone()
+        if name == "foreign" { node.incarnation.low += 1 }
+        let resolved = if name == "alias" { "other" } else { name.clone() }
+        let generation = if name == "zero" { 0u64 } else { 1u64 }
+        .Some(vasweft_identity.reference.Endpoint { node, name: resolved, generation })
+    }
+    fn invoke(_endpoint: vasweft_identity.reference.Endpoint, payload: [u8]) -> Outcome {
+        let result = std.bytes.Bytes.new()
+        if payload == [1u8] { result.resize(MAX_PAYLOAD + 1, 0u8); return completed(move result) }
+        if payload == [2u8] { result.resize(MAX_PAYLOAD + 1, 0u8); return application_error(move result) }
+        if payload == [3u8] { result.resize(MAX_PAYLOAD, 0u8); return completed(move result) }
+        result.push_bytes(payload)
+        completed(move result)
+    }
+}
+
+test "independent remote layers share exact reference and byte bounds" {
+    let owner = test_identity("projection")
+    provide { BoundaryProbe(owner), std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, std.tasks.Tasks.Deterministic } {
+        std.sim.Env.seed(76)
+        assert resolve_remote("alias").is_none()
+        assert resolve_remote("foreign").is_none()
+        assert resolve_remote("zero").is_none()
+        assert resolve_remote("").is_none()
+        let .Some(ref) = resolve_remote("work") else { assert false; return }
+        let foreign = vasweft_identity.reference.Endpoint { node: test_identity("projection", 2), name: "work", generation: 1 }
+        let invalid = vasweft_identity.reference.Endpoint { node: owner.clone(), name: "work", generation: 0 }
+        assert invoke_remote(foreign, [], 1000) is .RejectedBeforeAdmission { cause: .Stale }
+        assert invoke_remote(invalid, [], 1000) is .RejectedBeforeAdmission { cause: .Invalid }
+        assert invoke_remote(ref, [], 0) is .RejectedBeforeAdmission { cause: .Invalid }
+        let large = std.bytes.Bytes.new()
+        large.resize(MAX_PAYLOAD + 1, 0u8)
+        assert invoke_remote(ref, large.view_of(), 1000) is .RejectedBeforeAdmission { cause: .Invalid }
+        assert invoke_remote(ref, [1u8], 1000) is .Uncertain { cause: .Oversize }
+        assert invoke_remote(ref, [2u8], 1000) is .Uncertain { cause: .Oversize }
+        let bounded = invoke_remote(ref, [3u8], 1000)
+        assert bounded is .Confirmed { .. } && bounded.payload_len() == MAX_PAYLOAD
+        assert invoke_remote(ref, [4u8], 1000).payload().view_of() == [4u8]
+    }
 }

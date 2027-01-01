@@ -4,8 +4,20 @@ namespace vasweft_rpc.client
 // actual loopback connection. Gates establish overlap, not relative sleeps.
 priv layer Gated(n: vasweft_service.Node<vasweft_service.Direct>, entered: std.sync.Channel<u8>, first: std.sync.Channel<bool>, second: std.sync.Channel<bool>): vasweft_service.Remote {
     fn identity() -> vasweft_identity.reference.Identity { n.identity() }
-    fn resolve(name: str) -> Option<vasweft_identity.reference.Endpoint> { n.resolve(name) }
+    fn resolve(name: str) -> Option<vasweft_identity.reference.Endpoint> {
+        // This deliberately inconsistent custom resolution must not be
+        // normalized into a reference for the requested name on native TCP.
+        if name == "alias" { return n.resolve("work") }
+        n.resolve(name)
+    }
     fn invoke(endpoint: vasweft_identity.reference.Endpoint, payload: [u8]) -> vasweft_service.Outcome {
+        // Deliberately bypass Node.invoke to test the shared byte boundary.
+        if payload == [8u8] {
+            let data = std.bytes.Bytes.new()
+            data.resize(vasweft_service.MAX_PAYLOAD + 1, 0u8)
+            return vasweft_service.completed(move data)
+        }
+        if payload == [9u8] { return vasweft_service.uncertain(.Interrupted) }
         n.invoke(endpoint, payload, { _binding, _name, _generation, data =>
             if data == [1u8] || data == [2u8] {
                 let which = data[0]
@@ -25,7 +37,7 @@ priv fn one_byte(ref: vasweft_identity.reference.Endpoint, byte: u8) -> Operatio
     call(ref, move data)
 }
 priv fn wait_reply(move ticket: Ticket, byte: u8) -> bool {
-    let response = ticket.wait(2000000000)
+    let .Ok(response) = ticket.wait(2000000000) else { return false }
     response.status == .Completed && response.payload.view_of() == [byte]
 }
 priv fn is_busy(s: Session, ref: vasweft_identity.reference.Endpoint) -> bool {
@@ -37,8 +49,17 @@ priv fn is_busy(s: Session, ref: vasweft_identity.reference.Endpoint) -> bool {
     false
 }
 priv fn exercise(s: Session, entered: std.sync.Channel<u8>, first: std.sync.Channel<bool>, second: std.sync.Channel<bool>) -> bool needs { std.tasks.Tasks } fails { vasweft.Error, vasweft_rpc.Error } {
-    let resolved = s.submit(resolve(s, "work"))?.wait(2000000000)
-    let .Some(ref) = endpoint(s, "work", resolved) else { return false }
+    let .Ok(ref) = s.resolve_endpoint("work", 2000) else { return false }
+    if !(s.resolve_endpoint("missing", 2000) is .Err(.RemoteRejected)) { return false }
+    if !(s.resolve_endpoint("", 2000) is .Err(.Invalid)) { return false }
+    if !(s.resolve_endpoint("alias", 2000) is .Err(.RemoteRejected)) { return false }
+    if !(s.catalog(2000) is .Err(.RemoteRejected)) { return false }
+    if !(s.watch(0, 1, 2000) is .Err(.RemoteRejected)) { return false }
+    if !(s.watch(0, 0, 2000) is .Err(.Invalid)) { return false }
+    if !(s.invoke_named("missing", [3u8], 2000) is .RejectedBeforeAdmission { cause: .RemoteRejected }) { return false }
+    if !(s.invoke_named("work", [8u8], 2000) is .Uncertain { cause: .Remote }) { return false }
+    if !(s.invoke_named("work", [9u8], 2000) is .Uncertain { cause: .Remote }) { return false }
+    if !(s.invoke_named("work", [3u8], 2000) is .Confirmed { payload: _ }) { return false }
     let a = s.submit(one_byte(ref, 1))?
     if !(entered.recv_timeout(2000000000) is .Ok(1u8)) { a.abandon(); return false }
     let id = a.id
@@ -52,7 +73,7 @@ priv fn exercise(s: Session, entered: std.sync.Channel<u8>, first: std.sync.Chan
     let b = s.submit(one_byte(ref, 2))?
     defer { let _ = second.try_send(true) }
     let started = entered.recv_timeout(2000000000) is .Ok(2u8)
-    let full = is_busy(s, ref)
+    let full = is_busy(s, ref) && s.catalog(2000) is .Err(.Busy) && s.resolve_endpoint("work", 2000) is .Err(.Busy)
     let _ = first.try_send(true)
     // Observe correlation retirement, not an assumed reply order. There is no
     // caller left to await this reply, so inspect the client's private state.
@@ -65,7 +86,21 @@ priv fn exercise(s: Session, entered: std.sync.Channel<u8>, first: std.sync.Chan
     let other = wait_reply(move b, 2)
     let after = s.submit(one_byte(ref, 5))?
     let alive = wait_reply(move after, 5)
-    started && full && cleared.is_some() && other && alive
+    if !(started && full && cleared.is_some() && other && alive) { return false }
+    // Deadline after admission is distinct from a received Unknown. It must
+    // retain correlation capacity until the already-running call replies.
+    let timed = s.submit(one_byte(ref, 2))?
+    if !(entered.recv_timeout(2000000000) is .Ok(2u8)) { timed.abandon(); return false }
+    let timed_id = timed.id
+    let deadline = timed.wait(0) is .Err(.Deadline)
+    let retained = s.state.with { mut state => state.pending.find_index(|p| p.id == timed_id).is_some() }
+    let _ = second.try_send(true)
+    let reclaimed: Option<()> = try { with_timeout(std.time.millis(2000)) {
+        while (s.state.with { mut state => state.pending.find_index(|p| p.id == timed_id).is_some() }) {
+            std.tasks.sleep(std.time.millis(1))?
+        }
+    } }
+    deadline && retained && reclaimed.is_some()
 }
 
 // Transfer only the independently owned completion, not the session. It
@@ -77,7 +112,7 @@ priv fn pending_at_exit(s: Session, ref: vasweft_identity.reference.Endpoint, en
     .Some(move ticket)
 }
 
-priv fn native_overlap() -> bool needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, std.Malformed, vasweft.Error, vasweft_service.Error, vasweft_rpc.Error, vasweft_identity.endpoint.Error, std.tasks.Timeout } {
+priv fn native_overlap() -> bool needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, vasweft.Error, vasweft_service.Error, vasweft_rpc.Error, vasweft_identity.endpoint.Error, std.tasks.Timeout } {
     let entered = std.sync.Channel.new<u8>(2)
     defer { entered.close(); std.sync.Channel.release(move entered) }
     let first = std.sync.Channel.new<bool>(1)
@@ -126,7 +161,7 @@ priv fn run_overlap(n: vasweft_service.Node<vasweft_service.Direct>, entered: st
             // The admitted caller outlives the connection owner only as an
             // independent completion. Shutdown must deliver uncertainty.
             let response = ticket.wait(2000000000)
-            response.status == .Unknown && stopped.recv_timeout(2000000000) is .Ok(true)
+            response is .Err(.Interrupted) && stopped.recv_timeout(2000000000) is .Ok(true)
         }
     }
 }

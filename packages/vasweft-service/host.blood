@@ -156,7 +156,7 @@ pub fn Node.admit<B: ?Discard + std.Portable + std.Storable + Binding, T: ?Disca
 pub fn Node.invoke<B: ?Discard + std.Portable + std.Storable + Binding>(n: Node<B>, endpoint: vasweft_identity.reference.Endpoint, payload: [u8], handle: (B, str, u64, [u8]) -> Outcome from { handle }) -> Outcome {
     if payload.len() > MAX_PAYLOAD { return rejected(.Invalid) }
     match move n.admit(endpoint, |binding| { handle(binding, endpoint.name, endpoint.generation, payload) }) {
-        .Ok(result) => if result.payload_len() > MAX_PAYLOAD { uncertain(.Oversize) } else { move result },
+        .Ok(result) => bounded_outcome(move result),
         .Err(cause) => rejected(cause)
     }
 }
@@ -164,22 +164,23 @@ pub fn Node.invoke<B: ?Discard + std.Portable + std.Storable + Binding>(n: Node<
 pub fn Node.catalog<B: ?Discard + std.Portable + std.Storable + Binding>(n: Node<B>) -> vasweft_identity.endpoint.Snapshot {
     n.names.with_mutex { mut state => state.registry.snapshot() }
 }
-pub enum CatalogChange { Changed(vasweft_identity.endpoint.Snapshot), Unchanged(u64), Busy, Invalid }
+pub enum CatalogChange { Changed(vasweft_identity.endpoint.Snapshot), Unchanged(u64) }
 /// No polling: share the current revision flag atomically with the snapshot.
 /// A mutation rotates the flag under the lock and signals the old flag outside it.
-pub fn Node.watch<B: ?Discard + std.Portable + std.Storable + Binding>(n: Node<B>, since: u64, wait_ms: u32) -> CatalogChange {
-    if n.limits.watchers == 0 || wait_ms == 0 || wait_ms > n.limits.watch_ms { return .Invalid }
-    if !n.watchers.try_acquire_one() { return .Busy }
+pub fn Node.watch<B: ?Discard + std.Portable + std.Storable + Binding>(n: Node<B>, since: u64, wait_ms: u32) -> std.Result<CatalogChange, Rejection> {
+    if n.limits.watchers == 0 || wait_ms == 0 || wait_ms > n.limits.watch_ms { return .Err(.Invalid) }
+    if !n.watchers.try_acquire_one() { return .Err(.Busy) }
     defer n.watchers.release(1)
     let (snapshot, changed) = n.names.with_mutex { mut state =>
         let flag: Option<std.sync.Shared<std.sync.WaitFlag>> = if state.changed is .Some(f) { .Some(f.share()) } else { .None }
         (state.registry.snapshot(), flag)
     }
-    let .Some(flag) = move changed else { return .Invalid }
+    let .Some(flag) = move changed else { return .Err(.Invalid) }
     defer std.sync.Shared.release_with(move flag, std.sync.WaitFlag.close)
-    if snapshot.revision < since { return .Invalid }
-    if snapshot.revision > since { return .Changed(snapshot) }
+    if snapshot.revision < since { return .Err(.Invalid) }
+    if snapshot.revision > since { return .Ok(.Changed(snapshot)) }
     let _ = flag.with(|f| f.wait_cancel(.Some(wait_ms.to_u64() * 1000000)))
+    if std.tasks.scope_cancelled() { return .Err(.Unavailable) }
     let current = n.catalog()
-    if current.revision == since { .Unchanged(since) } else { .Changed(current) }
+    .Ok(if current.revision == since { CatalogChange.Unchanged(since) } else { .Changed(current) })
 }

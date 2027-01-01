@@ -28,16 +28,16 @@ priv fn respond(req: vasweft_rpc.message.Request, limits: Limits) -> std.bytes.B
         if wait_ms.to_i64() >= limits.idle_ms { return vasweft_rpc.message.response(id, .Rejected, 0, [])? }
         let change = vasweft_service.Catalog.watch(since_revision, wait_ms)
         match change {
-            .Changed(snapshot) => {
+            .Ok(.Changed(snapshot)) => {
                 let data = vasweft_rpc.message.encode_catalog(snapshot)?
                 return vasweft_rpc.message.response(id, .Completed, 0, data.view_of())?
             },
-            .Unchanged(revision) => {
+            .Ok(.Unchanged(revision)) => {
                 let data = vasweft_rpc.message.unchanged(revision)
                 return vasweft_rpc.message.response(id, .Completed, 0, data.view_of())?
             },
-            .Busy => { return vasweft_rpc.message.response(id, .Busy, 0, [])? },
-            .Invalid => { return vasweft_rpc.message.response(id, .Rejected, 0, [])? }
+            .Err(.Busy) => { return vasweft_rpc.message.response(id, .Busy, 0, [])? },
+            .Err(_) => { return vasweft_rpc.message.response(id, .Rejected, 0, [])? }
         }
     }
     if req.kind is .Catalog {
@@ -46,7 +46,7 @@ priv fn respond(req: vasweft_rpc.message.Request, limits: Limits) -> std.bytes.B
         return vasweft_rpc.message.response(id, .Completed, 0, data.view_of())?
     }
     if req.kind is .Resolve {
-        let found = vasweft_service.Remote.resolve(req.name)
+        let found = vasweft_service.resolve_remote(req.name)
         if found is .Some(ref) { return vasweft_rpc.message.response(id, .Completed, ref.generation, [])? }
         return vasweft_rpc.message.response(id, .Rejected, 0, [])?
     }

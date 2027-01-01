@@ -220,18 +220,30 @@ it does not select an execution engine. `Catalog` is a separate effect selected
 by native RPC listeners. `Catalog.Disabled` explicitly rejects observation;
 `Node` with zero watchers allocates no revision notification flags. Shunt
 requires only `Remote`. `Node.invoke` is the optional byte
-projection built on typed admission; `invoke_remote` applies the caller's work
-deadline. Remote projections
-encode outcomes; typed local computation never constructs one.
+projection built on typed admission. Both native TCP and Shunt use
+`resolve_remote` and `invoke_remote` to validate the requested name, exact
+owner, nonzero generation, request length and response length, including
+custom `Remote` layers that do not use `Node`. A completed oversized response
+is uncertain, not rejected before admission. The layer still owns atomic
+binding admission; the shared boundary applies the caller's work deadline.
+Remote projections encode outcomes; typed local computation never constructs one.
 
 Native protocol v1 uses a four-byte bounded length frame, `VW` version 1,
 128-bit process incarnations and 1--128 byte ASCII names. Requests have strictly
 increasing nonzero connection-local IDs and calls target exact generations.
 Payloads are at most 64 KiB. When enabled, catalog revisions and separate
 bounded watches identify registration changes. Disabled observation is a
-rejection, not an empty catalog. Session clients own pending tickets; `wait` or
-`abandon` consumes each one. Abandoning a ticket does not cancel remote work
-or free its correlation slot until the reply arrives or the session closes.
+rejection, not an empty catalog. `Session.catalog`, `Session.watch` and
+`Session.resolve_endpoint` return typed results: an unavailable reply is not
+remote rejection or saturation. The TCP observation adapter withdraws routes
+on an unavailable stream or reply rather than reporting catalog refusal.
+Session clients own pending tickets; `wait` or `abandon` consumes each one.
+`Ticket.wait` returns a received wire response or local uncertainty
+(`Deadline` or `Interrupted`); `Session.invoke` preserves these separately
+from a received `Unknown` (`Remote`). Raw batch output still synthesizes
+`Unknown` for noncompletion. Abandoning or timing out a ticket does not cancel
+remote work or free its correlation slot until the reply arrives or the
+session closes.
 Arrival order is not operation order. The client validates millisecond budgets
 before converting to signed nanoseconds. Default
 limits: 16 connection owners, 8 workers per connection, 32 global execution
@@ -245,8 +257,16 @@ returning. The callback borrows the sealed `Session`; `peer_identity()` returns
 a value copy. Pump start, stop and session disposal are private. An unused
 connection can be consumed by `Connection.close`. The callback must consume or
 transfer its independently owned tickets and return failures as values. A
-pending transferred ticket resolves to Unknown when the connection ends, unless
-a reply has already arrived. Both native RPC and
+pending transferred ticket returns `Err(.Interrupted)` when the connection
+ends, unless a reply has already arrived. Use `Session.resolve_endpoint` to
+retain an exact reference, `Session.invoke` for that reference, or
+`Session.invoke_named` to resolve once and call within the same live scope.
+The one-connection `invoke_named` convenience delegates to the same contract.
+Resolution failure is before application admission; native v1's generic
+negative response does not distinguish absence from refused disclosure.
+Each phase has its own budget. No implicit rediscovery or replay.
+
+Both native RPC and
 Shunt serialize only the blocking accept on each listener; accepted connections
 retain concurrent independent owners.
 

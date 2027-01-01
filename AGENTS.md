@@ -32,7 +32,7 @@ standard source and dependency implementations before writing abstractions.
 Keep application work and network I/O outside registry locks. Retain exact
 bindings under synchronization, release owned handles, bound admissions and
 join task scopes. Cancellation releases admitted ownership, but is not rollback.
-Abandoned tickets retain correlation until reply or session closure. A linear handshaken Connection is consumed into one scoped Session pump or closed unused; never expose competing public pump starts. Select
+Abandoned or timed-out tickets retain correlation until reply or session closure. Ticket.wait separates local deadline/interruption from a received wire response; raw batch remains a wire-status convenience. Both projections enforce exact reference and byte bounds even for custom Remote layers. Read-only control results distinguish refusal/saturation from unavailable observations. A linear handshaken Connection is consumed into one scoped Session pump or closed unused; never expose competing public pump starts. Select
 replacement policy independently; explicit cancellation does not restart.
 Separate pre-admission rejection, completion and uncertainty;
 never retry potentially completed mutations automatically. No promise of native

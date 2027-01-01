@@ -40,3 +40,16 @@ source. Local Git qualification uses an isolated bare repository with
 `BLOOD_PKG_ALLOW_LOCAL=1` confined to that test. Do not enable this for remote
 package consumption. No production authentication or encrypted transport is
 implied. Use controlled loopback endpoints.
+
+A Blood caller with a running session can use the same public contracts without
+constructing wire operations or managing correlation tickets:
+
+```blood
+let resolved = session.resolve_endpoint("analyze", 2000)
+let result = session.invoke_named("analyze", [97u8, 98, 99], 2000)
+```
+
+`resolve_endpoint` returns a typed rejection or exact reference for subsequent
+`Session.invoke`; `invoke_named` resolves once then invokes. The two phase
+budgets are independent. A received remote uncertain response is distinct from
+a local timeout or connection interruption. None authorizes automatic replay.

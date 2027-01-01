@@ -45,7 +45,7 @@ pub layer Projection: shunt.dist.RegisteredHandler needs { vasweft_service.Remot
             if c.pos != payload.len() { fail shunt.Error.Malformed }
             let text: Option<str> = try std.text.from_utf8_slice(name)
             let .Some(service) = text else { return .Some(result(tag, "rejected", [])?) }
-            let .Some(ref) = vasweft_service.Remote.resolve(service) else { return .Some(result(tag, "rejected", [])?) }
+            let .Some(ref) = vasweft_service.resolve_remote(service) else { return .Some(result(tag, "rejected", [])?) }
             let encoded = vasweft_identity.reference.encode_endpoint(ref) ?? { fail shunt.Error.Malformed }
             return .Some(result(tag, "resolved", encoded.view_of())?)
         }
