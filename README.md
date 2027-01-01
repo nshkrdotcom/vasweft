@@ -286,10 +286,17 @@ without catalog or journal changes. It is last confirmation, not membership
 or a wall-clock timestamp; retargeting clears it and unreachability retains it.
 Session clients own pending tickets; `wait` or `abandon` consumes each one.
 `Ticket.wait` returns a received wire response, local `NotSent(Deadline)`
-when the sole writer proves the queued frame expired before transmission, or
-local `Uncertain(Deadline/Interrupted)`. `Session.invoke` preserves these
+when the sole writer proves the queued frame expired before transmission,
+`NotSent(Closed)` when retirement wins before write start, or local
+`Uncertain(Deadline/Interrupted)`. `Session.invoke` preserves these
 separately from a received `Unknown` (`Remote`). Raw batch output synthesizes
-`Deadline` only on proved nontransmission and `Unknown` for unresolved work.
+`Deadline` for proved unsent expiry, `Rejected` for proved unsent retirement,
+and `Unknown` for unresolved work. The sole writer marks each pending ID
+started under the admission lock before its first possible write. A reply
+to an unstarted reservation is a protocol violation, even with the correct
+ID and generation. Started does not prove any bytes actually left the
+host: interruption after that boundary is conservatively uncertain. This
+is a correlation fence, not authentication.
 A caller may time out before proof of nontransmission and must then treat the
 result as uncertain. Abandoning or timing out a ticket does not cancel remote
 work or free its slot until reply, writer-proven nontransmission or retirement. Observed native cancellation before enqueue rejects with
@@ -338,14 +345,15 @@ Topology and both exchange modes use this boundary. For multiplexing consume it 
 `vasweft_rpc.client.Connection.with_running(move connection) { running => ... }`,
 which transfers the linear socket to a single pump. Reader, writer and
 oldest-in-flight monitor share its scope; retirement closes admission, completes
-unresolved tickets as interruption, discards unsent frames and joins pump tasks
+started unresolved tickets as interruption, rejects unstarted reservations
+as locally not sent, discards queued frames and joins pump tasks
 before the owner closes the socket, even if the borrowing callback continues.
 The enclosing scope joins the pump before disposing session state. The callback borrows the sealed `Session`; `peer_identity()` returns
 a value copy. Pump start, stop and session disposal are private. An unused
 connection can be consumed by `Connection.close`. The callback must consume or
 transfer its independently owned tickets and return failures as values. A
-pending transferred ticket returns `Err(.Uncertain(.Interrupted))` when the connection
-ends, unless a reply has already arrived. Use `Session.resolve_endpoint` to
+pending transferred ticket returns uncertainty after possible write start,
+`NotSent(Closed)` before write start, or a previously received completion. Use `Session.resolve_endpoint` to
 retain an exact reference, `Session.invoke` for that reference, or
 `Session.invoke_named` to resolve once and call within the same live scope.
 For one-shot work, `Connection.call_named` consumes the owned connection and

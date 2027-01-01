@@ -1430,6 +1430,53 @@ class RuntimeEnvelope(unittest.TestCase):
             sibling.sendall(self.runtime_request(incarnation, 4, 2, b"echo", generation, b"alive"))
             self.assertEqual(recv_frame(sibling, 4), b"VW\x02\x05" + u64(2) + b"\x00" + u64(generation) + b"alive")
 
+    def test_watch_lane_saturation_preserves_short_controls_and_calls(self):
+        _, port = self.runtime_host("cluster-example", "host-services", "watch-pressure", "127.0.0.1:0", "echo")
+        with connect(port) as sock, connect(port) as sibling:
+            inc = self.runtime_hello(sock, b"watch-pressure")
+            gen = self.runtime_resolve(sock, inc, 1, b"echo")
+            sock.sendall(self.runtime_request(inc, 7, 2, b"catalog"))
+            catalog = recv_frame(sock, 4)
+            self.assertEqual(catalog[:25], b"VW\x02\x05" + u64(2) + b"\x00" + u64(0) + b"VW\x02\x08")
+            revision = int.from_bytes(catalog[25:33], "big")
+            # A single active watch and one queued watch are the only long
+            # control slots. Six equal-revision watches cannot all enter.
+            watch = u64(revision) + struct.pack(">I", 4000)
+            sock.sendall(b"".join(self.runtime_request(inc, 9, i, b"catalog", payload=watch) for i in range(3, 9)) +
+                         self.runtime_request(inc, 3, 9, b"echo") +
+                         self.runtime_request(inc, 7, 10, b"catalog") +
+                         self.runtime_request(inc, 4, 11, b"echo", gen, b"during-watch-pressure"))
+            # Keep the sibling independently useful while the watches wait.
+            other_inc = self.runtime_hello(sibling, b"watch-pressure")
+            other_gen = self.runtime_resolve(sibling, other_inc, 1, b"echo")
+            sibling.sendall(self.runtime_request(other_inc, 4, 2, b"echo", other_gen, b"sibling"))
+            self.assertEqual(recv_frame(sibling, 4), b"VW\x02\x05" + u64(2) + b"\x00" + u64(other_gen) + b"sibling")
+            busy, controls = set(), set()
+            until = time.monotonic() + 3
+            while len(busy) < 4 or controls != {9, 10, 11}:
+                remaining = until - time.monotonic()
+                self.assertGreater(remaining, 0)
+                sock.settimeout(remaining)
+                reply = recv_frame(sock, 4)
+                ident = int.from_bytes(reply[4:12], "big")
+                if 3 <= ident < 9:
+                    self.assertEqual(reply, b"VW\x02\x05" + u64(ident) + b"\x04" + u64(0))
+                    self.assertNotIn(ident, busy)
+                    busy.add(ident)
+                else:
+                    expected = {9: b"VW\x02\x05" + u64(9) + b"\x00" + u64(gen),
+                                10: b"VW\x02\x05" + u64(10) + b"\x00" + u64(0) + catalog[21:],
+                                11: b"VW\x02\x05" + u64(11) + b"\x00" + u64(gen) + b"during-watch-pressure"}
+                    self.assertIn(ident, expected)
+                    self.assertNotIn(ident, controls)
+                    self.assertEqual(reply, expected[ident])
+                    controls.add(ident)
+        # Closing the flooded session must not leave the listener unusable.
+        with connect(port) as replacement:
+            new_inc = self.runtime_hello(replacement, b"watch-pressure")
+            replacement.sendall(self.runtime_request(new_inc, 9, 1, b"catalog", payload=u64(revision) + struct.pack(">I", 50)))
+            self.assertEqual(recv_frame(replacement, 4), b"VW\x02\x05" + u64(1) + b"\x00" + u64(0) + b"VW\x02\x0a" + u64(revision))
+
     def test_slow_reader_shed_reuses_owned_connection_slot(self):
         # Two server slots: keep an independent sibling alive throughout.
         # A third handshake cannot complete until the non-reader is retired.

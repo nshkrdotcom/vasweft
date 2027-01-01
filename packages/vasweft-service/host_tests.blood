@@ -376,3 +376,28 @@ test "native registration admission releases both permits on scoped cancellation
         assert endpoint_admission()?
     }
 }
+
+// Inspect the actual watcher permit to gate saturation, not an arbitrary
+// delay. Closing an admitted watch must release its independent capacity.
+priv fn watch_pressure() -> bool needs { std.tasks.Tasks } fails { Error, vasweft_identity.endpoint.Error } {
+    let n = node<Direct>(test_identity("watch-pressure"), 1, Limits { executions: 1, watchers: 1 })?
+    defer Node.close(move n)
+    let lease = n.register("work", Direct {})?
+    defer EndpointLease.retire(move lease)
+    let revision = n.catalog().revision
+    let active = scope {
+        let watcher = fork { n.watch(revision, 8000) }
+        let acquired: Option<()> = try { with_timeout(std.time.millis(2000)) {
+            while n.watchers.available_permits() != 0 { std.tasks.sleep(std.time.millis(1))? }
+        } }
+        let busy = n.watch(revision, 1) is .Err(.Busy)
+        let progress = n.admit(lease.reference(), |_binding| true) is .Ok(true) && n.catalog().revision == revision
+        std.tasks.Task.cancel(move watcher)
+        acquired.is_some() && busy && progress
+    }
+    active && n.watchers.available_permits() == 1 && n.watch(revision - 1, 1) is .Ok(.Changed(_))
+}
+@tag("local_execution")
+test "native watcher saturation preserves calls and cancellation reclaims watch permit" {
+    provide { std.tasks.PoolTasks } { assert watch_pressure()? }
+}

@@ -1,0 +1,58 @@
+namespace vasweft_rpc
+
+// Fill the actual kernel send path without reading the peer. A stable
+// WouldBlock is evidence of pressure, not an assumed socket buffer size.
+// No raw platform-specific socket controls or test transport layer.
+priv fn fill_send_path(fd: std.os.Fd) -> bool needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let data = std.bytes.Bytes.new()
+    data.resize(65536, 17u8)
+    let blocked = 0u64
+    for _ in 0..1024 {
+        let sent = std.sys.Net.send_from(fd, data, 0) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => 0u64,
+            e => { fail e }
+        }
+        if sent == 0 {
+            blocked += 1
+            if blocked == 10 { std.sys.Net.set_nonblocking(fd, false)?; return true }
+            std.tasks.sleep(std.time.millis(10)) ?? ()
+            if std.tasks.scope_cancelled() { return false }
+        } else { blocked = 0 }
+    }
+    false
+}
+
+// Exactly one output packet is enqueued, with no reader, producer, queue
+// saturation, or competing read-health timer. The real production writer
+// must exit on its own selected frame budget, not the outer test guard.
+priv fn blocked_writer() -> bool needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, vasweft.Error, std.tasks.Timeout } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let sender = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+    defer std.sys.Net.close_quiet(move sender)
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    if !fill_send_path(sender)? || std.sys.Net.readable(peer)? == 0 { return false }
+    let replies = std.sync.Channel.new<std.bytes.Bytes>(2)
+    defer { replies.close(); std.sync.Channel.release(move replies) }
+    let data = std.bytes.Bytes.new()
+    data.resize(vasweft_service.MAX_PAYLOAD, 23u8)
+    let packet = vasweft_rpc.message.response(1, .Completed, 1, data.view_of())?
+    if !replies.try_send(move packet).is_ok() { return false }
+    let start = std.perf.now_ns()
+    let expired = with_timeout(std.time.millis(3000)) {
+        try { write_responses(sender, Limits { write_ms: 300 }, replies)?; false } catch {
+            std.tasks.Timeout { .. } | std.sys.IoError { kind: .TimedOut, .. } => true,
+            std.sys.IoError { .. } | vasweft.Error.Truncated | vasweft.Error.Invalid | vasweft.Error.Closed | vasweft.Error.Oversize | std.sync.ChannelClosed { .. } => false
+        }
+    }
+    let elapsed = std.perf.now_ns() - start
+    expired && elapsed >= 150000000 && elapsed < 2000000000
+}
+
+@tag("rpc_contract")
+@timeout(ms: 10000)
+test "native writer deadline interrupts kernel backpressure without output saturation" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } { assert blocked_writer()? }
+}

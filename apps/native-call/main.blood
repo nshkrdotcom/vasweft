@@ -74,7 +74,7 @@ priv fn call_session(session: vasweft_rpc.client.Session, args: Vec<str>, until:
             let id = ticket.id
             match ticket.wait(10000000000) {
                 .Ok(reply) => reply.clone(),
-                .Err(.NotSent(_)) => vasweft_rpc.message.Response { id, status: .Deadline, generation: 0, payload: std.bytes.Bytes.new() },
+                .Err(.NotSent(cause)) => vasweft_rpc.message.Response { id, status: vasweft_rpc.status(vasweft_service.rejected(cause)), generation: 0, payload: std.bytes.Bytes.new() },
                 .Err(_) => vasweft_rpc.message.Response { id, status: .Unknown, generation: 0, payload: std.bytes.Bytes.new() }
             }
         }

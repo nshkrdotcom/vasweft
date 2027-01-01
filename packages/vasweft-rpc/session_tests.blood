@@ -207,3 +207,158 @@ test "native session overlaps admitted work and reclaims abandoned correlation" 
         assert native_overlap()?
     }
 }
+
+// A real connected pair, with the writer deliberately launched only after
+// submission. This exercises the actual queue and writer without relying on
+// timing of kernel buffer occupancy to prove unsent expiration.
+priv fn queued_write() -> bool needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, vasweft.Error, vasweft_rpc.Error, std.Malformed, std.tasks.Timeout } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+    defer std.sys.Net.close_quiet(move client)
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let owner = vasweft_identity.reference.Identity { name: "oracle", incarnation: vasweft_identity.reference.Incarnation { high: 4, low: 5 } }
+    let ref = vasweft_identity.reference.Endpoint { node: owner.clone(), name: "work", generation: 1 }
+    let s = new_session(move owner, 2, HealthLimits {})
+    defer close_session(move s)
+    let short = deadline(300)
+    let expired = s.submit(one_byte(ref, 1), short)?
+    errdefer expired.abandon()
+    let later = s.submit(one_byte(ref, 2), deadline(4000))?
+    errdefer later.abandon()
+    while short.remaining_ms(std.perf.now_ns()) > 0 { std.tasks.sleep(std.time.millis(1)) ?? (); if std.tasks.scope_cancelled() { expired.abandon(); later.abandon(); return false } }
+    scope {
+        let writer = fork { let _result: Option<()> = try write_requests(client, s) }
+        defer std.tasks.Task.cancel(move writer)
+        // The first on-wire request must be the second reserved ID.
+        let packet = with_timeout(std.time.millis(2000)) { vasweft.recv_frame(peer, .Long)? }
+        let request = vasweft_rpc.message.decode_request(packet.view_of())?
+        let correct = request.id == later.id && request.payload.view_of() == [2u8]
+        let reclaimed = s.state.with { mut state => state.pending.len_linear() == 1 }
+        let next = s.submit(one_byte(ref, 3), deadline(4000))?
+        errdefer next.abandon()
+        let packet2 = with_timeout(std.time.millis(2000)) { vasweft.recv_frame(peer, .Long)? }
+        let request2 = vasweft_rpc.message.decode_request(packet2.view_of())?
+        let monotonic = request2.id == next.id && next.id == later.id + 1 && request2.payload.view_of() == [3u8]
+        stop_session(s)
+        let expired_ok = expired.wait(0) is .Err(.NotSent(.Deadline))
+        let uncertain = later.wait(0) is .Err(.Uncertain(.Interrupted))
+        let next_uncertain = next.wait(0) is .Err(.Uncertain(.Interrupted))
+        expired_ok && correct && reclaimed && monotonic && uncertain && next_uncertain
+    }
+}
+
+// The peer can predict sequential IDs. A valid-looking reply for an ID
+// which has only been reserved must retire the stream, not complete a call.
+priv fn premature_reply() -> bool needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, vasweft.Error, vasweft_rpc.Error } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+    defer std.sys.Net.close_quiet(move client)
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let owner = vasweft_identity.reference.Identity { name: "oracle", incarnation: vasweft_identity.reference.Incarnation { high: 4, low: 5 } }
+    let ref = vasweft_identity.reference.Endpoint { node: owner.clone(), name: "work", generation: 1 }
+    let s = new_session(move owner, 1, HealthLimits {})
+    defer close_session(move s)
+    let ticket = s.submit(one_byte(ref, 1), deadline(4000))?
+    errdefer ticket.abandon()
+    let packet = vasweft_rpc.message.response(ticket.id, .Completed, 1, [99u8])?
+    vasweft.send_frame(peer, .Long, packet.view_of())?
+    read_responses(client, s) catch {
+        vasweft.Error.Invalid => { stop_session(s); return ticket.wait(0) is .Err(.NotSent(.Closed)) },
+        std.sys.IoError { .. } | vasweft.Error.Truncated | vasweft.Error.Oversize | vasweft.Error.Closed | std.tasks.Timeout { .. } => { ticket.abandon(); return false }
+    }
+    ticket.abandon()
+    false
+}
+
+@tag("rpc_contract")
+@timeout(ms: 10000)
+test "native writer proves expired unsent reservation and never reuses its id" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } { assert queued_write()? }
+}
+@tag("rpc_contract")
+@timeout(ms: 10000)
+test "native reader rejects replies to reservations before write start" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } { assert premature_reply()? }
+}
+
+// A real independently driven peer keeps the full bounded population in
+// flight, sends a late completion, then poisons the stream without closing
+// its own socket. Its EOF observation gates the still-borrowing callback.
+priv fn pressure_peer(listener: std.os.Fd, owner: vasweft_identity.reference.Identity, full: std.sync.Channel<bool>, release: std.sync.Channel<bool>, closed: std.sync.Channel<bool>) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, vasweft.Error, std.Malformed, std.tasks.Timeout } {
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    with_timeout(std.time.millis(6000)) {
+        let hello = vasweft.recv_frame(peer, .Long)?
+        let _ = vasweft_rpc.message.decode_hello(hello.view_of())?
+        vasweft.send_frame(peer, .Long, vasweft_rpc.message.hello(owner)?.view_of())?
+        for i in 1..=vasweft_rpc.message.MAX_IN_FLIGHT {
+            let packet = vasweft.recv_frame(peer, .Long)?
+            let req = vasweft_rpc.message.decode_request(packet.view_of())?
+            if req.id != i || !(req.kind is .Call) { fail vasweft.Error.Invalid }
+        }
+        let _ = full.try_send(true)
+        if !(release.recv_timeout(3000000000) is .Ok(true)) { fail vasweft.Error.Invalid }
+        vasweft.send_frame(peer, .Long, vasweft_rpc.message.response(1, .Completed, 1, [1u8])?.view_of())?
+        let packet = vasweft.recv_frame(peer, .Long)?
+        let req = vasweft_rpc.message.decode_request(packet.view_of())?
+        if req.id != vasweft_rpc.message.MAX_IN_FLIGHT + 1 { fail vasweft.Error.Invalid }
+        vasweft.send_frame(peer, .Long, vasweft_rpc.message.response(req.id + 1, .Completed, 1, [99u8])?.view_of())?
+        let eof = std.bytes.Bytes.new()
+        if std.sys.Net.recv_upto(peer, mut eof, 1)? != 0 { fail vasweft.Error.Invalid }
+        let _ = closed.try_send(true)
+    }
+}
+priv fn pressure_body(s: Session, full: std.sync.Channel<bool>, release: std.sync.Channel<bool>, closed: std.sync.Channel<bool>) -> bool needs { std.tasks.Tasks } fails { vasweft.Error, vasweft_rpc.Error } {
+    let cap = vasweft_rpc.message.MAX_IN_FLIGHT
+    let ref = vasweft_identity.reference.Endpoint { node: s.peer_identity(), name: "work", generation: 1 }
+    let until = deadline(8000)
+    for _ in 1..cap { s.submit(one_byte(ref, 1), until)?.abandon() }
+    let last = s.submit(one_byte(ref, 1), until)?
+    errdefer last.abandon()
+    if !(full.recv_timeout(2000000000) is .Ok(true)) { last.abandon(); return false }
+    let full_ok = true
+    for _ in 0..64 { if !is_busy(s, ref) { full_ok = false } }
+    let reserved = s.state.with { mut state => state.pending.len_linear() == cap && state.next == cap + 1 }
+    let _ = release.try_send(true)
+    let reclaimed: Option<()> = try { with_timeout(std.time.millis(2000)) {
+        while (s.state.with { mut state => state.pending.len_linear() == cap }) { std.tasks.sleep(std.time.millis(1))? }
+    } }
+    if reclaimed.is_none() { last.abandon(); return false }
+    let next = s.submit(one_byte(ref, 2), until)?
+    let next_ok = next.id == cap + 1
+    // No scope exit yet: the independent peer must see the owned TCP stream
+    // close while this callback is still alive, not merely after it returns.
+    let eof = closed.recv_timeout(2000000000) is .Ok(true)
+    let stopped = s.state.with { mut state => state.closed && state.pending.is_empty_linear() }
+    let last_ok = last.wait(0) is .Err(.Uncertain(.Interrupted))
+    let next_unknown = next.wait(0) is .Err(.Uncertain(.Interrupted))
+    let closed_admission = s.invoke(ref, std.bytes.Bytes.new(), until) is .RejectedBeforeAdmission { cause: .Closed }
+    full_ok && reserved && next_ok && eof && stopped && last_ok && next_unknown && closed_admission && !std.tasks.scope_cancelled()
+}
+priv fn full_pressure() -> bool needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, vasweft.Error, vasweft_rpc.Error, std.Malformed, std.tasks.Timeout } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let full = std.sync.Channel.new<bool>(1)
+    defer { full.close(); std.sync.Channel.release(move full) }
+    let release = std.sync.Channel.new<bool>(1)
+    defer { release.close(); std.sync.Channel.release(move release) }
+    let closed = std.sync.Channel.new<bool>(1)
+    defer { closed.close(); std.sync.Channel.release(move closed) }
+    let owner = vasweft_identity.reference.Identity { name: "oracle", incarnation: vasweft_identity.reference.Incarnation { high: 4, low: 5 } }
+    let local = vasweft_identity.reference.Identity { name: "caller", incarnation: vasweft_identity.reference.Incarnation { high: 1, low: 2 } }
+    scope {
+        let peer = fork { let _result: Option<()> = try pressure_peer(listener, owner, full, release, closed) }
+        defer std.tasks.Task.cancel(move peer)
+        let c = connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), local, "oracle", deadline(2000))?
+        Connection.with_running(move c) { s => let result: Option<bool> = try pressure_body(s, full, release, closed); result ?? false }
+    }
+}
+@tag("rpc_contract")
+@timeout(ms: 15000)
+test "native full correlation capacity survives late reply then closes before borrower exits" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } { assert full_pressure()? }
+}

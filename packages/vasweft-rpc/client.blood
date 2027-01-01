@@ -4,12 +4,13 @@ namespace vasweft_rpc.client
 /// independent callers enqueue requests without holding locks across I/O.
 // Internal transport completion is not a wire response. Keep the cause of
 // local shutdown instead of pretending that the peer sent Unknown.
-priv enum Completion { Received(vasweft_rpc.message.Response), Interrupted(u64), NotSent(u64) }
+priv enum Completion { Received(vasweft_rpc.message.Response), Interrupted(u64), NotSent(u64, vasweft_service.Rejection) }
 priv linear struct Pending {
     id: u64,
     generation: u64,
     kind: vasweft_rpc.message.RequestKind,
     admitted_ns: u64,
+    started: bool = false,
     completion: std.sync.Sink<Completion>
 }
 priv linear struct State {
@@ -90,13 +91,13 @@ priv fn unknown(id: u64) -> vasweft_rpc.message.Response {
     vasweft_rpc.message.Response { id, status: .Unknown, generation: 0, payload: std.bytes.Bytes.new() }
 }
 priv fn finish(move entry: Pending, move response: Completion) {
-    let Pending { id: _, generation: _, kind: _, admitted_ns: _, completion } = move entry
+    let Pending { id: _, generation: _, kind: _, admitted_ns: _, started: _, completion } = move entry
     let _ = completion.try_send(move response)
     std.sync.Sink.release(move completion)
 }
 /// Close admission and complete every unresolved request. The connection owner
 /// joins the pump before consuming the session; no new work can enter afterward.
-priv fn Session.stop(s: Session) {
+priv fn stop_session(s: Session) {
     s.state.with { mut state =>
         state.closed = true
         s.outgoing.close()
@@ -105,17 +106,18 @@ priv fn Session.stop(s: Session) {
             let entry: Option<Pending> = try state.pending.pop()
             let .Some(item) = move entry else { break }
             let id = item.id
-            finish(move item, Completion.Interrupted(id))
+            let completion = if item.started { Completion.Interrupted(id) } else { Completion.NotSent(id, .Closed) }
+            finish(move item, move completion)
         }
     }
     // No further sends can enter the closed queue. Discard unsent frames.
     while s.outgoing.try_recv().is_ok() {}
 }
-priv fn Session.close(move s: Session) {
-    s.stop()
+priv fn close_session(move s: Session) {
+    stop_session(s)
     let Session { remote: _, state, outgoing, wake, health: _, capacity: _ } = move s
     let State { next: _, closed: _, pending } = std.sync.Mutex.into_inner(move state)
-    std.Vec.drain_with(move pending, |move item| { let id = item.id; finish(move item, Completion.Interrupted(id)) })
+    std.Vec.drain_with(move pending, |move item| { let id = item.id; let result = if item.started { Completion.Interrupted(id) } else { Completion.NotSent(id, .Closed) }; finish(move item, move result) })
     std.sync.Channel.release(move outgoing)
     std.sync.Channel.release(move wake)
 }
@@ -198,7 +200,7 @@ priv fn read_responses(fd: std.os.Fd, s: Session) needs { std.sys.Net, std.tasks
             let index = state.pending.find_index(|p| { p.id == response.id })
             let .Some(i) = index else { fail vasweft.Error.Invalid }
             let p = state.pending[i]
-            if !matches_reply(response, p.id, p.kind, p.generation) { fail vasweft.Error.Invalid }
+            if !p.started || !matches_reply(response, p.id, p.kind, p.generation) { fail vasweft.Error.Invalid }
             let item: Option<Pending> = try state.pending.swap_remove(i)
             let .Some(entry) = move item else { fail vasweft.Error.Invalid }
             move entry
@@ -212,17 +214,23 @@ priv fn write_requests(fd: std.os.Fd, s: Session) needs { std.sys.Net, std.tasks
         for item in packets {
             if std.tasks.scope_cancelled() { return }
             let packet = item.packet.clone()
-            let remaining = item.deadline.remaining_ms(std.perf.now_ns())
-            if remaining == 0 {
-                // Only this writer can prove no bytes were sent for this ID.
-                // Gaps are legal; do not reuse the sequence or invent a reply.
-                let entry: Option<Pending> = s.state.with { mut state =>
-                    let .Some(i) = state.pending.find_index(|p| { p.id == item.id }) else { return .None }
-                    try state.pending.swap_remove(i)
+            // Close and the sole writer arbitrate under the same lock. A
+            // reservation alone is not permission to accept a peer reply.
+            // Once marked started we conservatively assume possible execution,
+            // even if the transport subsequently writes zero bytes.
+            let remaining = s.state.with { mut state =>
+                if state.closed { return 0i64 }
+                let .Some(i) = state.pending.find_index(|p| { p.id == item.id }) else { fail vasweft.Error.Invalid }
+                let budget = item.deadline.remaining_ms(std.perf.now_ns())
+                if budget == 0 {
+                    let entry: Option<Pending> = try state.pending.swap_remove(i)
+                    if (move entry) is .Some(pending) { finish(move pending, Completion.NotSent(item.id, .Deadline)) }
+                    return 0i64
                 }
-                if (move entry) is .Some(pending) { finish(move pending, Completion.NotSent(item.id)) }
-                continue
+                state.pending[i].started = true
+                budget
             }
+            if remaining == 0 { continue }
             packet.put_u64_be(vasweft_rpc.message.REQUEST_BUDGET_OFFSET, remaining.to_u64())
             with_timeout(std.time.millis(std.num.min(s.health.write_ms, remaining))) { vasweft.send_frame(fd, .Long, packet.view_of())? }
         }
@@ -258,16 +266,20 @@ priv fn monitor(s: Session) {
 /// a borrowing callback continues to run. No caller may reopen this session.
 priv fn run(move fd: std.os.Fd, s: Session) needs { std.sys.Net, std.tasks.Tasks } {
     defer std.sys.Net.close_quiet(move fd)
-    defer s.stop()
+    defer stop_session(s)
     let _ = race {
-        { defer s.stop(); let _result: Option<()> = try read_responses(fd, s) },
-        { defer s.stop(); let _result: Option<()> = try write_requests(fd, s) },
-        { defer s.stop(); monitor(s) }
+        { defer stop_session(s); let _result: Option<()> = try read_responses(fd, s) },
+        { defer stop_session(s); let _result: Option<()> = try write_requests(fd, s) },
+        { defer stop_session(s); monitor(s) }
     }
 }
 
 priv fn close_transfer(move transfer: std.sync.Channel<std.os.Fd>) needs { std.sys.Net } {
     transfer.close_drain(|move fd: std.os.Fd| { std.sys.Net.close(move fd) ?? () })
+}
+
+priv fn new_session(move remote: vasweft_identity.reference.Identity, capacity: u64, health: HealthLimits) -> Session {
+    Session { remote, state: std.sync.Mutex.new(State { pending: Vec.new<Pending>() }), outgoing: std.sync.Channel.new<Vec<Outgoing>>(capacity), wake: std.sync.Channel.new<bool>(1), health, capacity }
 }
 
 /// Consume a connected owner and run its single pump alongside the body.
@@ -276,21 +288,21 @@ priv fn close_transfer(move transfer: std.sync.Channel<std.os.Fd>) needs { std.s
 /// Express a callback failure as a result; it is not a remote rollback.
 pub fn Connection.with_running<T: ?Discard>(move c: Connection, body: Session -> T from { body }) -> T needs { std.sys.Net, std.tasks.Tasks } {
     let Connection { fd, remote, capacity, health } = move c
-    let s = Session { remote, state: std.sync.Mutex.new(State { pending: Vec.new<Pending>() }), outgoing: std.sync.Channel.new<Vec<Outgoing>>(capacity), wake: std.sync.Channel.new<bool>(1), health, capacity }
-    defer Session.close(move s)
+    let s = new_session(move remote, capacity, health)
+    defer close_session(move s)
     // Blood's linear transfer, not a shared or copied descriptor. If the
     // pump never starts, the owner drains the single slot after joining it.
     let transfer = std.sync.Channel.new<std.os.Fd>(1)
     defer close_transfer(move transfer)
     match move transfer.try_send(move fd) {
         .Ok(_) => {},
-        .Err(.Full { item }) | .Err(.Closed { item }) => { std.sys.Net.close_quiet(move item); s.stop() }
+        .Err(.Full { item }) | .Err(.Closed { item }) => { std.sys.Net.close_quiet(move item); stop_session(s) }
     }
     scope {
         let pump = fork {
             match move transfer.try_recv() {
                 .Ok(owned) => run(move owned, s),
-                .Err(_) => s.stop()
+                .Err(_) => stop_session(s)
             }
         }
         defer std.tasks.Task.cancel(move pump)
@@ -315,8 +327,8 @@ pub fn Session.submit(s: Session, move op: Operation, until: vasweft_service.Dea
     let id = enqueue(s, ops, response, until)?
     Ticket { id, response, until }
 }
-/// Local expiry proven by the sole writer is distinct from an unresolved
-/// request. A waiting caller may time out before that proof arrives.
+/// Writer-proven expiry or retirement before write start is distinct from an
+/// unresolved request. A waiting caller may time out before that proof arrives.
 @derive(Copy)
 pub enum WaitFailure { NotSent(vasweft_service.Rejection), Uncertain(vasweft_service.Uncertainty) }
 /// Wait never renews the operation's submission deadline. An earlier local
@@ -326,7 +338,7 @@ pub fn Ticket.wait(move t: Ticket, budget_ns: u64) -> std.Result<vasweft_rpc.mes
     defer { response.close(); std.sync.Channel.release(move response) }
     match response.recv_timeout(std.num.min(budget_ns, until.remaining_ns(std.perf.now_ns()))) {
         .Ok(.Received(reply)) => .Ok(reply.clone()),
-        .Ok(.NotSent(_)) => .Err(.NotSent(.Deadline)),
+        .Ok(.NotSent(_, cause)) => .Err(.NotSent(cause)),
         .Ok(.Interrupted(_)) => .Err(.Uncertain(.Interrupted)),
         .Err(.Timeout) => if std.tasks.scope_cancelled() { .Err(.Uncertain(.Interrupted)) } else { .Err(.Uncertain(.Deadline)) },
         .Err(.Closed) => .Err(.Uncertain(.Interrupted))
@@ -355,7 +367,7 @@ priv fn collect(completions: std.sync.Channel<Completion>, count: u64, results: 
         with_timeout(std.time.nanos(until.remaining_ns(std.perf.now_ns()))) {
             for _ in 0..count {
                 let completion = completions.recv()?
-                let response = match completion { .Received(reply) => reply.clone(), .Interrupted(id) => unknown(id), .NotSent(id) => vasweft_rpc.message.Response { id, status: .Deadline, generation: 0, payload: std.bytes.Bytes.new() } }
+                let response = match completion { .Received(reply) => reply.clone(), .Interrupted(id) => unknown(id), .NotSent(id, cause) => vasweft_rpc.message.Response { id, status: vasweft_rpc.status(vasweft_service.rejected(cause)), generation: 0, payload: std.bytes.Bytes.new() } }
                 results.with { mut collected => collected.push(move response) }
             }
         }
