@@ -1,0 +1,7 @@
+Package {
+    name: "native_fixture",
+    version: "0.1.0",
+    entry: "native_fixture.main",
+    caps: [.Net, .Env, .Stdio, .Scheduler],
+    deps: []
+}

@@ -1,0 +1,130 @@
+namespace native_fixture
+
+// Independent byte oracle: no Vasweft or Shunt dependencies. All short wire
+// transcripts include their literal four-byte length and opcode. Do not use
+// the production frame encoder, decoder, constants or reply implementation.
+@derive(Copy)
+priv enum FixtureError { UnexpectedEof, UnexpectedBytes, InvalidCase }
+
+priv fn expect_bytes(fd: std.os.Fd, expected: [u8]) needs { std.sys.Net } fails { std.sys.IoError, FixtureError } {
+    let got = std.bytes.Bytes.new()
+    while got.len() < expected.len() {
+        let n = std.sys.Net.recv_upto(fd, mut got, expected.len() - got.len())?
+        if n == 0 { fail .UnexpectedEof }
+    }
+    if got.view_of() != expected { fail .UnexpectedBytes }
+}
+
+// A reset (unread rejected bytes) and EOF are both valid. Other I/O errors,
+// timeout/cancellation and any extra byte are not a successful rejection.
+priv fn expect_closed(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError, FixtureError } {
+    let got = std.bytes.Bytes.new()
+    let n = std.sys.Net.recv_upto(fd, mut got, 1) catch {
+        std.sys.IoError { kind, path } => {
+            if kind == (std.sys.IoKind.Other { code: std.os.ECONNRESET }) { 0u64 }
+            else { fail std.sys.IoError { kind: kind, path: path } }
+        }
+    }
+    if std.tasks.scope_cancelled() || n != 0 { fail .UnexpectedBytes }
+}
+
+priv fn drive_listener(fd: std.os.Fd, scenario: str) needs { std.sys.Net } fails { std.sys.IoError, FixtureError } {
+    if scenario == "batch" {
+        std.sys.Net.send(fd, [0u8, 0])?
+        std.sys.Net.send(fd, [0u8, 3, 1, 0, 255, 0, 0, 0, 1, 1, 0, 0, 0, 5, 1, 108, 97, 115, 116])?
+        expect_bytes(fd, [0u8, 0, 0, 3, 2, 0, 255, 0, 0, 0, 1, 2, 0, 0, 0, 5, 2, 108, 97, 115, 116])?
+    } else if scenario == "maximum" {
+        // 0x00100000 payload bytes, including the opcode. Independently
+        // construct the body and compare all echoed bytes, not only length.
+        let wire = std.bytes.Bytes.with_capacity(1048580)
+        wire.push_bytes([0u8, 16, 0, 0, 1])
+        for i in 0..1048575 { wire.push_byte((i % 251).to_u8()) }
+        std.sys.Net.send(fd, wire.view_of())?
+        let reply = std.bytes.Bytes.with_capacity(1048580)
+        reply.push_bytes([0u8, 16, 0, 0, 2])
+        reply.push_bytes(wire.view_of()[5..wire.len()])
+        expect_bytes(fd, reply.view_of())?
+    } else {
+        std.sys.Net.send(fd, [0u8, 0, 0, 3, 1, 111, 107])?
+        expect_bytes(fd, [0u8, 0, 0, 3, 2, 111, 107])?
+        match scenario {
+            "empty" => std.sys.Net.send(fd, [0u8, 0, 0, 0, 0, 0, 0, 1, 1])?,
+            "oversize" => std.sys.Net.send(fd, [0u8, 16, 0, 1])?,
+            "opcode" => std.sys.Net.send(fd, [0u8, 0, 0, 1, 2, 0, 0, 0, 1, 1])?,
+            "eof-header" => {
+                std.sys.Net.send(fd, [0u8, 0])?
+                std.sys.Net.shutdown_write(fd)?
+            },
+            "eof-body" => {
+                std.sys.Net.send(fd, [0u8, 0, 0, 4, 1])?
+                std.sys.Net.shutdown_write(fd)?
+            },
+            _ => fail .InvalidCase
+        }
+    }
+    expect_closed(fd)?
+}
+
+priv fn expect_request(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError, FixtureError } {
+    expect_bytes(fd, [0u8, 0, 0, 7, 1, 110, 97, 116, 105, 118, 101])?
+}
+
+priv fn send_reply(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(fd, [0u8, 0, 0, 7, 2])?
+    std.sys.Net.send(fd, [110u8, 97, 116, 105, 118, 101])?
+}
+
+priv fn drive_client(fd: std.os.Fd, scenario: str) needs { std.sys.Net } fails { std.sys.IoError, FixtureError } {
+    expect_request(fd)?
+    send_reply(fd)?
+    expect_request(fd)?
+    match scenario {
+        "batch" => {
+            send_reply(fd)?
+            expect_request(fd)?
+            send_reply(fd)?
+        },
+        "length" => std.sys.Net.send(fd, [0u8, 0, 0, 8])?,
+        "payload" => std.sys.Net.send(fd, [0u8, 0, 0, 7, 2, 110, 97, 116, 105, 118, 102])?,
+        "opcode" => std.sys.Net.send(fd, [0u8, 0, 0, 7, 1, 110, 97, 116, 105, 118, 101])?,
+        "eof-body" => {
+            std.sys.Net.send(fd, [0u8, 0, 0, 7, 2])?
+            std.sys.Net.shutdown_write(fd)?
+        },
+        _ => fail .InvalidCase
+    }
+    expect_closed(fd)?
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, FixtureError, std.tasks.Timeout } {
+    let args = std.os.args()
+    if args.len() != 3 { return 2 }
+    let mode = args[0]
+    let scenario = args[1]
+    let port = std.num.parse_u64(args[2])?
+    if port > 65535 { return 2 }
+    if mode == "dial" {
+        if port == 0 { return 2 }
+    } else if mode != "listen" { return 2 }
+    // Fixture deadline is shorter than the subject's 15s budget, so a peer
+    // that waits for an impossible body until its own deadline cannot pass.
+    provide { std.tasks.PoolTasks } {
+        with_timeout(std.time.millis(4000)) {
+            if mode == "dial" {
+                let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()), .None)?
+                defer std.sys.Net.close_quiet(move fd)
+                drive_listener(fd, scenario)?
+            } else {
+                let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port.to_u16()), std.sys.ListenOptions {})?
+                defer std.sys.Net.close_quiet(move listener)
+                let actual = std.sys.Net.local_port(listener)?
+                std.sys.Stdio.write_out("ready:$actual\n")?
+                let fd = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move fd)
+                drive_client(fd, scenario)?
+            }
+        }
+    }
+    std.sys.Stdio.write_out("PASS: $mode $scenario\n")?
+    0
+}

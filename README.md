@@ -60,7 +60,9 @@ coverage for an invalid status of the correct length. Turn 019 passed all 33
 Blood tests, both 81-case wire suites, zero lint, all three native builds and
 full stock OTP/native acceptance. The shared inclusive-length framing policy
 now also rejects impossible variable-length handshake headers, without
-restricting trailing extensions. Run the expanded suites after changes.
+restricting trailing extensions. Turn 020 passed 37 Blood tests, both 86-case
+wire runs, zero lint, all three builds and full stock OTP/native acceptance.
+Run the expanded suites after changes.
 See the limitations below before experimenting.
 
 ## Build and test
@@ -69,6 +71,7 @@ Requirements: Blood **0.0.29**, Clang 16+, Linux x86-64 (tested); Python 3 for e
 
 ```sh
 ./scripts/build.sh
+python3 tests/native_fixture.py   # Blood raw-wire fixture, process supervision only
 python3 tests/wire.py
 python3 tests/live.py             # opt-in, needs stock OTP and Elixir
 ```
@@ -79,7 +82,14 @@ If Blood is not in PATH:
 BLOOD="$HOME/.blood/bin/blood" ./scripts/build.sh
 ```
 
-The build script runs `blood check`, `blood test`, `blood lint`, and builds `build/echo`, `build/peer`, and `build/probe`. The wire suite uses independent Python sockets and hashlib; it is **not** a substitute for the live OTP test. `tests/live.py` returns 77 if OTP or Elixir is missing.
+The build script runs `blood check`, `blood test`, `blood lint`, and builds `build/echo`, `build/peer`, `build/probe`, and the test-only
+`build/native-fixture`. The Blood fixture has no dependency on Vasweft or Shunt:
+it sends literal native-wire transcripts and verifies every received byte,
+including a maximum-length payload. It drives the real peer in both directions
+and tests malformed headers, same-length incorrect replies, and partial EOF.
+Its Python launcher only supervises child processes and checks exit status and
+output. The separate wire suite uses independent Python sockets and hashlib;
+neither fixture is a substitute for the live OTP test. `tests/live.py` returns 77 if OTP or Elixir is missing.
 
 ## Four experiments
 
