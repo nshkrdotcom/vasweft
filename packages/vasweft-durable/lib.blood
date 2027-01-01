@@ -1,0 +1,153 @@
+namespace vasweft_durable
+
+/// A pure application transition. No storage or network effects. A committed
+/// application error can carry a new state as well as an error response.
+pub struct Decision { pub state: std.bytes.Bytes, pub reply: std.bytes.Bytes, pub status: Status = .Success }
+pub service Transition {
+    fn decide(state: [u8], command: [u8]) -> Decision;
+}
+@derive(Copy)
+pub struct Limits { pub records: u64 = MAX_RECORDS, pub file_bytes: u64 = MAX_FILE }
+pub struct Receipt { pub sequence: u64, pub status: Status, pub reply: std.bytes.Bytes, pub replayed: bool }
+pub enum Outcome { Recorded(Receipt), Conflict, Invalid, Full, Uncertain, Poisoned }
+priv struct Entry { key: Key, command: std.bytes.Bytes, status: Status, reply: std.bytes.Bytes }
+
+/// Single, linear, exclusively locked journal owner. All calls are serialized
+/// by that owner; it is suitable for a task-owned runtime mailbox. Neither
+/// transport nor any application serialization is a dependency.
+@sealed pub linear struct Store {
+    priv fd: std.os.Fd,
+    priv stream: Stream,
+    priv limits: Limits,
+    priv end: u64,
+    priv state: std.bytes.Bytes,
+    priv entries: Vec<Entry>,
+    priv poisoned: bool = false
+}
+priv fn valid(stream: Stream, limits: Limits) -> bool {
+    stream.schema != 0 && (stream.high != 0 || stream.low != 0) && limits.records > 0 && limits.records <= MAX_RECORDS && limits.file_bytes >= START + 8 + BODY_HEADER && limits.file_bytes <= MAX_FILE
+}
+priv fn nonzero(key: Key) -> bool { key.high != 0 || key.low != 0 }
+priv fn lock(fd: std.os.Fd) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if std.sys.Fs.stat_fd(fd)?.kind != .File { fail .Configuration }
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+}
+priv fn read_exact(fd: std.os.Fd, at: u64, size: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    if std.sys.Fs.read_at(fd, at, size, mut b)? != size { fail .Corrupt }
+    b
+}
+priv fn write_exact(fd: std.os.Fd, at: u64, data: [u8]) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if std.sys.Fs.write_at(fd, at, data)? != data.len() { fail .Corrupt }
+}
+priv fn append_sealed(fd: std.os.Fd, stream: Stream, at: u64, seq: u64, encoded: [u8]) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    // The previous superblock is not touched until the complete new record
+    // is stable. A torn new superblock leaves the previous boundary valid.
+    write_exact(fd, at, encoded)?
+    std.sys.Fs.sync(fd, .Stable)?
+    let seal = seal_bytes(Seal { stream, sequence: seq, end: at + encoded.len() })
+    write_exact(fd, (seq % 2) * SLOT_STRIDE, seal.view_of())?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+/// Explicit exclusive creation. Never reinitialize a missing or damaged store
+/// during recovery. The caller owns a trusted directory; parent metadata is
+/// synced before creation returns. An incomplete creation is not auto-deleted.
+pub fn create(path: str, stream: Stream, initial: [u8], limits: Limits = Limits {}) -> Store needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if !valid(stream, limits) || initial.len() > MAX_VALUE { fail .Configuration }
+    let encoded = encode_record(Record { sequence: 0, key: Key { high: 0, low: 0 }, command: std.bytes.Bytes.new(), reply: std.bytes.Bytes.new(), state: bytes(initial), status: .Success })?
+    if START + encoded.len() > limits.file_bytes { fail .Limit }
+    let p = std.path.OsPath.from_str(path)
+    let fd = std.sys.Fs.open_mode_os(p, .ReadWriteCreateNew, 384)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    lock(fd)?
+    let empty = std.bytes.Bytes.zeroed(START)
+    write_exact(fd, 0, empty.view_of())?
+    append_sealed(fd, stream, START, 0, encoded.view_of())?
+    let parent = std.path.OsPath.from_bytes(p.parent() ?? [])
+    std.sys.Fs.sync_dir_os(parent)?
+    Store { fd, stream, limits, end: START + encoded.len(), state: bytes(initial), entries: Vec.new<Entry>() }
+}
+/// Recover only sealed records; a complete bad record within the selected
+/// boundary is corruption, not an invitation to silently roll back. An
+/// unsealed suffix is discarded, then the selected state is synced before it
+/// can produce a replayed success (including after process-kill recovery).
+pub fn recover(path: str, stream: Stream, limits: Limits = Limits {}) -> Store needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if !valid(stream, limits) { fail .Configuration }
+    let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    lock(fd)?
+    let size = std.sys.Fs.size(fd)?
+    if size < START || size > MAX_FILE { fail .Corrupt }
+    let first = read_exact(fd, 0, SLOT)?
+    let second = read_exact(fd, SLOT_STRIDE, SLOT)?
+    let seal = choose_seal(decode_seal(first.view_of()), decode_seal(second.view_of()), stream)?
+    if seal.end > size { fail .Corrupt }
+    if seal.sequence > limits.records || seal.end > limits.file_bytes { fail .Limit }
+    let entries = Vec.new<Entry>()
+    let current = std.bytes.Bytes.new()
+    let at = START
+    for seq in 0..seal.sequence + 1 {
+        if at > seal.end || seal.end - at < 8 { fail .Corrupt }
+        let header = read_exact(fd, at, 8)?
+        let len = std.bytes.load_u32_be(header.view_of(), 0).to_u64()
+        if len < BODY_HEADER || len > MAX_RECORD || len > seal.end - at - 8 { fail .Corrupt }
+        let body = read_exact(fd, at + 8, len)?
+        let record = decode_record(header.view_of(), body.view_of())?
+        if record.sequence != seq { fail .Corrupt }
+        if seq == 0 {
+            if nonzero(record.key) || !record.command.is_empty() || !record.reply.is_empty() || record.status != .Success { fail .Corrupt }
+        } else {
+            if !nonzero(record.key) || entries.find_index(|entry| { entry.key == record.key }).is_some() { fail .Corrupt }
+            entries.push(Entry { key: record.key, command: record.command.clone(), reply: record.reply.clone(), status: record.status })
+        }
+        current = record.state.clone()
+        at += len + 8
+    }
+    if at != seal.end { fail .Corrupt }
+    if size != seal.end { std.sys.Fs.truncate(fd, seal.end)? }
+    std.sys.Fs.sync(fd, .Stable)?
+    Store { fd, stream, limits, end: seal.end, state: current, entries }
+}
+pub fn Store.close(move s: Store) needs { std.sys.Fs } {
+    let Store { fd, stream: _, limits: _, end: _, state: _, entries: _, poisoned: _ } = move s
+    std.sys.Fs.close_quiet(move fd)
+}
+pub fn Store.current(s: Store) -> Option<std.bytes.Bytes> {
+    if s.poisoned { return .None }
+    .Some(s.state.clone())
+}
+pub fn Store.sequence(s: Store) -> u64 { s.entries.len() }
+/// Exact key and command equality for the entire retained history. Keys are
+/// never evicted; a full journal rejects NEW commands, while recorded keys
+/// remain replayable. No automatic retry or external side effects here.
+pub fn Store.execute(mut s: Store, key: Key, command: [u8], reply_bound: u64 = MAX_VALUE) -> Outcome needs { std.sys.Fs, Transition } {
+    if s.poisoned { return .Poisoned }
+    if !nonzero(key) || command.len() > MAX_VALUE || reply_bound > MAX_VALUE { return .Invalid }
+    if s.entries.find_index(|e| { e.key == key }) is .Some(i) {
+        let entry = s.entries[i]
+        if entry.command.view_of() != command { return .Conflict }
+        return .Recorded(Receipt { sequence: i + 1, status: entry.status, reply: entry.reply.clone(), replayed: true })
+    }
+    if s.entries.len() >= s.limits.records { return .Full }
+    let decision = Transition.decide(s.state.view_of(), command)
+    if decision.state.len() > MAX_VALUE || decision.reply.len() > reply_bound { return .Invalid }
+    let seq = s.entries.len() + 1
+    let record = Record { sequence: seq, key, command: bytes(command), reply: decision.reply.clone(), state: decision.state.clone(), status: decision.status }
+    let encoded: Option<std.bytes.Bytes> = try encode_record(record)
+    let .Some(data) = encoded else { return .Invalid }
+    if data.len() > s.limits.file_bytes - s.end { return .Full }
+    let persisted: Option<()> = try append_sealed(s.fd, s.stream, s.end, seq, data.view_of())
+    if persisted.is_none() {
+        // The write may have reached stable storage. Only locked recovery can
+        // settle it; no further mutation or confirmed read on this handle.
+        s.poisoned = true
+        return .Uncertain
+    }
+    s.end += data.len()
+    s.state = decision.state.clone()
+    s.entries.push(Entry { key, command: bytes(command), status: decision.status, reply: decision.reply.clone() })
+    .Recorded(Receipt { sequence: seq, status: decision.status, reply: decision.reply.clone(), replayed: false })
+}
+
+pub fn Store.stream_id(s: Store) -> Stream { s.stream }
+pub fn Store.is_poisoned(s: Store) -> bool { s.poisoned }

@@ -36,8 +36,9 @@ endpoint registry and the native wire protocol. The probe also uses the core
 lifecycle directly; the echo listener uses the endpoint registry for peer-name
 reservations. Shunt remains responsible for PID and ETF correlation. The `vasweft_runtime` package adds versioned native messaging, node identity, concurrent dispatch, connection ownership, and an optional task-backed mailbox above the core. `runtime-node` consumes it; `runtime-demo` retains the older local and remote experiments. Downward arrows show the main package dependencies; apps
 also use Blood std directly. The top bidirectional arrows show wire
-interoperability. This depicts the current experiment, not a proposed full
-actor runtime.
+interoperability. The diagram depicts the core transport experiment; the
+optional topology, shared projection and durable execution packages are
+described below and in the code map. This is not a full actor runtime.
 
 ## Current status
 
@@ -389,6 +390,58 @@ EPMD loss stops the Shunt projection without retiring the native host.
 The projection is loopback-only and does not implement BEAM process monitors,
 virtual PIDs, transparent retries, or production transport security. Application
 failure may follow mutation; uncertainty does not authorize replay.
+
+## Optional durable command execution
+
+`packages/vasweft-durable` is independent of all transports and runtime
+packages. Its sealed linear `Store` exclusively locks a local journal;
+applications supply a pure `Transition` over opaque state and command bytes.
+The store persists the resulting state, application status, reply and exact
+command under a caller-supplied 128-bit key in an explicitly identified stream
+and schema. Replaying that key with identical bytes returns the recorded
+receipt, including application errors. Different bytes under a retained key
+are refused. Creation is exclusive; recovery never silently creates a store.
+
+Records have CRC32C checksums. A complete record is synced before an
+alternating checksummed metadata seal is written and synced. Recovery validates
+the selected committed prefix, discards unsealed suffix bytes and syncs before
+serving receipts. A write or sync failure poisons the owner and leaves the
+outcome uncertain until explicit recovery. Recovery assumes previously stable
+writes survive; an unreadable newest seal can look like an interrupted seal
+write. Arbitrary media corruption and physical power-loss survival are not
+qualified. Windows directory metadata durability is not established.
+
+The journal retains all accepted keys (no eviction or compaction): at most
+4096 records after initial state, 64 MiB on disk and 64 KiB per state, command
+or reply. Full stores refuse new commands but replay retained commands.
+`packages/vasweft-durable-runtime` is an optional adapter to an ordinary
+task-owned mailbox, using `VDC1` commands and `VDR1` receipts. Its payloads
+reserve 44 command bytes and 14 response bytes for the protocol envelope.
+Both native and Shunt projections can use that same owner without adding a
+dependency on storage to either transport. The caller explicitly chooses
+whether to resubmit the same stream, key and bytes; there is no automatic
+retry or guarantee about external effects.
+
+The durable jobs composition demonstrates application-owned claims and
+recovery using a journal in a trusted local directory:
+
+```sh
+# Terminal 1; use an unused path for creation.
+./build/runtime-node durable-host alpha 127.0.0.1:19001 /tmp/vasweft-jobs 1 1 create
+# Terminal 2; stream 1:1, distinct command keys 1:1 and 1:2.
+./build/runtime-node durable-call caller alpha 127.0.0.1:19001 1 1 1 1 'submit job input'
+./build/runtime-node durable-call caller alpha 127.0.0.1:19001 1 1 1 2 'claim job worker'
+# Restart terminal 1 with recover instead of create; repeat a command key
+# to obtain its original result, or use a new key for a fresh get.
+```
+
+`release` and `finish` require the current worker name and claim generation;
+reassignment increments that generation and rejects obsolete claims. Even
+reads are recorded commands. An optional Shunt alive name and `127.0.0.1`
+after `create`/`recover` expose the same journal to local Erlang clients.
+This is local exclusive ownership and fenced application state, not
+authenticated workers, remote placement authority, replication, consensus,
+automatic failover or exactly-once external job execution.
 
 ## Shared request lifecycle
 
@@ -777,7 +830,12 @@ packages/shunt-runtime/lib.blood        optional ETF projection of shared host
 packages/shunt/host.blood               reusable EPMD and peer lifetime owner
 packages/vasweft-runtime/client.blood   persistent multiplexed client and tickets
 packages/vasweft-runtime/mailbox.blood  optional task-backed request completion
+packages/vasweft-topology/              optional observation and lifecycle journal
+packages/vasweft-durable/               transport-independent local durable stream
+packages/vasweft-durable-runtime/       optional durable mailbox and typed receipts
 apps/runtime-node/services.blood       direct and stateful application policies
+apps/runtime-node/durable_jobs.blood   application-owned durable work claims
+apps/runtime-node/durable.blood        durable owner and native/Shunt composition
 packages/vasweft/lib.blood    checked cursor, length framing, native protocol
 packages/vasweft/sequence.blood  connection-local sequential request lifecycle
 packages/vasweft/endpoint.blood  bounded name reservations and generations

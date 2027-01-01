@@ -1,0 +1,6 @@
+Package {
+    name: "vasweft_durable_runtime",
+    version: "0.1.0",
+    caps: [.Fs, .Scheduler, .Net, .Random],
+    deps: [Dep { name: "vasweft_durable", caps: [.Fs] }, Dep { name: "vasweft_runtime", caps: [.Net, .Random, .Scheduler] }]
+}

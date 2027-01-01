@@ -132,7 +132,10 @@ test "live catalog subscriber observes task-owned service retirement and replace
         // The initial two registrations consume generations one and two.
         wait_event(mut w, mut wout, "event registered alpha ledger 3\n")?
         assert node_result(["invoke-ref", "caller", "alpha", aa.clone(), "ledger", fields[0].clone(), fields[1].clone(), generation, "get old"])? == "stale \n"
-        assert node_result(["call", "caller", "alpha", aa.clone(), "ledger", "put fresh value", "ledger", "get fresh"])? == "ok stored\nok value\n"
+        // Dependent operations must await completion; multiplexed request IDs
+        // are correlation tokens, not a mailbox admission ordering guarantee.
+        assert node_result(["call", "caller", "alpha", aa.clone(), "ledger", "put fresh value"])? == "ok stored\n"
+        assert node_result(["call", "caller", "alpha", aa.clone(), "ledger", "get fresh"])? == "ok value\n"
         assert node_result(["call", "caller", "alpha", aa.clone(), "ledger", "retire"])? == "ok retiring\n"
         wait_event(mut w, mut wout, "event retired alpha ledger 3\n")?
         assert node_result(["call", "caller", "alpha", aa, "echo", "sibling alive"])? == "ok sibling alive\n"

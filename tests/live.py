@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+import tempfile
 
 import wire  # Independent socket helpers, never imports Blood implementation.
 
@@ -240,6 +241,25 @@ def main():
         fed.terminate()
         fed.wait(timeout=5)
         print("PASS: simultaneous stock OTP and native callers share one runtime ledger")
+        # The same durable stream is reachable through native RPC and stock
+        # OTP. The OTP client independently encodes the durable envelope.
+        with tempfile.TemporaryDirectory(prefix="vasweft-otp-durable-") as directory:
+            durable_alive = "vasweft_durable_" + secrets.token_hex(4)
+            durable, durable_lines = start([str(BIN / "runtime-node"), "durable-host", "durable", "127.0.0.1:0",
+                str(Path(directory) / "jobs.vwd"), "8", "19", "create", durable_alive, host], env, "blood-durable", procs)
+            ready = expect(durable_lines, "ready:", 12)
+            expect(durable_lines, "shunt:", 5)
+            durable_env = {**env, "SHUNT_TARGET": f"{durable_alive}@{host}",
+                           "VASWEFT_RUNTIME_BIN": str(BIN / "runtime-node"),
+                           "VASWEFT_NATIVE_ADDRESS": "127.0.0.1:" + ready.split(":", 1)[1]}
+            peer, peer_lines = start(["elixir", "--name", f"durable_probe_{secrets.token_hex(3)}@{host}",
+                "--cookie", cookie, str(ROOT / "tests/live_durable.exs")], durable_env, "otp-durable", procs)
+            expect(peer_lines, "OTP shared durable job stream and exact replay OK", 30)
+            if peer.wait(timeout=5) != 0:
+                raise RuntimeError("durable OTP consumer failed")
+            durable.terminate()
+            durable.wait(timeout=5)
+        print("PASS: stock OTP and native callers share durable state and recorded outcomes")
         # Finally verify the new lifetime policy against the actual daemon.
         # The earlier OTP clients already finished. The held independent
         # distribution peer below cannot mask registration-loss cancellation.

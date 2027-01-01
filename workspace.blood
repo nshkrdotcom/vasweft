@@ -1,4 +1,4 @@
 Workspace {
-    members: ["packages/vasweft", "packages/vasweft-runtime", "packages/vasweft-topology", "packages/shunt", "packages/shunt-runtime", "apps/echo", "apps/peer", "apps/probe", "apps/runtime-demo", "apps/runtime-node", "tests/native-fixture", "tests/shunt-fixture"],
+    members: ["packages/vasweft", "packages/vasweft-runtime", "packages/vasweft-topology", "packages/vasweft-durable", "packages/vasweft-durable-runtime", "packages/shunt", "packages/shunt-runtime", "apps/echo", "apps/peer", "apps/probe", "apps/runtime-demo", "apps/runtime-node", "tests/native-fixture", "tests/shunt-fixture"],
     toolchain: "0.0.29"
 }

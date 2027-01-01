@@ -2,6 +2,6 @@ Package {
     name: "runtime_node",
     version: "0.1.0",
     entry: "runtime_node.main",
-    caps: [.Net, .Random, .Scheduler, .Stdio, .Env],
-    deps: [Dep { name: "vasweft_runtime", caps: [.Net, .Random, .Scheduler] }, Dep { name: "vasweft_topology", caps: [.Net, .Random, .Scheduler] }, Dep { name: "vasweft", caps: [.Net] }, Dep { name: "shunt", caps: [.Net, .Random] }, Dep { name: "shunt_runtime", caps: [.Net, .Random, .Scheduler] }]
+    caps: [.Net, .Random, .Scheduler, .Stdio, .Env, .Fs],
+    deps: [Dep { name: "vasweft_durable", caps: [.Fs] }, Dep { name: "vasweft_durable_runtime", caps: [.Fs, .Net, .Random, .Scheduler] }, Dep { name: "vasweft_runtime", caps: [.Net, .Random, .Scheduler] }, Dep { name: "vasweft_topology", caps: [.Net, .Random, .Scheduler] }, Dep { name: "vasweft", caps: [.Net] }, Dep { name: "shunt", caps: [.Net, .Random] }, Dep { name: "shunt_runtime", caps: [.Net, .Random, .Scheduler] }]
 }

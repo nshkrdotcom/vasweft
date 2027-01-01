@@ -1,0 +1,69 @@
+namespace process_fixture
+
+priv fn durable_args(address: str, high: str, ordinal: str, op: str) -> Vec<str> {
+    ["durable-call", "caller", "durable", address.clone(), "8", "19", high.clone(), ordinal.clone(), op.clone()]
+}
+
+/// Independent real processes; a successful response must survive OS process
+/// termination. Competing claim owners, replays and stale claim tokens are
+/// checked through the executable rather than importing the journal codec.
+@tag("cluster_socket")
+@timeout(ms: 60000)
+test "durable job claims and results survive process kill with exact replay and stale-owner fencing" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.test.TempDir.with_prefix("vasweft-durable-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = temp.join("jobs.vwd")?
+        let (old_ref, worker, winner, loser) = {
+            let host = std.sys.spawn_io(node_command(["durable-host", "durable", "127.0.0.1:0", path.clone(), "8", "19", "create"]), std.sys.SpawnOptions.piped())?
+            defer std.sys.IoChild.abort(move host)
+            let out = std.bytes.Bytes.new()
+            let port = ready(mut host, "ready:", mut out)?
+            let address = "127.0.0.1:$port"
+            assert node_result(durable_args(address, "1", "1", "submit build compile packages"))? == "ok 1 new queued\n"
+            let first = std.sys.spawn_io(node_command(durable_args(address, "2", "1", "claim build alpha")), std.sys.SpawnOptions.piped())?
+            defer std.sys.IoChild.abort(move first)
+            let second = std.sys.spawn_io(node_command(durable_args(address, "3", "1", "claim build beta")), std.sys.SpawnOptions.piped())?
+            defer std.sys.IoChild.abort(move second)
+            let aout = std.bytes.Bytes.new()
+            let bout = std.bytes.Bytes.new()
+            let a = finish(mut first, mut aout, 0, 12000000000)?
+            let b = finish(mut second, mut bout, 0, 12000000000)?
+            let won = a == "ok 2 new 1 compile packages\n"
+            assert (won && b == "application-error 3 new not claimable\n") || (!won && b == "ok 2 new 1 compile packages\n" && a == "application-error 3 new not claimable\n")
+            let worker = if won { "alpha" } else { "beta" }
+            let winner = if won { "2" } else { "3" }
+            let loser = if won { "3" } else { "2" }
+            assert node_result(durable_args(address, winner, "1", "claim build $worker"))? == "ok 2 replay 1 compile packages\n"
+            assert node_result(["durable-call", "caller", "durable", address.clone(), "8", "20", "1", "1", "submit build other"])? == "wrong-stream 0 new \n"
+            let competing = std.sys.spawn_io(node_command(["durable-host", "competing", "127.0.0.1:0", path.clone(), "8", "19", "recover"]), std.sys.SpawnOptions.piped())?
+            defer std.sys.IoChild.abort(move competing)
+            let blocked = std.bytes.Bytes.new()
+            assert finish(mut competing, mut blocked, 3, 12000000000)? == ""
+            let reference = node_result(["ref", "caller", "durable", address, "jobs"])?
+            // Exiting the scope aborts the live process rather than invoking
+            // a graceful journal shutdown or replaying application actions.
+            (reference, worker, winner, loser)
+        }
+        let host = std.sys.spawn_io(node_command(["durable-host", "durable", "127.0.0.1:0", path, "8", "19", "recover"]), std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move host)
+        let out = std.bytes.Bytes.new()
+        let port = ready(mut host, "ready:", mut out)?
+        let address = "127.0.0.1:$port"
+        let fields = std.text.splitn(std.text.trim(old_ref), " ", 3)
+        assert fields.len() == 3
+        assert node_result(["invoke-ref", "caller", "durable", address.clone(), "jobs", fields[0].clone(), fields[1].clone(), fields[2].clone(), "obsolete"])? == "stale \n"
+        assert node_result(durable_args(address, "1", "1", "submit build compile packages"))? == "ok 1 replay queued\n"
+        assert node_result(durable_args(address, "1", "1", "submit build different"))? == "conflict 0 new \n"
+        assert node_result(durable_args(address, winner, "1", "claim build $worker"))? == "ok 2 replay 1 compile packages\n"
+        let other = if worker == "alpha" { "beta" } else { "alpha" }
+        assert node_result(durable_args(address, loser, "1", "claim build $other"))? == "application-error 3 replay not claimable\n"
+        assert node_result(durable_args(address, "1", "2", "get build"))? == "ok 4 new claimed $worker 1\n"
+        assert node_result(durable_args(address, winner, "2", "release build $worker 1"))? == "ok 5 new queued\n"
+        assert node_result(durable_args(address, winner, "3", "claim build $worker"))? == "ok 6 new 2 compile packages\n"
+        assert node_result(durable_args(address, winner, "4", "finish build $worker 1 obsolete"))? == "application-error 7 new stale claim\n"
+        assert node_result(durable_args(address, winner, "5", "finish build $worker 2 artifacts ready"))? == "ok 8 new done\n"
+        assert node_result(durable_args(address, "1", "3", "get build"))? == "ok 9 new done $worker 2 artifacts ready\n"
+        assert node_result(["call", "caller", "durable", address, "echo", "sibling alive"])? == "ok sibling alive\n"
+    }
+}

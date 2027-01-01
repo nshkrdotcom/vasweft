@@ -1383,9 +1383,8 @@ class RuntimeEnvelope(unittest.TestCase):
         assert_socket_closed(self, sock)
 
 
-class FederatedRuntime(EchoFixture):
-    """The same mailbox and exact endpoint reference through two real listeners."""
-    def setUp(self):
+class ProjectionFixture(EchoFixture):
+    def start_projection(self, host_args):
         import select
         self.cookie = secrets.token_hex(16)
         self.epmd = socket.socket()
@@ -1395,7 +1394,7 @@ class FederatedRuntime(EchoFixture):
         self.epmd.settimeout(5)
         env = {**os.environ, "SHUNT_COOKIE": self.cookie,
                "ERL_EPMD_PORT": str(self.epmd.getsockname()[1])}
-        self.proc = subprocess.Popen([str(BIN / "runtime-node"), "federate", "federated", "127.0.0.1:0",
+        self.proc = subprocess.Popen([str(BIN / "runtime-node"), *host_args,
                                       "shunt_echo", "127.0.0.1"], env=env,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.addCleanup(stop, self.proc)
@@ -1409,6 +1408,12 @@ class FederatedRuntime(EchoFixture):
         self.assertTrue(select.select([self.proc.stdout], [], [], 5)[0])
         self.native_port = int(self.proc.stdout.readline().split(b":", 1)[1])
         self.assertEqual(self.proc.stdout.readline(), b"shunt:shunt_echo@127.0.0.1\n")
+
+
+class FederatedRuntime(ProjectionFixture):
+    """The same mailbox and exact endpoint reference through two real listeners."""
+    def setUp(self):
+        self.start_projection(["federate", "federated", "127.0.0.1:0"])
 
     def test_shared_state_exact_reference_and_projection_isolation(self):
         with self.handshake() as beam, connect(self.native_port) as native:
@@ -1446,6 +1451,71 @@ class FederatedRuntime(EchoFixture):
             assert_socket_closed(self, beam)
             native.sendall(request(4, 4, gen, b"get cross"))
             self.assertEqual(recv_frame(native, 4), native_reply(4, gen, b"native"))
+
+
+class DurableRuntime(ProjectionFixture):
+    """Independent binary envelopes projected through native and authenticated ETF."""
+    def setUp(self):
+        import tempfile
+        temp = tempfile.TemporaryDirectory(prefix="vasweft-durable-wire-")
+        self.addCleanup(temp.cleanup)
+        self.start_projection(["durable-host", "federated", "127.0.0.1:0",
+                               str(Path(temp.name) / "jobs.vwd"), "8", "19", "create"])
+
+    def test_durable_command_duplicate_cross_projection_and_lost_reply(self):
+        with self.handshake() as beam, connect(self.native_port) as native:
+            native.sendall(frame(b"VW\x01\x01" + bytes(range(16)) + u16(6) + b"oracle", 4))
+            hello = recv_frame(native, 4)
+            self.assertEqual(hello[20:], u16(9) + b"federated")
+            inc = hello[4:20]
+            def request(kind, ident, generation, data=b""):
+                return frame(b"VW\x01" + bytes([kind]) + u64(ident) + inc + u64(generation) + u16(4) + b"jobs" + data, 4)
+            def native_reply(ident, generation, status, data):
+                return b"VW\x01\x05" + u64(ident) + bytes([status]) + u64(generation) + data
+            def projected(verb, tag, *args):
+                msg = tup(atom("vasweft"), atom(verb), pid(), binary(tag), *(binary(a) for a in args))
+                beam.sendall(frame(reg("vasweft", msg), 4))
+                return recv_frame(beam, 4)
+            def projected_reply(tag, status, data=b""):
+                return response(tup(atom("vasweft"), binary(tag), atom(status), binary(data)))
+            def command(key, data, stream=19):
+                return b"VDC1" + struct.pack(">QQQQQ", 0x56574a4f42530001, 8, stream, 1, key) + data
+            def receipt(seq, data=b"", code=0, replay=False):
+                return b"VDR1" + bytes([code, int(replay)]) + u64(seq) + data
+            native.sendall(request(3, 1, 0))
+            found = recv_frame(native, 4)
+            gen = int.from_bytes(found[13:21], "big")
+            self.assertEqual(found, native_reply(1, gen, 0, b""))
+            ref = b"VW\x01\x06" + inc + u16(9) + b"federated" + u16(4) + b"jobs" + u64(gen)
+            self.assertEqual(projected("resolve", b"a", b"jobs"), projected_reply(b"a", "resolved", ref))
+            # Simultaneous duplicate calls through different protocols: exactly
+            # one recorded transition, two receipts, one of them a replay.
+            submit = command(1, b"submit task payload")
+            native.sendall(request(4, 2, gen, submit))
+            other = projected("call", b"b", ref, submit)
+            first = recv_frame(native, 4)
+            fresh, replay = receipt(1, b"queued"), receipt(1, b"queued", replay=True)
+            self.assertIn(first, (native_reply(2, gen, 0, fresh), native_reply(2, gen, 0, replay)))
+            self.assertEqual(other, projected_reply(b"b", "ok", replay if first.endswith(fresh) else fresh))
+            self.assertEqual(projected("call", b"c", ref, command(1, b"submit task other")),
+                             projected_reply(b"c", "application_error", receipt(0, code=2)))
+            self.assertEqual(projected("call", b"d", ref, command(2, b"claim task worker")),
+                             projected_reply(b"d", "ok", receipt(2, b"1 payload")))
+            self.assertEqual(projected("call", b"e", ref, command(3, b"get task", stream=20)),
+                             projected_reply(b"e", "application_error", receipt(0, code=5)))
+            # Deliberately abandon the reply. It is unknown whether the first
+            # submission reaches admission, so the same durable key is used
+            # explicitly. Either schedule must settle on a single result.
+            finish = command(3, b"finish task worker 1 completed")
+            native.sendall(request(4, 3, gen, finish))
+            native.shutdown(socket.SHUT_RDWR)
+            retry = projected("call", b"f", ref, finish)
+            self.assertIn(retry, (projected_reply(b"f", "ok", receipt(3, b"done")),
+                                  projected_reply(b"f", "ok", receipt(3, b"done", replay=True))))
+            self.assertEqual(projected("call", b"g", ref, finish),
+                             projected_reply(b"g", "ok", receipt(3, b"done", replay=True)))
+            self.assertEqual(projected("call", b"h", ref, command(4, b"get task")),
+                             projected_reply(b"h", "ok", receipt(4, b"done worker 1 completed")))
 
 
 if __name__ == "__main__":
