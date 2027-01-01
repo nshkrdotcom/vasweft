@@ -187,3 +187,23 @@ test "depth limit rejects deeply nested tuple input" {
     let got: Option<()> = try skip(mut c, b.view_of(), 0)
     assert got.is_none()
 }
+
+pub fn push_pid(mut b: std.bytes.Bytes, node: shunt.Identity, id: u32, serial: u32) fails { shunt.Error } {
+    b.push_byte(88)
+    push_atom(mut b, node.name)?
+    b.push_u32_be(id)
+    b.push_u32_be(serial)
+    b.push_u32_be(node.creation)
+}
+
+/// Compare modern PIDs semantically; equivalent atom tags can differ on wire.
+pub fn matches_pid(encoded: [u8], node: shunt.Identity, id: u32, serial: u32) -> bool fails { shunt.Error, vasweft.Error } {
+    let c = vasweft.Cursor {}
+    if c.byte(encoded)? != 88 { return false }
+    let name = atom(mut c, encoded)?
+    let got_id = c.u32be(encoded)?
+    let got_serial = c.u32be(encoded)?
+    let creation = c.u32be(encoded)?
+    let expected: [u8] = node.name
+    name == expected && id == got_id && serial == got_serial && creation == node.creation && c.pos == encoded.len()
+}

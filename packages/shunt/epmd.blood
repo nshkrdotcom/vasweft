@@ -1,0 +1,44 @@
+namespace shunt.epmd
+
+/// PORT_PLEASE2: an alive name, not a full node name.
+pub fn lookup_request(alive: str) -> std.bytes.Bytes fails { shunt.Error } {
+    if alive.len() == 0 || alive.len() > 255 || alive.contains("@") { fail shunt.Error.Malformed }
+    let b = std.bytes.Bytes.new()
+    b.push_byte(122)
+    b.push_str(alive)
+    b
+}
+
+/// PORT2 responses are not length-prefixed. Consume and validate the named
+/// endpoint, version range, and extra bytes before returning its TCP port.
+pub fn lookup(fd: std.os.Fd, alive: str) -> u16 needs { std.sys.Net } fails { shunt.Error, vasweft.Error, std.sys.IoError } {
+    let req = lookup_request(alive)?
+    vasweft.send_frame(fd, .Short, req.view_of())?
+    let status = vasweft.read_exact(fd, 2)?
+    if status.view_of()[0] != 119 { fail shunt.Error.Malformed }
+    if status.view_of()[1] != 0 { fail shunt.Error.Rejected }
+    let header = vasweft.read_exact(fd, 10)?
+    let c = vasweft.Cursor {}
+    let port = c.u16be(header.view_of())?
+    let kind = c.byte(header.view_of())?
+    let protocol = c.byte(header.view_of())?
+    let high = c.u16be(header.view_of())?
+    let low = c.u16be(header.view_of())?
+    let n = c.u16be(header.view_of())?.to_u64()
+    if port == 0 || (kind != 72 && kind != 77) || protocol != 0 || low > 6 || high < 6 { fail shunt.Error.Unsupported }
+    if n != alive.len() { fail shunt.Error.Malformed }
+    let name = vasweft.read_exact(fd, n)?
+    let expected: [u8] = alive
+    if name.view_of() != expected { fail shunt.Error.Rejected }
+    let extra_len = vasweft.read_exact(fd, 2)?
+    let extra = std.bytes.load_u16_be(extra_len.view_of(), 0).to_u64()
+    let _ = vasweft.read_exact(fd, extra)?
+    port
+}
+
+test "EPMD lookup bytes" {
+    let req = lookup_request("probe")?
+    assert req.view_of() == [122u8, 112, 114, 111, 98, 101]
+    let bad: Result<std.bytes.Bytes, shunt.Error> = try lookup_request("probe@localhost")
+    assert bad.is_err()
+}

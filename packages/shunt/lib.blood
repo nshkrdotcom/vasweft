@@ -20,14 +20,14 @@ pub fn digest(cookie: std.Redacted<str>, challenge: u32) -> [u8; 16] {
     std.crypto.md5(buf.view_of())
 }
 
-pub fn check_name(packet: [u8]) -> Identity fails { Error, vasweft.Error, std.Malformed } {
-    let c = vasweft.Cursor {}
-    if c.byte(packet)? != 78 { fail .Unsupported }
-    let flags = c.u64be(packet)?
+priv fn check_flags(flags: u64) fails { Error } {
     // OTP 25 digest implies the OTP 25 set; explicit mandatory bits also work.
     let expanded = if flags & 0x04000000 != 0 { flags | 0x01070f94 } else { flags }
     if expanded & REQUIRED != REQUIRED { fail .Rejected }
     if flags & 0x200000000 != 0 { fail .Unsupported }
+}
+
+priv fn read_identity(mut c: vasweft.Cursor, packet: [u8]) -> Identity fails { Error, vasweft.Error, std.Malformed } {
     let creation = c.u32be(packet)?
     let n = c.u16be(packet)?.to_u64()
     if n == 0 || n > 255 { fail .Malformed }
@@ -36,6 +36,70 @@ pub fn check_name(packet: [u8]) -> Identity fails { Error, vasweft.Error, std.Ma
     let parts = name.split("@")
     if parts.len() != 2 || parts[0].len() == 0 || parts[1].len() == 0 { fail .Malformed }
     Identity { name, creation }
+}
+
+pub fn check_name(packet: [u8]) -> Identity fails { Error, vasweft.Error, std.Malformed } {
+    let c = vasweft.Cursor {}
+    if c.byte(packet)? != 78 { fail .Unsupported }
+    check_flags(c.u64be(packet)?)?
+    read_identity(mut c, packet)?
+}
+
+pub fn name_packet(local: Identity) -> std.bytes.Bytes fails { Error } {
+    if local.name.len() == 0 || local.name.len() > 255 { fail .Malformed }
+    let p = std.bytes.Bytes.new()
+    p.push_byte(78)
+    p.push_u64_be(FLAGS)
+    p.push_u32_be(local.creation)
+    p.push_u16_be(local.name.len().to_u16())
+    p.push_str(local.name)
+    p
+}
+
+pub struct Challenge {
+    pub peer: Identity,
+    pub value: u32
+}
+
+pub fn check_challenge(packet: [u8], expected: str) -> Challenge fails { Error, vasweft.Error, std.Malformed } {
+    let c = vasweft.Cursor {}
+    if c.byte(packet)? != 78 { fail .Unsupported }
+    check_flags(c.u64be(packet)?)?
+    let value = c.u32be(packet)?
+    let peer = read_identity(mut c, packet)?
+    if peer.name != expected { fail .Rejected }
+    Challenge { peer, value }
+}
+
+pub fn challenge_reply(cookie: std.Redacted<str>, ours: u32, theirs: u32) -> std.bytes.Bytes {
+    let p = std.bytes.Bytes.new()
+    p.push_byte(114)
+    p.push_u32_be(ours)
+    p.push_bytes(digest(cookie, theirs))
+    p
+}
+
+pub fn verify_ack(cookie: std.Redacted<str>, challenge: u32, ack: [u8]) fails { Error } {
+    if ack.len() != 17 || ack[0] != 97 { fail .Malformed }
+    if !std.crypto.ct_eq(digest(cookie, challenge), ack[1..17]) { fail .Authentication }
+}
+
+/// Initiator-only v6 handshake. Require the expected node name and mutual authentication.
+/// Simultaneous connection and dynamic name assignment remain unsupported.
+pub fn initiate(fd: std.os.Fd, local: Identity, expected: str, cookie: std.Redacted<str>) -> Identity needs { std.sys.Net, std.sys.Random } fails { Error, vasweft.Error, std.sys.IoError, std.os.Errno, std.Malformed } {
+    let name = name_packet(local)?
+    vasweft.send_frame(fd, .Short, name.view_of())?
+    let status = vasweft.recv_frame(fd, .Short)?
+    if status.view_of() != [115u8, 111, 107] { fail .Rejected }
+    let packet = vasweft.recv_frame(fd, .Short)?
+    let ch = check_challenge(packet.view_of(), expected)?
+    let random = std.sys.Random.bytes(4)?
+    let ours = std.bytes.load_u32_be(random.view_of(), 0)
+    let response = challenge_reply(cookie, ours, ch.value)
+    vasweft.send_frame(fd, .Short, response.view_of())?
+    let ack = vasweft.recv_frame(fd, .Short)?
+    verify_ack(cookie, ours, ack.view_of())?
+    ch.peer
 }
 
 pub fn challenge_packet(local: Identity, challenge: u32) -> std.bytes.Bytes fails { Error } {
@@ -66,7 +130,7 @@ pub fn receive_name(fd: std.os.Fd) -> Identity needs { std.sys.Net } fails { Err
     check_name(name.view_of())?
 }
 
-/// Complete the acceptor-only v6 handshake after the caller reserves the name.
+/// Complete the acceptor v6 handshake after the caller reserves the name.
 pub fn finish_handshake(fd: std.os.Fd, local: Identity, cookie: std.Redacted<str>) needs { std.sys.Net, std.sys.Random } fails { Error, vasweft.Error, std.sys.IoError, std.os.Errno } {
     let random = std.sys.Random.bytes(4)?
     let challenge = std.bytes.load_u32_be(random.view_of(), 0)
@@ -129,4 +193,22 @@ test "fixed handshake and wrong cookie" {
     assert ack.view_of()[1..17] == digest(cookie, 123)
     let bad: Result<std.bytes.Bytes, Error> = try acknowledge(std.Redacted.new("wrong"), 456, p.view_of())
     assert bad.is_err()
+}
+
+test "initiator challenge checks node and flags, verifies ack" {
+    let local = Identity { name: "a@127.0.0.1", creation: 17 }
+    let peer = Identity { name: "b@127.0.0.1", creation: 23 }
+    let name = name_packet(local)?
+    assert check_name(name.view_of())?.creation == 17
+    let packet = challenge_packet(peer, 123)?
+    let parsed = check_challenge(packet.view_of(), "b@127.0.0.1")?
+    assert parsed.peer.creation == 23 && parsed.value == 123
+    let wrong: Option<Challenge> = try check_challenge(packet.view_of(), "c@127.0.0.1")
+    assert wrong.is_none()
+    let cookie = std.Redacted.new("cookie")
+    let reply = challenge_reply(cookie, 456, 123)
+    let ack = acknowledge(cookie, 123, reply.view_of())?
+    verify_ack(cookie, 456, ack.view_of())?
+    let bad: Option<()> = try verify_ack(cookie, 457, ack.view_of())
+    assert bad.is_none()
 }

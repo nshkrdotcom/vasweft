@@ -306,12 +306,207 @@ class Wire(unittest.TestCase):
             self.assertEqual(sock.recv(1), b"")
         with self.handshake(): pass
 
+    def test_blood_probe_to_blood_echo(self):
+        env = {**os.environ, "SHUNT_COOKIE": self.cookie,
+               "ERL_EPMD_PORT": str(self.epmd.getsockname()[1]),
+               "SHUNT_PROBE_MS": "3000"}
+        client = subprocess.Popen([str(BIN / "probe"), "native_probe", "shunt_echo", "echo", "two-blood-nodes"],
+                                  env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(stop, client)
+        with self.epmd.accept()[0] as registered:
+            registered.settimeout(3)
+            packet = recv_frame(registered, 2)
+            self.assertEqual(packet[0], 120)
+            self.assertTrue(packet.endswith(b"native_probe" + u16(0)))
+            registered.sendall(b"v\x00" + u32(9876))
+            with self.epmd.accept()[0] as lookup:
+                lookup.settimeout(3)
+                self.assertEqual(recv_frame(lookup, 2), b"zshunt_echo")
+                lookup.sendall(b"w\x00" + u16(self.port) + b"H\x00\x00\x06\x00\x06" + u16(10) + b"shunt_echo" + u16(0))
+            out, err = client.communicate(timeout=5)
+            self.assertEqual(client.returncode, 0, err)
+            self.assertIn(b"echo: two-blood-nodes", out)
+            self.assertEqual(registered.recv(1), b"")
+
     def test_epmd_socket_closed_on_termination(self):
         with self.handshake() as sock:
             self.proc.terminate()
             self.proc.wait(timeout=3)
             self.assertEqual(sock.recv(1), b"")
             self.assertEqual(self.registration.recv(1), b"")
+
+
+class Outbound(unittest.TestCase):
+    """Independent EPMD and acceptor for the initiating Blood executable."""
+    LOCAL = b"native_probe@127.0.0.1"
+    PEER = b"otp_peer@127.0.0.1"
+    TEXT = "outbound-λ"
+
+    def listener(self):
+        sock = socket.socket()
+        self.addCleanup(sock.close)
+        sock.bind(("127.0.0.1", 0))
+        sock.listen()
+        sock.settimeout(4)
+        return sock
+
+    def setUp(self):
+        self.cookie = secrets.token_hex(16)
+        self.epmd = self.listener()
+        self.dist = self.listener()
+
+    def start_probe(self, budget=2500):
+        env = {**os.environ, "SHUNT_COOKIE": self.cookie,
+               "ERL_EPMD_PORT": str(self.epmd.getsockname()[1]),
+               "SHUNT_PROBE_MS": str(budget)}
+        self.proc = subprocess.Popen([str(BIN / "probe"), "native_probe",
+                                      "otp_peer", "echo", self.TEXT],
+                                     env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(stop, self.proc)
+        self.registration, _ = self.epmd.accept()
+        self.addCleanup(self.registration.close)
+        self.registration.settimeout(4)
+        packet = recv_frame(self.registration, 2)
+        self.assertEqual(packet[0], 120)
+        self.assertGreater(int.from_bytes(packet[1:3], "big"), 0)
+        self.assertEqual(packet[3:], b"H\x00\x00\x06\x00\x06" + u16(12) + b"native_probe" + u16(0))
+        self.registration.sendall(b"v\x00" + u32(CREATION))
+        query, _ = self.epmd.accept()
+        self.addCleanup(query.close)
+        query.settimeout(4)
+        self.assertEqual(recv_frame(query, 2), b"zotp_peer")
+        return query
+
+    def port_response(self, query, *, name=b"otp_peer", high=6, low=6):
+        packet = (b"w\x00" + u16(self.dist.getsockname()[1]) + b"M\x00"
+                  + u16(high) + u16(low) + u16(len(name)) + name + u16(3) + b"ext")
+        # Rejecting clients may close as soon as a bad header/name is read.
+        # Fragment only the valid response, whose full body must be consumed.
+        if name == b"otp_peer" and high == 6 and low == 6:
+            for byte in packet:
+                query.sendall(bytes([byte]))
+        else:
+            query.sendall(packet)
+        query.close()
+
+    def accept_name(self, query):
+        self.port_response(query)
+        sock, _ = self.dist.accept()
+        self.addCleanup(sock.close)
+        sock.settimeout(4)
+        self.assertEqual(recv_frame(sock, 2), b"N" + u64(FLAGS) + u32(CREATION) + u16(len(self.LOCAL)) + self.LOCAL)
+        return sock
+
+    def challenge(self, sock, *, name=None, flags=FLAGS):
+        name = self.PEER if name is None else name
+        self.challenge_value = 0xC0FFEE
+        packet = b"N" + u64(flags) + u32(self.challenge_value) + u32(REMOTE_CREATION) + u16(len(name)) + name + b"future-extension"
+        sock.sendall(frame(b"sok", 2) + frame(packet, 2))
+
+    def handshake(self, sock, *, bad_ack=False):
+        self.challenge(sock)
+        reply = recv_frame(sock, 2)
+        self.assertEqual(len(reply), 21)
+        self.assertEqual(reply[0:1], b"r")
+        self.assertEqual(reply[5:], cookie_digest(self.cookie, self.challenge_value))
+        their_challenge = int.from_bytes(reply[1:5], "big")
+        ack = b"a" + cookie_digest("wrong" if bad_ack else self.cookie, their_challenge)
+        sock.sendall(frame(ack, 2))
+
+    def request(self, sock):
+        sender = pid(1, self.LOCAL, CREATION)
+        self.assertEqual(recv_frame(sock, 4), reg("echo", tup(atom("shunt"), atom("echo"), sender, binary(self.TEXT.encode())), sender))
+        return sender
+
+    def finish(self, success):
+        out, err = self.proc.communicate(timeout=6)
+        if success:
+            self.assertEqual(self.proc.returncode, 0, err)
+            self.assertIn(f"echo: {self.TEXT}".encode(), out)
+        else:
+            self.assertNotEqual(self.proc.returncode, 0, (out, err))
+            self.assertNotIn(b"echo:", out)
+        self.assertEqual(self.registration.recv(1), b"")
+
+    def test_initiator_authenticates_and_exchanges(self):
+        sock = self.accept_name(self.start_probe())
+        self.handshake(sock)
+        sender = self.request(sock)
+        # A tick and unrelated control traffic do not consume the expected reply.
+        sock.sendall(frame(b"", 4) + frame(reg("rex", tup(atom("noise"))), 4))
+        self.assertEqual(recv_frame(sock, 4), b"")
+        wrong_pid = pid(2, self.LOCAL, CREATION)
+        sock.sendall(frame(response(tup(atom("shunt"), atom("echo_reply"), binary(self.TEXT.encode())), wrong_pid), 4))
+        # Same PID with the two-byte UTF-8 atom length encoding.
+        equivalent = b"Xv" + u16(len(self.LOCAL)) + self.LOCAL + u32(1) + u32(0) + u32(CREATION)
+        sock.sendall(frame(response(tup(atom("shunt"), atom("echo_reply"), binary(self.TEXT.encode())), equivalent), 4))
+        self.finish(True)
+
+    def test_epmd_missing_node(self):
+        query = self.start_probe()
+        query.sendall(b"w\x01")
+        query.close()
+        self.finish(False)
+
+    def test_epmd_wrong_name(self):
+        self.port_response(self.start_probe(), name=b"bad_peer")
+        self.finish(False)
+
+    def test_epmd_unsupported_version(self):
+        self.port_response(self.start_probe(), high=5, low=5)
+        self.finish(False)
+
+    def test_remote_wrong_identity(self):
+        sock = self.accept_name(self.start_probe())
+        self.challenge(sock, name=b"other@127.0.0.1")
+        self.assertEqual(sock.recv(1), b"")
+        self.finish(False)
+
+    def test_remote_missing_flags(self):
+        sock = self.accept_name(self.start_probe())
+        self.challenge(sock, flags=0)
+        self.assertEqual(sock.recv(1), b"")
+        self.finish(False)
+
+    def test_remote_bad_ack(self):
+        sock = self.accept_name(self.start_probe())
+        self.handshake(sock, bad_ack=True)
+        self.assertEqual(sock.recv(1), b"")
+        self.finish(False)
+
+    def test_status_refused(self):
+        sock = self.accept_name(self.start_probe())
+        sock.sendall(frame(b"snot_allowed", 2))
+        self.assertEqual(sock.recv(1), b"")
+        self.finish(False)
+
+    def test_reply_wrong_payload(self):
+        sock = self.accept_name(self.start_probe())
+        self.handshake(sock)
+        sender = self.request(sock)
+        sock.sendall(frame(response(tup(atom("shunt"), atom("echo_reply"), binary(b"wrong")), sender), 4))
+        self.finish(False)
+
+    def test_deadline_not_extended_by_ticks(self):
+        sock = self.accept_name(self.start_probe(budget=800))
+        self.handshake(sock)
+        self.request(sock)
+        # Keep sending traffic without providing the reply. The entire request
+        # still times out, not one independent timeout per received packet.
+        start = time.monotonic()
+        for _ in range(20):
+            try:
+                sock.sendall(frame(b"", 4))
+                if sock.recv(4) == b"": break
+            except (BrokenPipeError, ConnectionResetError):
+                break
+            time.sleep(.05)
+        self.finish(False)
+        self.assertLess(time.monotonic() - start, 2.5)
+
+    def test_lookup_deadline_and_registration_cleanup(self):
+        self.start_probe(budget=500)
+        self.finish(False)
 
 
 class NativePeer(unittest.TestCase):

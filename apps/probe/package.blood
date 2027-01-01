@@ -1,0 +1,7 @@
+Package {
+    name: "probe",
+    version: "0.1.0",
+    entry: "probe.main",
+    caps: [.Net, .Random, .Env, .Stdio, .Scheduler],
+    deps: [Dep { name: "shunt", caps: [.Net, .Random] }, Dep { name: "vasweft", caps: [.Net] }]
+}

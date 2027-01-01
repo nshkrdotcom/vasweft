@@ -12,3 +12,5 @@ mkdir -p build
 "$BLOOD" lint
 "$BLOOD" build echo.main -o build/echo
 "$BLOOD" build peer.main -o build/peer
+
+"$BLOOD" build probe.main -o build/probe

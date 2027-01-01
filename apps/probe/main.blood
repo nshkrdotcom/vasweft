@@ -1,0 +1,55 @@
+namespace probe
+
+priv struct Request {
+    alive: str,
+    target: str,
+    destination: str,
+    text: str
+}
+
+/// Register a short-lived hidden node, discover a peer, and initiate one
+/// authenticated request. The local listener exists for EPMD registration only;
+/// this client never accepts incoming connections.
+priv fn run(req: Request, cookie: std.Redacted<str>, port: u16) needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.os.Errno, shunt.Error, vasweft.Error } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let local_port = std.sys.Net.local_port(listener)?
+    let epmd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move epmd)
+    let creation = shunt.register(epmd, req.alive, local_port)?
+    let local = shunt.Identity { name: "${req.alive}@127.0.0.1", creation }
+    let lookup = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move lookup)
+    let remote_port = shunt.epmd.lookup(lookup, req.target)?
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(remote_port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let remote = shunt.initiate(fd, local, "${req.target}@127.0.0.1", cookie)?
+    std.sys.Stdio.write_out("peer authenticated: ${remote.name}\n")?
+    let bytes: [u8] = req.text
+    shunt.probe.exchange(fd, local, req.destination, bytes)?
+    std.sys.Stdio.write_out("echo: ${req.text}\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, std.os.Errno, shunt.Error, vasweft.Error, std.tasks.Timeout } {
+    let args = std.os.args()
+    if args.len() != 3 && args.len() != 4 {
+        std.sys.Stdio.write_out("usage: probe ALIVE TARGET_ALIVE REGISTERED_NAME [TEXT] (loopback; SHUNT_COOKIE required)\n")?
+        return 2
+    }
+    let alive = args[0]
+    let target = args[1]
+    let dest = args[2]
+    let text = if args.len() == 4 { args[3] } else { "hello" }
+    let .Some(secret) = std.sys.Env.var("SHUNT_COOKIE") else { return 2 }
+    if secret.len() == 0 || secret.len() > 255 || alive == target { return 2 }
+    let cookie = std.Redacted.new(move secret)
+    let port = std.num.parse_u64(std.sys.Env.var("ERL_EPMD_PORT") ?? "4369")?
+    let budget = std.num.parse_u64(std.sys.Env.var("SHUNT_PROBE_MS") ?? "5000")?
+    if port == 0 || port > 65535 || budget < 50 || budget > 600000 { return 2 }
+    provide { std.tasks.PoolTasks } {
+        with_timeout(std.time.millis(budget.to_i64())) {
+            run(Request { alive: alive.clone(), target: target.clone(), destination: dest.clone(), text: text.clone() }, cookie, port.to_u16())?
+        }
+    }
+    0
+}

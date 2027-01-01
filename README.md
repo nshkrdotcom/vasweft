@@ -25,7 +25,10 @@ The initial import was validated with Blood 0.0.29 and stock Erlang/OTP 29 on
 Ubuntu 26.04 (WSL2): 12 Blood tests, 16 independent socket tests, zero lint
 findings, and live ping/echo and node-down detection with two simultaneous OTP
 peers. The native Blood protocol and deterministic network partition/heal and
-replay tests also pass. See the limitations below before experimenting.
+replay tests also pass. The outbound-client experiment adds EPMD lookup and a
+Blood-initiated hidden-node request; its suite includes 15 Blood tests, 28
+independent socket tests, and a reverse-direction stock OTP acceptance test.
+See the limitations below before experimenting.
 
 ## Build and test
 
@@ -43,9 +46,9 @@ If Blood is not in PATH:
 BLOOD="$HOME/.blood/bin/blood" ./scripts/build.sh
 ```
 
-The build script runs `blood check`, `blood test`, `blood lint`, and builds `build/echo` and `build/peer`. The wire suite uses independent Python sockets and hashlib; it is **not** a substitute for the live OTP test. `tests/live.py` returns 77 if OTP or Elixir is missing.
+The build script runs `blood check`, `blood test`, `blood lint`, and builds `build/echo`, `build/peer`, and `build/probe`. The wire suite uses independent Python sockets and hashlib; it is **not** a substitute for the live OTP test. `tests/live.py` returns 77 if OTP or Elixir is missing.
 
-## Three experiments
+## Four experiments
 
 ### A. Erlang distribution endpoint
 
@@ -82,7 +85,42 @@ end
 
 Expected: `{:shunt, :echo_reply, %{hello: [1, 2, 3]}}`. The live OTP harness confirms the equivalent nested-payload echo, hidden-node ping and node-down detection. No `rpc`, `GenServer.call`, remote spawn or code loading is supported.
 
-### B. Native Blood peer protocol
+### B. Blood initiates a connection
+
+`build/probe` is a one-shot client: register its hidden identity, discover an
+OTP peer through EPMD, authenticate both sides, send a registered-name echo
+request and verify the reply addressed to its synthetic PID. No BEAM is involved
+in the client. The entire exchange has a deadline, not just individual reads.
+
+```sh
+# Terminal 1: use a disposable local cookie and register an OTP service.
+epmd -daemon
+elixir --name vasweft_service@127.0.0.1 --cookie vasweft_local_dev -e '
+  Process.register(self(), :vasweft_probe)
+  IO.puts("ready")
+  receive do
+    {:shunt, :echo, from, payload} when is_pid(from) ->
+      send(from, {:shunt, :echo_reply, payload})
+  after
+    30000 -> raise "timeout"
+  end
+  Process.sleep(1000)
+'
+```
+
+```sh
+# Terminal 2: wait for ready before starting the native client.
+SHUNT_COOKIE=vasweft_local_dev \
+  ./build/probe native_probe vasweft_service vasweft_probe "hello Blood"
+```
+
+Expected: `echo: hello Blood`. For unattended validation use `tests/live.py`,
+which also checks the Blood-initiated hidden-node connection and node-down
+notification after the client exits. The client can also target `build/echo`
+with the registered name `echo`. It registers an ephemeral listener with
+EPMD for creation/lifetime purposes but does not accept incoming connections.
+
+### C. Native Blood peer protocol
 
 ```sh
 # Terminal 1
@@ -93,22 +131,27 @@ Expected: `{:shunt, :echo_reply, %{hello: [1, 2, 3]}}`. The live OTP harness con
 
 Expected and verified: `pong: hello Vasweft`. This path contains no Erlang wire semantics. The native protocol is intentionally trivial: 4-byte BE length, one-byte opcode (`1` request, `2` reply), then uninterpreted bytes. The listening peer serves one request and exits.
 
-### C. Same code, simulated transport
+### D. Same code, simulated transport
 
-`blood test` executes Vasweft's actual framing and native responder through the standard library's `std.sim.SimHost`. Tests cover split/coalesced frames, a partition with no delivery followed by healing and a fresh connection, and strict replay of a nonempty jitter tape. No separate simulation networking stack is maintained.
+`blood test` executes Vasweft's actual framing and native responder through the standard library's `std.sim.SimHost`. Tests cover split/coalesced frames, a partition with no delivery followed by healing and a fresh connection, and strict replay of a nonempty jitter tape. A further simulated TCP test exercises the Shunt request/reply path and rejects
+a stale creation identifier. No separate simulation networking stack is maintained.
 
 ## Code map
 
 ```text
 apps/echo  -> packages/shunt -> packages/vasweft -> Blood std.sys.Net
+apps/probe ---------^
 apps/peer  -----------------> packages/vasweft -> Blood std.sys.Net
                                                    | Live / SimHost
 packages/vasweft/lib.blood    checked cursor, length framing, native protocol
-packages/shunt/lib.blood   EPMD registration, identity, acceptor handshake
+packages/shunt/lib.blood   EPMD registration, identity, both handshake roles
+packages/shunt/epmd.blood  EPMD lookup
+packages/shunt/probe.blood one-shot registered-name echo request/reply
 packages/shunt/etf.blood   bounded structural ETF scanner, reply encoders
 packages/shunt/dist.blood  pass-through control messages and echo dispatch
 apps/echo/main.blood       listener, EPMD lifetime, four scoped session workers
 apps/peer/main.blood       one-shot native TCP client and server
+apps/probe/main.blood      one-shot Erlang-distribution client
 ```
 
 The only common abstraction added is checked framing and byte access; native socket polymorphism comes from Blood itself. No Erlang types or dependency in `packages/vasweft`.
@@ -116,11 +159,12 @@ The only common abstraction added is checked framing and byte access; native soc
 ## Limits / safety
 
 - Local IPv4 loopback only; no TLS. Do not connect to production clusters, expose a port, or reuse a real Erlang cookie.
-- Four fixed session workers, one owned socket each, no application-level admission queue. Further connections wait in the OS listen backlog. No active outgoing Erlang connection or EPMD lookup.
-- Each accepted socket has two handshake-stage deadlines (name, then challenge/reply), both `SHUNT_HANDSHAKE_MS` (default 5000). The complete connected-frame read has `SHUNT_RECEIVE_MS` (default 120000); writes use the handshake budget. Both settings accept 50-600000 ms. These are task cancellation deadlines, not a full OTP tick scheduler or hard real-time guarantees. EPMD startup still has no deadline.
+- Four fixed session workers, one owned socket each, no application-level admission queue. Further connections wait in the OS listen backlog. The separate outbound client supports one loopback connection through EPMD; it does not accept connections or share the echo server's workers.
+- Each accepted socket has two handshake-stage deadlines (name, then challenge/reply), both `SHUNT_HANDSHAKE_MS` (default 5000). The complete connected-frame read has `SHUNT_RECEIVE_MS` (default 120000); writes use the handshake budget. Both settings accept 50-600000 ms. These are task cancellation deadlines, not a full OTP tick scheduler or hard real-time guarantees. Echo EPMD startup still has no deadline. The outbound client has one total `SHUNT_PROBE_MS` deadline (default 5000, range 50-600000), covering registration, lookup, handshake, and response.
 - A node name can be reserved by only one pending or active session. Duplicate connections are closed without replacing the earlier session. Reservations are released on failure, EOF, or timeout. A fresh attempt may need to retry until closure has been observed. No full OTP simultaneous-connect/alive negotiation. A local unauthenticated peer can temporarily reserve a name or occupy a slot.
 - 1 MiB frame limit, 64-level ETF nesting and bounded aggregate arity. No application-level outbound queue. Limits are not a production security audit.
 - ETF is a structural scanner with raw payload preservation, not a complete typed term model or canonicalizing encoder. UTF-8 atoms are length-bounded but not fully semantically validated. Unsupported fun/compressed/record/cache terms are rejected on the echo path. Mandatory flags are advertised to attempt modern OTP negotiation despite this subset; full compatibility is not claimed.
+- The outbound client accepts a matching `SEND` reply for one synthetic PID and binary payload; it does not implement a mailbox, generic requests, or remote process creation. Other control traffic is ignored; the deadline cannot be extended by ticks or unrelated messages.
 - Only named echo and ping requests; unknown destination/control operations are ignored. Modern control PIDs must identify the authenticated node and creation; the embedded reply PID must exactly match the sender. No actual Erlang processes, links, monitors, aliases, remote spawn, fragments, atom caches, or supervision are provided. Node-down detection in the live test is performed by stock OTP when the socket closes.
 - MD5 is used only because Erlang distribution requires it; it is not a modern security protocol. `std.Redacted` avoids accidental logging; no memory-zeroization promise.
 

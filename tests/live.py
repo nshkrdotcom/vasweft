@@ -67,7 +67,7 @@ def main():
         if not shutil.which(name):
             print(f"SKIP: {name} missing; run on the OTP 29 machine", file=sys.stderr)
             return 77
-    if not (BIN / "echo").is_file():
+    if not all((BIN / name).is_file() for name in ("echo", "probe")):
         print("Run scripts/build.sh first", file=sys.stderr)
         return 2
     with socket.socket() as sock:
@@ -101,6 +101,24 @@ def main():
             if probe.wait(timeout=5) != 0:
                 raise RuntimeError("OTP probe exited unsuccessfully")
         print("PASS: two concurrent stock OTP peers, hidden-node ping, echo, and nodedown")
+        # Reverse direction: stock OTP is now the acceptor and service endpoint.
+        target_alive = "vasweft_service_" + secrets.token_hex(4)
+        native_alive = "vasweft_native_" + secrets.token_hex(4)
+        text = "outbound-vasweft-λ"
+        outbound_env = {**env, "SHUNT_OUTBOUND_NODE": f"{native_alive}@{host}",
+                        "SHUNT_OUTBOUND_TEXT": text, "SHUNT_PROBE_MS": "10000"}
+        service, service_lines = start(["elixir", "--name", f"{target_alive}@{host}",
+            "--cookie", cookie, str(ROOT / "tests/live_outbound.exs")], outbound_env, "otp-service", procs)
+        expect(service_lines, "VASWEFT_OUTBOUND_READY", 25)
+        client, client_lines = start([str(BIN / "probe"), native_alive, target_alive,
+            "vasweft_probe", text], outbound_env, "blood-client", procs)
+        expect(client_lines, f"echo: {text}", 15)
+        if client.wait(timeout=5) != 0:
+            raise RuntimeError("outbound Blood client failed")
+        expect(service_lines, "OTP outbound nodedown OK", 15)
+        if service.wait(timeout=5) != 0:
+            raise RuntimeError("OTP outbound service failed")
+        print("PASS: Blood-initiated EPMD lookup, hidden connection, registered echo, and nodedown")
         return 0
     finally:
         for proc in reversed(procs):
