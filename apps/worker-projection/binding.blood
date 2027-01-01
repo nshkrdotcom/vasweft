@@ -11,9 +11,9 @@ impl vasweft_service.Binding for Binding {
 }
 pub fn worker_binding(worker: pulse.Ref<typed_worker.Command>) -> Binding { .Worker(worker.share()) }
 pub layer Host(n: vasweft_service.Node<Binding>, managed: bool): vasweft_service.Remote needs { worker_projection.DirectHandler, std.tasks.Tasks } {
-    fn identity() -> vasweft_service.reference.Identity { n.identity.clone() }
-    fn resolve(name: str) -> Option<vasweft_service.reference.Endpoint> { n.resolve(name) }
-    fn invoke(endpoint: vasweft_service.reference.Endpoint, payload: [u8]) -> vasweft_service.Outcome {
+    fn identity() -> vasweft_identity.reference.Identity { n.identity.clone() }
+    fn resolve(name: str) -> Option<vasweft_identity.reference.Endpoint> { n.resolve(name) }
+    fn invoke(endpoint: vasweft_identity.reference.Endpoint, payload: [u8]) -> vasweft_service.Outcome {
         n.invoke(endpoint, payload, { binding, name, generation, data =>
             match binding {
                 .Direct => worker_projection.DirectHandler.handle(name, generation, data),

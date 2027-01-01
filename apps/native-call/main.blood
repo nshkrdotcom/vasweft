@@ -5,7 +5,7 @@ pub fn status_name(status: vasweft_rpc.message.Status) -> str {
 }
 
 priv fn run_calls(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.os.Errno, vasweft.Error, vasweft_rpc.Error, std.tasks.Timeout } {
-    let local = vasweft_service.reference.Identity { name: args[1].clone(), incarnation: vasweft_service.reference.incarnation()? }
+    let local = vasweft_identity.reference.Identity { name: args[1].clone(), incarnation: vasweft_service.fresh_incarnation()? }
     let address = std.sys.SocketAddr.parse(args[3])?
     let session = vasweft_rpc.client.connect(address, local, args[2], 5000)?
     defer vasweft_rpc.client.Session.close(move session)
@@ -30,8 +30,8 @@ priv fn call_session(session: vasweft_rpc.client.Session, args: Vec<str>) -> u8 
         let low: Option<u64> = try std.num.parse_u64(args[6])
         let generation: Option<u64> = try std.num.parse_u64(args[7])
         if high.is_none() || low.is_none() || generation.is_none() { return 2 }
-        let node = vasweft_service.reference.Identity { name: args[2].clone(), incarnation: vasweft_service.reference.Incarnation { high: high ?? 0, low: low ?? 0 } }
-        let endpoint = vasweft_service.reference.Endpoint { node, name: args[4].clone(), generation: generation ?? 0 }
+        let node = vasweft_identity.reference.Identity { name: args[2].clone(), incarnation: vasweft_identity.reference.Incarnation { high: high ?? 0, low: low ?? 0 } }
+        let endpoint = vasweft_identity.reference.Endpoint { node, name: args[4].clone(), generation: generation ?? 0 }
         let calls = Vec.new<vasweft_rpc.client.Operation>()
         calls.push(vasweft_rpc.client.call(endpoint, std.bytes.Bytes.from_vec(std.bytes.of_str(args[8]))))
         let result = session.batch(calls, 10000)?

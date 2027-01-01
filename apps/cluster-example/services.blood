@@ -12,13 +12,13 @@ priv fn analyze(payload: [u8]) -> vasweft_service.Outcome {
 
 /// Resolve by logical service name, then call the exact incarnation. This is
 /// ordinary client API use from a handler, not a special server-side shortcut.
-priv fn remote(local: vasweft_service.reference.Identity, peer: vasweft_rpc.client.Peer, service: str, payload: [u8]) -> vasweft_service.Outcome needs { std.sys.Net, std.tasks.Tasks } {
+priv fn remote(local: vasweft_identity.reference.Identity, peer: vasweft_rpc.client.Peer, service: str, payload: [u8]) -> vasweft_service.Outcome needs { std.sys.Net, std.tasks.Tasks } {
     vasweft_rpc.client.invoke_named(peer, local, service, payload, 3000)
 }
 
 /// The handler selects independent execution policies. The runtime has no
 /// dependency on these names, payloads, state or application topology.
-pub layer Services(move local: vasweft_service.reference.Identity, move peers: Vec<vasweft_rpc.client.Peer>, topology: vasweft_topology.Topology): worker_projection.DirectHandler needs { std.sys.Net, std.tasks.Tasks, std.sys.Stdio } {
+pub layer Services(move local: vasweft_identity.reference.Identity, move peers: Vec<vasweft_rpc.client.Peer>, topology: vasweft_topology.Topology): worker_projection.DirectHandler needs { std.sys.Net, std.tasks.Tasks, std.sys.Stdio } {
     fn handle(name: str, _generation: u64, payload: [u8]) -> vasweft_service.Outcome {
         if name == "echo" {
             let out = std.bytes.Bytes.new()
@@ -48,7 +48,7 @@ pub layer Services(move local: vasweft_service.reference.Identity, move peers: V
             return remote(local, peers[0], fields[0], std.bytes.of_str(fields[1]).view_of())
         }
         if name == "job" {
-            if peers.len() < 2 || !vasweft_service.reference.valid_name(fields[0]) { return worker_projection.bad("job unavailable or invalid key") }
+            if peers.len() < 2 || !vasweft_identity.reference.valid_name(fields[0]) { return worker_projection.bad("job unavailable or invalid key") }
             let stats = remote(local, peers[0], "analyze", std.bytes.of_str(fields[1]).view_of())
             if !(stats is .Confirmed { .. }) { return stats }
             let value: Option<str> = try stats.payload().to_str()

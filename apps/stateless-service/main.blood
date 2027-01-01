@@ -15,9 +15,9 @@ priv fn statistics(_binding: vasweft_service.Direct, name: str, _generation: u64
         vasweft_service.completed(move bytes)
 }
 pub layer Statistics(n: vasweft_service.Node<vasweft_service.Direct>): vasweft_service.Remote needs { std.tasks.Tasks } {
-    fn identity() -> vasweft_service.reference.Identity { n.identity.clone() }
-    fn resolve(name: str) -> Option<vasweft_service.reference.Endpoint> { n.resolve(name) }
-    fn invoke(endpoint: vasweft_service.reference.Endpoint, payload: [u8]) -> vasweft_service.Outcome { n.invoke(endpoint, payload, statistics) }
+    fn identity() -> vasweft_identity.reference.Identity { n.identity.clone() }
+    fn resolve(name: str) -> Option<vasweft_identity.reference.Endpoint> { n.resolve(name) }
+    fn invoke(endpoint: vasweft_identity.reference.Endpoint, payload: [u8]) -> vasweft_service.Outcome { n.invoke(endpoint, payload, statistics) }
 }
 pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.os.Errno, vasweft_service.Error, vasweft_rpc.Error, vasweft_identity.endpoint.Error } {
     let args = std.os.args()

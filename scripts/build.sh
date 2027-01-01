@@ -38,10 +38,19 @@ printf 'PASS pooled-worker: %s\n' "$pooled"
 # Demonstrate real package selection in a fresh independent workspace.
 consumer=$(mktemp -d)
 trap 'rm -rf -- "$consumer"' EXIT
-cp -a examples/dispatch/. "$consumer/"
-mkdir "$consumer/deps"
-cp -a vendor/pulse packages/vasweft-execution "$consumer/deps/"
-(cd "$consumer" && "$BLOOD_ABS" check && "$BLOOD_ABS" build dispatch.main -o dispatch)
-independent=$(timeout 15s "$consumer/dispatch")
+mkdir "$consumer/dispatch"
+cp -a examples/dispatch/. "$consumer/dispatch/"
+mkdir "$consumer/dispatch/deps"
+cp -a vendor/pulse packages/vasweft-execution "$consumer/dispatch/deps/"
+(cd "$consumer/dispatch" && "$BLOOD_ABS" check && "$BLOOD_ABS" build dispatch.main -o dispatch)
+independent=$(timeout 15s "$consumer/dispatch/dispatch")
 [[ "$independent" == 'independent dispatch: typed jobs; selected fresh replacement' ]]
 printf 'PASS independent consumer: %s\n' "$independent"
+mkdir "$consumer/bindings"
+cp -a examples/bindings/. "$consumer/bindings/"
+mkdir "$consumer/bindings/deps"
+cp -a packages/vasweft-identity packages/vasweft-service "$consumer/bindings/deps/"
+(cd "$consumer/bindings" && "$BLOOD_ABS" check && "$BLOOD_ABS" build bindings.main -o bindings)
+bindings=$(timeout 15s "$consumer/bindings/bindings")
+[[ "$bindings" == 'independent bindings: typed admission; scoped retirement; sibling retained' ]]
+printf 'PASS independent bindings: %s\n' "$bindings"

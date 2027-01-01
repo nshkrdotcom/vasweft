@@ -1,0 +1,57 @@
+namespace bindings
+
+// A direct constant and a shared, mutable resource use the same exact registry.
+// This app chooses neither an actor engine nor a byte protocol.
+linear enum Resource { Fixed(u64), Meter(std.sync.Shared<std.sync.Mutex<u64>>) }
+impl vasweft_service.Binding for Resource {
+    fn retain(value: Resource) -> Resource {
+        match value { .Fixed(n) => .Fixed(n), .Meter(meter) => .Meter(meter.share()) }
+    }
+    fn release(move value: Resource) {
+        match move value {
+            .Fixed(_) => {},
+            .Meter(meter) => std.sync.Shared.release_mutex_with(move meter, |move _total| {})
+        }
+    }
+}
+enum Reading { Value(u64), ReadOnly }
+fn increment(resource: Resource) -> Reading {
+    match resource {
+        .Fixed(_) => .ReadOnly,
+        .Meter(meter) => meter.with_mutex { mut total => total += 1; Reading.Value(total) }
+    }
+}
+fn read(resource: Resource) -> u64 {
+    match resource { .Fixed(n) => n, .Meter(meter) => meter.with_mutex { mut total => total } }
+}
+fn run() -> bool needs { std.sys.Random } fails { vasweft_service.Error, vasweft_identity.endpoint.Error, std.os.Errno } {
+    let owner = vasweft_service.node<Resource>("instruments", 2, vasweft_service.Limits { executions: 2, watchers: 0 })?
+    defer vasweft_service.Node.close(move owner)
+    let fixed = Resource.Fixed(42)
+    defer vasweft_service.Binding.release(move fixed)
+    let calibration = owner.register("calibration", fixed)?
+    defer vasweft_service.EndpointLease.retire(move calibration)
+    let stable = calibration.reference()
+    let meter = Resource.Meter(std.sync.Shared.new_mutex(0u64))
+    defer vasweft_service.Binding.release(move meter)
+    let (first, good) = owner.with_registration("meter", meter, |reference| {
+        let called = false
+        let duplicate: Option<bool> = try owner.with_registration("meter", fixed, |_other| { called = true; true })
+        (reference.clone(), duplicate.is_none() && !called &&
+            owner.admit(reference, increment) is .Ok(.Value(1)) &&
+            owner.admit(stable, increment) is .Ok(.ReadOnly) &&
+            owner.admit(stable, read) is .Ok(42))
+    })?
+    if !good || !(owner.admit(first, read) is .Err(.Stale)) { return false }
+    let replacement = Resource.Meter(std.sync.Shared.new_mutex(0u64))
+    defer vasweft_service.Binding.release(move replacement)
+    owner.with_registration("meter", replacement, |reference| {
+        reference != first && owner.admit(first, read) is .Err(.Stale) &&
+            owner.admit(reference, read) is .Ok(0) && owner.admit(stable, read) is .Ok(42)
+    })?
+}
+pub fn main() -> u8 needs { std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, vasweft_service.Error, vasweft_identity.endpoint.Error, std.os.Errno } {
+    if !run()? { return 1 }
+    std.sys.Stdio.write_out("independent bindings: typed admission; scoped retirement; sibling retained\n")?
+    0
+}

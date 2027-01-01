@@ -2,7 +2,7 @@ namespace vasweft_rpc.message
 
 /// Native runtime protocol v1. The transport never interprets application bytes.
 pub const MAX_IN_FLIGHT: u64 = 32
-pub const MAX_PACKET: u64 = vasweft_service.MAX_PAYLOAD + vasweft_service.reference.MAX_NAME + 64
+pub const MAX_PACKET: u64 = vasweft_service.MAX_PAYLOAD + vasweft_identity.reference.MAX_NAME + 64
 
 @derive(Copy, std.Eq)
 pub enum Status { Completed, ApplicationError, Rejected, Stale, Busy, Unknown }
@@ -23,7 +23,7 @@ pub struct Request {
     pub id: u64,
     pub kind: RequestKind,
     pub name: str,
-    pub incarnation: vasweft_service.reference.Incarnation,
+    pub incarnation: vasweft_identity.reference.Incarnation,
     pub generation: u64,
     pub payload: std.bytes.Bytes
 }
@@ -36,42 +36,42 @@ priv fn header(kind: u8) -> std.bytes.Bytes {
 priv fn check(mut c: std.bytes.Reader, kind: u8) fails { vasweft.Error } {
     if (c.take(4) ?? { fail vasweft.Error.Truncated }) != [86u8, 87, 1, kind] { fail .Invalid }
 }
-priv fn read_incarnation(mut c: std.bytes.Reader) -> vasweft_service.reference.Incarnation fails { vasweft.Error } {
-    vasweft_service.reference.read_incarnation(mut c) catch {
-        vasweft_service.reference.Error.Truncated => { fail vasweft.Error.Truncated },
-        vasweft_service.reference.Error.Invalid => { fail vasweft.Error.Invalid }
+priv fn read_incarnation(mut c: std.bytes.Reader) -> vasweft_identity.reference.Incarnation fails { vasweft.Error } {
+    vasweft_identity.reference.read_incarnation(mut c) catch {
+        vasweft_identity.reference.Error.Truncated => { fail vasweft.Error.Truncated },
+        vasweft_identity.reference.Error.Invalid => { fail vasweft.Error.Invalid }
     }
 }
 priv fn put_name(mut bytes: std.bytes.Bytes, name: str) fails { vasweft.Error } {
-    vasweft_service.reference.put_name(mut bytes, name) catch {
-        vasweft_service.reference.Error.Truncated => { fail vasweft.Error.Truncated },
-        vasweft_service.reference.Error.Invalid => { fail vasweft.Error.Invalid }
+    vasweft_identity.reference.put_name(mut bytes, name) catch {
+        vasweft_identity.reference.Error.Truncated => { fail vasweft.Error.Truncated },
+        vasweft_identity.reference.Error.Invalid => { fail vasweft.Error.Invalid }
     }
 }
 priv fn read_name(mut c: std.bytes.Reader) -> str fails { vasweft.Error, std.Malformed } {
-    vasweft_service.reference.read_name(mut c) catch {
-        vasweft_service.reference.Error.Truncated => { fail vasweft.Error.Truncated },
-        vasweft_service.reference.Error.Invalid => { fail vasweft.Error.Invalid },
+    vasweft_identity.reference.read_name(mut c) catch {
+        vasweft_identity.reference.Error.Truncated => { fail vasweft.Error.Truncated },
+        vasweft_identity.reference.Error.Invalid => { fail vasweft.Error.Invalid },
         std.Malformed { at } => { fail std.Malformed { at } }
     }
 }
 
-pub fn hello(identity: vasweft_service.reference.Identity) -> std.bytes.Bytes fails { vasweft.Error } {
+pub fn hello(identity: vasweft_identity.reference.Identity) -> std.bytes.Bytes fails { vasweft.Error } {
     let bytes = header(1)
-    vasweft_service.reference.put_incarnation(mut bytes, identity.incarnation)
+    vasweft_identity.reference.put_incarnation(mut bytes, identity.incarnation)
     put_name(mut bytes, identity.name)?
     bytes
 }
-pub fn decode_hello(packet: [u8]) -> vasweft_service.reference.Identity fails { vasweft.Error, std.Malformed } {
+pub fn decode_hello(packet: [u8]) -> vasweft_identity.reference.Identity fails { vasweft.Error, std.Malformed } {
     let c = std.bytes.Reader.new(packet)
     check(mut c, 1)?
     let incarnation = read_incarnation(mut c)?
     let name = read_name(mut c)?
     if c.pos() != packet.len() { fail vasweft.Error.Invalid }
-    vasweft_service.reference.Identity { name, incarnation }
+    vasweft_identity.reference.Identity { name, incarnation }
 }
 
-pub fn request(id: u64, kind: RequestKind, name: str, incarnation: vasweft_service.reference.Incarnation, generation: u64, payload: [u8]) -> std.bytes.Bytes fails { vasweft.Error } {
+pub fn request(id: u64, kind: RequestKind, name: str, incarnation: vasweft_identity.reference.Incarnation, generation: u64, payload: [u8]) -> std.bytes.Bytes fails { vasweft.Error } {
     if id == 0 || payload.len() > vasweft_service.MAX_PAYLOAD { fail .Invalid }
     let code = match kind {
         .Resolve => { if generation != 0 || payload.len() != 0 { fail .Invalid }; 3u8 },
@@ -84,7 +84,7 @@ pub fn request(id: u64, kind: RequestKind, name: str, incarnation: vasweft_servi
     }
     let bytes = header(code)
     bytes.push_u64_be(id)
-    vasweft_service.reference.put_incarnation(mut bytes, incarnation)
+    vasweft_identity.reference.put_incarnation(mut bytes, incarnation)
     bytes.push_u64_be(generation)
     put_name(mut bytes, name)?
     if kind is .Watch { since_revision, wait_ms } {
@@ -165,7 +165,7 @@ pub fn decode_response(packet: [u8]) -> Response fails { vasweft.Error } {
 }
 
 test "native envelope owns arbitrary binary payload and exact incarnation" {
-    let inc = vasweft_service.reference.Incarnation { high: 17, low: 42 }
+    let inc = vasweft_identity.reference.Incarnation { high: 17, low: 42 }
     let wire = request(91, .Call, "jobs/analyze", inc, 7, [0u8, 255, 128])?
     let decoded = decode_request(wire.view_of())?
     assert decoded.id == 91 && decoded.incarnation == inc && decoded.generation == 7 && decoded.name == "jobs/analyze"
@@ -177,7 +177,7 @@ test "native envelope owns arbitrary binary payload and exact incarnation" {
     assert reply.id == 91 && reply.status == .Completed && reply.payload.view_of() == [5u8, 0, 4]
 }
 
-pub fn catalog_request(id: u64, incarnation: vasweft_service.reference.Incarnation) -> std.bytes.Bytes fails { vasweft.Error } {
+pub fn catalog_request(id: u64, incarnation: vasweft_identity.reference.Incarnation) -> std.bytes.Bytes fails { vasweft.Error } {
     request(id, .Catalog, "catalog", incarnation, 0, [])?
 }
 
@@ -224,7 +224,7 @@ test "catalog control frames are bounded and round trip actual registry state" {
     let decoded = decode_catalog(encoded.view_of())?
     assert decoded.revision == 3 && decoded.entries.len() == 1
     assert decoded.entries[0].name == "sibling" && decoded.entries[0].generation == 2
-    let inc = vasweft_service.reference.Incarnation { high: 4, low: 5 }
+    let inc = vasweft_identity.reference.Incarnation { high: 4, low: 5 }
     let frame = catalog_request(42, inc)?
     let req = decode_request(frame.view_of())?
     assert req.kind is .Catalog && req.id == 42 && req.incarnation == inc

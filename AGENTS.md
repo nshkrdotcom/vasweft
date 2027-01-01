@@ -5,9 +5,10 @@ actor engine, RPC-only framework, BEAM clone or distributed database. Pin Blood
 0.0.29: Linux #60aab0c7, Windows #1d5852f2, store #0a10e4f8. Consult actual guide,
 standard source and dependency implementations before writing abstractions.
 
-- Keep `vasweft_identity` capability-free. Keep `vasweft_execution` independent
+- Keep `vasweft_identity` capability-free, including exact reference values
+  and the canonical codec. Keep `vasweft_execution` independent
   of networking, serialization, actors and application messages.
-- `vasweft_service` owns exact-reference typed admission, generic bindings,
+- `vasweft_service` owns random owner incarnation generation, exact-reference typed admission, generic bindings,
   remote outcomes and optional catalog observation, independently of Net. `vasweft_rpc` owns
   native wire mapping and TCP sessions. Never require byte mailboxes for typed
   local execution. Use application-owned bindings and `Remote` layers. Select

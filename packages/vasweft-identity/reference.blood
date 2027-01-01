@@ -1,4 +1,4 @@
-namespace vasweft_service.reference
+namespace vasweft_identity.reference
 
 /// Exact remote routing and fencing identity; not an authorization credential.
 pub const MAX_NAME: u64 = 128
@@ -9,7 +9,9 @@ pub enum Error { Invalid, Truncated }
 @derive(Copy, std.Eq)
 pub struct Incarnation { pub high: u64, pub low: u64 }
 
+@derive(std.Eq)
 pub struct Identity { pub name: str, pub incarnation: Incarnation }
+@derive(std.Eq)
 pub struct Endpoint { pub node: Identity, pub name: str, pub generation: u64 }
 
 pub fn valid_name(name: str) -> bool {
@@ -20,10 +22,6 @@ pub fn valid_name(name: str) -> bool {
     true
 }
 
-pub fn incarnation() -> Incarnation needs { std.sys.Random } fails { std.os.Errno } {
-    let bytes = std.sys.Random.bytes(16)?
-    Incarnation { high: std.bytes.load_u64_be(bytes.view_of(), 0), low: std.bytes.load_u64_be(bytes.view_of(), 8) }
-}
 
 pub fn put_incarnation(mut bytes: std.bytes.Bytes, value: Incarnation) {
     bytes.push_u64_be(value.high)
@@ -66,4 +64,17 @@ pub fn decode_endpoint(packet: [u8]) -> Endpoint fails { Error, std.Malformed } 
     let generation = (c.u64_be() ?? { fail Error.Truncated })
     if generation == 0 || c.pos() != packet.len() { fail Error.Invalid }
     Endpoint { node: Identity { name: node, incarnation: inc }, name, generation }
+}
+
+test "exact references are independent of owner and transport facilities" {
+    let owner = Identity { name: "local", incarnation: Incarnation { high: 1, low: 2 } }
+    let original = Endpoint { node: owner.clone(), name: "meter", generation: 3 }
+    let encoded = encode_endpoint(original)?
+    assert decode_endpoint(encoded.view_of())? == original
+    let other_owner = Identity { name: "local", incarnation: Incarnation { high: 1, low: 4 } }
+    assert owner != other_owner
+    assert original != Endpoint { node: other_owner, name: "meter", generation: 3 }
+    assert original != Endpoint { node: owner.clone(), name: "meter", generation: 4 }
+    let invalid: Option<Endpoint> = try decode_endpoint(encoded.view_range(0, encoded.len() - 1))
+    assert invalid.is_none()
 }

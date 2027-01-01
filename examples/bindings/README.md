@@ -1,0 +1,57 @@
+# Independent typed bindings
+
+This consumer uses only `vasweft_identity` and `vasweft_service`. It selects
+no actors, network transport, serialization operations or topology. One
+application-defined linear enum binds a constant and a mutable shared
+resource. Calls have typed results. The example demonstrates rejection of a
+duplicate registration without running its callback, scoped retirement,
+exact-reference fencing, replacement with fresh state and a surviving sibling.
+
+## Local source workspace
+
+From the Vasweft checkout, with pinned Blood 0.0.29:
+
+```sh
+consumer=$(mktemp -d)
+cp -a examples/bindings/. "$consumer/"
+mkdir "$consumer/deps"
+cp -a packages/vasweft-identity packages/vasweft-service "$consumer/deps/"
+(cd "$consumer" && blood check && blood build bindings.main -o bindings && ./bindings)
+```
+
+## Fetched packages
+
+Blood also supports Git subdirectory packages. In a separate standalone
+package directory, copy `app/main.blood` and use a `package.blood` such as
+this one, replacing both `REPOSITORY_URL` and `PUBLISHED_COMMIT` with the
+same accessible repository URL and full published source revision:
+
+```blood
+Package {
+    name: "bindings", version: "0.1.0", entry: "bindings.main",
+    toolchain: "0.0.29", caps: [.Random, .Scheduler, .Stdio],
+    deps: [
+        Dep { name: "vasweft_identity", source: .Git { url: "REPOSITORY_URL", rev: "PUBLISHED_COMMIT", path: "packages/vasweft-identity" }, caps: [] },
+        Dep { name: "vasweft_service", source: .Git { url: "REPOSITORY_URL", rev: "PUBLISHED_COMMIT", path: "packages/vasweft-service" }, caps: [.Random, .Scheduler] }
+    ]
+}
+```
+
+Run `blood pkg lock`, `blood check`, then `blood build bindings.main -o bindings`
+and execute the binary. Commit the generated `package.lock` in your consumer
+repository to pin source content. The service's identity dependency resolves
+from the same revision and subdirectory. Use an accessible remote URL and
+existing credentials; no registry publication is required. The authoring
+qualification used an isolated `file://` Git repository, with
+`BLOOD_PKG_ALLOW_LOCAL=1` limited to that test because Blood disallows
+transitive local Git URLs by default. No external remote has been qualified.
+
+## Ownership
+
+`Node.with_registration` lends the callback an exact endpoint reference and
+always retires its linear lease at scope exit. It does not transfer the
+caller's original binding. The callback may return its reference (now stale),
+a typed result, or a failure value; use the explicit `register`/`retire` pair
+when a different lifetime or failure-propagating callback is required. An
+admitted callback retains its selected binding until it ends. No replay,
+rollback or process-fatal trap isolation is implied.

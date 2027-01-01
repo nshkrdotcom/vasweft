@@ -52,7 +52,7 @@ priv fn watch_session(t: Topology, slot: u64, epoch: u64, session: vasweft_rpc.c
     true
 }
 
-priv fn connect_and_watch(t: Topology, slot: u64, view: View, local: vasweft_service.reference.Identity, limits: ObserveLimits) -> bool needs { std.tasks.Tasks, std.sys.Net } {
+priv fn connect_and_watch(t: Topology, slot: u64, view: View, local: vasweft_identity.reference.Identity, limits: ObserveLimits) -> bool needs { std.tasks.Tasks, std.sys.Net } {
     let session = vasweft_rpc.client.connect(view.peer.address, local, view.peer.name, limits.connect_ms) catch {
         vasweft_rpc.Error.WrongPeer => { let _ = report(t, slot, view.epoch, .WrongIdentity); return false },
         std.sys.IoError { .. } | std.tasks.Timeout { .. } | std.Malformed { .. } | vasweft.Error.Truncated | vasweft.Error.Oversize | vasweft.Error.Invalid | vasweft.Error.Closed | vasweft_rpc.Error.Configuration | vasweft_rpc.Error.Busy | vasweft_rpc.Error.Closed => { let _ = report(t, slot, view.epoch, .Unreachable); return false }
@@ -61,7 +61,7 @@ priv fn connect_and_watch(t: Topology, slot: u64, view: View, local: vasweft_ser
 }
 /// Deterministic, bounded backoff. This is observer policy, not a scheduler.
 /// The per-node incarnation and attempt ordinal desynchronize retrying peers.
-priv fn retry(t: Topology, slot: u64, view: View, local: vasweft_service.reference.Identity, limits: ObserveLimits) needs { std.tasks.Tasks, std.sys.Net } {
+priv fn retry(t: Topology, slot: u64, view: View, local: vasweft_identity.reference.Identity, limits: ObserveLimits) needs { std.tasks.Tasks, std.sys.Net } {
     let delay = limits.min_retry_ms
     let attempt = 0u64
     while !std.tasks.scope_cancelled() {
@@ -75,7 +75,7 @@ priv fn retry(t: Topology, slot: u64, view: View, local: vasweft_service.referen
         attempt = (attempt + 1) % 65521
     }
 }
-priv fn slot_loop(t: Topology, slot: u64, local: vasweft_service.reference.Identity, limits: ObserveLimits) needs { std.tasks.Tasks, std.sys.Net } {
+priv fn slot_loop(t: Topology, slot: u64, local: vasweft_identity.reference.Identity, limits: ObserveLimits) needs { std.tasks.Tasks, std.sys.Net } {
     let channel = t.controls.with { mut c => c[slot].changed.with_receiver(|r| { r.share() }) }
     defer std.sync.Receiver.release(move channel)
     while !std.tasks.scope_cancelled() {
@@ -93,7 +93,7 @@ priv fn slot_loop(t: Topology, slot: u64, local: vasweft_service.reference.Ident
 }
 /// Run once in an owning Blood scope. Configure/remove are safe while the
 /// driver runs. No background process, global registry or scheduler is added.
-pub fn Topology.run(t: Topology, local: vasweft_service.reference.Identity, limits: ObserveLimits = ObserveLimits {}) needs { std.tasks.Tasks, std.sys.Net } fails { Error } {
+pub fn Topology.run(t: Topology, local: vasweft_identity.reference.Identity, limits: ObserveLimits = ObserveLimits {}) needs { std.tasks.Tasks, std.sys.Net } fails { Error } {
     if !valid(limits) { fail .Configuration }
     if !t.driver.try_acquire_one() { fail .Configuration }
     defer t.driver.release(1)

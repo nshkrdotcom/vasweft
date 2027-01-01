@@ -36,9 +36,9 @@ pub fn Outcome.payload(result: Outcome) -> std.bytes.Bytes {
 /// Optional remote projection interface. A transport does not select the
 /// binding type, mailbox, execution strategy, or application state.
 pub shareable service Remote {
-    fn identity() -> vasweft_service.reference.Identity;
-    fn resolve(name: str) -> Option<vasweft_service.reference.Endpoint>;
-    fn invoke(endpoint: vasweft_service.reference.Endpoint, payload: [u8]) -> Outcome;
+    fn identity() -> vasweft_identity.reference.Identity;
+    fn resolve(name: str) -> Option<vasweft_identity.reference.Endpoint>;
+    fn invoke(endpoint: vasweft_identity.reference.Endpoint, payload: [u8]) -> Outcome;
 }
 
 /// Independent disclosure policy. An exact reference can be resolved and
@@ -54,7 +54,7 @@ pub layer Catalog.Disabled: Catalog {
 }
 
 /// Apply a remote caller's execution budget at the projection boundary.
-pub fn invoke_remote(endpoint: vasweft_service.reference.Endpoint, payload: [u8], work_ms: i64) -> Outcome needs { Remote, std.tasks.Tasks } {
+pub fn invoke_remote(endpoint: vasweft_identity.reference.Endpoint, payload: [u8], work_ms: i64) -> Outcome needs { Remote, std.tasks.Tasks } {
     if work_ms <= 0 || work_ms.to_u64() > std.i64.MAX.to_u64() / 1000000 { return rejected(.Invalid) }
     let result: Option<Outcome> = try { with_timeout(std.time.millis(work_ms)) { Remote.invoke(endpoint, payload) } }
     result ?? uncertain(.Deadline)

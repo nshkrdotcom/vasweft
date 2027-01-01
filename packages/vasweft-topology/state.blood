@@ -14,9 +14,9 @@ pub enum EventKind { PeerAdded, PeerRemoved, PeerRetargeted, NodeObserved, NodeU
 pub struct Event {
     pub kind: EventKind,
     pub peer: str,
-    pub endpoint: Option<vasweft_service.reference.Endpoint> = .None,
-    pub previous: Option<vasweft_service.reference.Incarnation> = .None,
-    pub current: Option<vasweft_service.reference.Incarnation> = .None
+    pub endpoint: Option<vasweft_identity.reference.Endpoint> = .None,
+    pub previous: Option<vasweft_identity.reference.Incarnation> = .None,
+    pub current: Option<vasweft_identity.reference.Incarnation> = .None
 }
 pub struct View {
     pub peer: vasweft_rpc.client.Peer,
@@ -57,7 +57,7 @@ priv fn find(s: State, name: str) -> Option<u64> {
 /// Retargeting withdraws availability, preserves last-known catalog for
 /// comparison, and invalidates every outstanding probe of the old address.
 pub fn State.configure(mut s: State, peer: vasweft_rpc.client.Peer) -> (u64, Vec<Event>) fails { Error } {
-    if !vasweft_service.reference.valid_name(peer.name) || peer.address.port() == 0 { fail .Configuration }
+    if !vasweft_identity.reference.valid_name(peer.name) || peer.address.port() == 0 { fail .Configuration }
     let old = find(s, peer.name)
     let slot = 0u64
     let catalog: Option<vasweft_rpc.discovery.Catalog> = .None
@@ -90,15 +90,15 @@ pub fn State.issue(mut s: State, slot: u64, epoch: u64) -> Option<Probe> {
     s.slots[slot] = .Some(view)
     .Some(probe)
 }
-priv fn endpoint(catalog: vasweft_rpc.discovery.Catalog, entry: vasweft_identity.endpoint.Entry) -> vasweft_service.reference.Endpoint {
-    vasweft_service.reference.Endpoint { node: catalog.owner.clone(), name: entry.name.clone(), generation: entry.generation }
+priv fn endpoint(catalog: vasweft_rpc.discovery.Catalog, entry: vasweft_identity.endpoint.Entry) -> vasweft_identity.reference.Endpoint {
+    vasweft_identity.reference.Endpoint { node: catalog.owner.clone(), name: entry.name.clone(), generation: entry.generation }
 }
 priv fn contains(catalog: vasweft_rpc.discovery.Catalog, entry: vasweft_identity.endpoint.Entry) -> bool {
     for found in catalog.snapshot.entries { if found.name == entry.name && found.generation == entry.generation { return true } }
     false
 }
 priv fn same_incarnation(a: vasweft_rpc.discovery.Catalog, b: vasweft_rpc.discovery.Catalog) -> bool {
-    a.owner.name == b.owner.name && a.owner.incarnation == b.owner.incarnation
+    a.owner == b.owner
 }
 priv fn catalog_events(old: Option<vasweft_rpc.discovery.Catalog>, fresh: vasweft_rpc.discovery.Catalog, mut events: Vec<Event>) {
     let name = fresh.owner.name

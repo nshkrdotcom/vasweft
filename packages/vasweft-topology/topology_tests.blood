@@ -4,7 +4,7 @@ priv fn peer(port: u16) -> vasweft_rpc.client.Peer { vasweft_rpc.client.Peer { n
 priv fn observation(inc: u64, revision: u64, generation: u64) -> vasweft_rpc.discovery.Health {
     let entries = Vec.new<vasweft_identity.endpoint.Entry>()
     if generation != 0 { entries.push(vasweft_identity.endpoint.Entry { name: "work", generation }) }
-    .Observed(vasweft_rpc.discovery.Catalog { owner: vasweft_service.reference.Identity { name: "worker", incarnation: vasweft_service.reference.Incarnation { high: 1, low: inc } }, snapshot: vasweft_identity.endpoint.Snapshot { revision, entries } })
+    .Observed(vasweft_rpc.discovery.Catalog { owner: vasweft_identity.reference.Identity { name: "worker", incarnation: vasweft_identity.reference.Incarnation { high: 1, low: inc } }, snapshot: vasweft_identity.endpoint.Snapshot { revision, entries } })
 }
 
 @tag("topology_property")

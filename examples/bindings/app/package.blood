@@ -1,0 +1,10 @@
+Package {
+    name: "bindings",
+    version: "0.1.0",
+    entry: "bindings.main",
+    caps: [.Random, .Scheduler, .Stdio],
+    deps: [
+        Dep { name: "vasweft_identity", source: .Path { path: "../deps/vasweft-identity" }, caps: [] },
+        Dep { name: "vasweft_service", source: .Path { path: "../deps/vasweft-service" }, caps: [.Random, .Scheduler] }
+    ]
+}

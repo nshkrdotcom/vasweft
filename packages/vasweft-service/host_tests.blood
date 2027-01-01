@@ -1,0 +1,185 @@
+namespace vasweft_service
+
+priv fn contract_echo(_binding: Direct, _name: str, _generation: u64, payload: [u8]) -> Outcome {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_bytes(payload)
+        completed(move bytes)
+}
+
+@tag("runtime_contract")
+test "owner leases and alternate projections share exact admission fencing" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, std.tasks.Tasks.Deterministic } {
+        std.sim.Env.seed(72)
+        let n = node<Direct>("one", 2)?
+        defer Node.close(move n)
+        let lease = n.register("work", Direct {})?
+        let ref = lease.reference()
+        let wire = vasweft_identity.reference.encode_endpoint(ref) ?? std.bytes.Bytes.new()
+        assert wire.len() > 0
+        let maybe_decoded: Option<vasweft_identity.reference.Endpoint> = try vasweft_identity.reference.decode_endpoint(wire.view_of())
+        assert maybe_decoded.is_some()
+        let decoded = maybe_decoded ?? ref.clone()
+        let result = n.invoke(decoded, [0u8, 255, 12], contract_echo)
+        assert (result is .Confirmed { .. }) && result.payload().view_of() == [0u8, 255, 12]
+        assert EndpointLease.retire(move lease)
+        assert n.invoke(ref, [1u8], contract_echo) is .RejectedBeforeAdmission { cause: .Stale }
+        let replacement = n.register("work", Direct {})?
+        assert replacement.reference().generation != ref.generation
+        assert n.invoke(ref, [2u8], contract_echo) is .RejectedBeforeAdmission { cause: .Stale }
+        assert n.invoke(replacement.reference(), [3u8], contract_echo) is .Confirmed { .. }
+        assert EndpointLease.retire(move replacement)
+    }
+}
+
+@tag("runtime_contract")
+test "revision watches distinguish unchanged empty and changed catalogs" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
+        std.sim.Env.seed(73)
+        let n = node<Direct>("watch", 2)?
+        defer Node.close(move n)
+        assert n.watch(0, 1) is .Unchanged(0)
+        assert n.watch(1, 1) is .Invalid
+        assert n.watch(0, 0) is .Invalid
+        let _registered = {
+            let lease = n.register("worker", Direct {})?
+            defer EndpointLease.retire(move lease)
+            let changed = n.watch(0, 1)
+            assert changed is .Changed(_)
+            if changed is .Changed(s) { assert s.revision == 1 && s.entries.len() == 1 }
+        }
+        let empty = n.watch(1, 1)
+        assert empty is .Changed(_)
+        if empty is .Changed(s) { assert s.revision == 2 && s.entries.is_empty() }
+        assert n.watch(2, 1) is .Unchanged(2)
+    }
+}
+
+/// A real shared resource reports only its final release. The registry's
+/// reference, the admitted borrow and the replacement own separate lifetimes.
+priv linear struct ProbeResource { marker: str, released: std.sync.Sink<str> }
+priv linear struct ProbeBinding { resource: std.sync.Shared<std.sync.Mutex<ProbeResource>> }
+impl Binding for ProbeBinding {
+    fn retain(value: ProbeBinding) -> ProbeBinding { ProbeBinding { resource: value.resource.share() } }
+    fn release(move value: ProbeBinding) {
+        let ProbeBinding { resource } = move value
+        std.sync.Shared.release_mutex_with(move resource, |move r| {
+            let ProbeResource { marker, released } = move r
+            let _ = released.try_send(move marker)
+            std.sync.Sink.release(move released)
+        })
+    }
+}
+priv fn probe(marker: str, releases: std.sync.Channel<str>) -> ProbeBinding {
+    ProbeBinding { resource: std.sync.Shared.new_mutex(ProbeResource { marker: marker.clone(), released: releases.sink() }) }
+}
+priv fn marker(binding: ProbeBinding) -> str { binding.resource.with_mutex { mut r => r.marker.clone() } }
+
+priv fn admitted_retirement() -> bool needs { std.sys.Random, std.tasks.Tasks } fails { Error, vasweft_identity.endpoint.Error, std.os.Errno } {
+    let releases = std.sync.Channel.new<str>(2)
+    defer { releases.close(); std.sync.Channel.release(move releases) }
+    let entered = std.sync.Channel.new<bool>(1)
+    defer { entered.close(); std.sync.Channel.release(move entered) }
+    let gate = std.sync.Channel.new<bool>(1)
+    defer { gate.close(); std.sync.Channel.release(move gate) }
+    let n = node<ProbeBinding>("binding-test", 1, Limits { executions: 2 })?
+    defer Node.close(move n)
+    let initial = probe("old", releases)
+    let registered: Option<EndpointLease<ProbeBinding>> = try n.register("work", initial)
+    Binding.release(move initial)
+    let .Some(lease) = move registered else { return false }
+    let old = lease.reference()
+    scope {
+        let active = fork { n.admit(old, |binding| {
+            let _ = entered.try_send(true)
+            if !(gate.recv_timeout(5000000000) is .Ok(true)) { return "gate timed out" }
+            marker(binding)
+        }) }
+        let entered_ok = entered.recv_timeout(2000000000) is .Ok(true)
+        let retired = EndpointLease.retire(move lease)
+        let fenced = n.admit(old, marker) is .Err(.Stale)
+        let retained = releases.try_recv().is_err()
+        let new_binding = probe("new", releases)
+        let replacement: Option<EndpointLease<ProbeBinding>> = try n.register("work", new_binding)
+        Binding.release(move new_binding)
+        let new_ok = match move replacement {
+            .Some(next) => {
+                let ref = next.reference()
+                let correct = ref.generation != old.generation && n.admit(ref, marker) is .Ok("new")
+                let retired_new = EndpointLease.retire(move next)
+                correct && retired_new && releases.recv_timeout(2000000000) is .Ok("new")
+            },
+            .None => false
+        }
+        let _ = gate.try_send(true)
+        let result = active.join_ok()
+        entered_ok && retired && fenced && retained && new_ok && result is .Ok("old") && releases.recv_timeout(2000000000) is .Ok("old")
+    }
+}
+
+@tag("runtime_contract")
+test "retirement fences new admission while the old resource remains owned" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, std.tasks.Tasks.Deterministic } {
+        std.sim.Env.seed(74)
+        assert admitted_retirement()?
+    }
+}
+@tag("local_execution")
+test "native typed admission retains exact retired resources" {
+    provide { std.sys.Random.Live, std.tasks.PoolTasks } {
+        assert admitted_retirement()?
+    }
+}
+
+priv fn cancelled_admission() -> bool needs { std.sys.Random, std.tasks.Tasks } fails { Error, vasweft_identity.endpoint.Error, std.os.Errno } {
+    let released = std.sync.Channel.new<str>(2)
+    defer { released.close(); std.sync.Channel.release(move released) }
+    let entered = std.sync.Channel.new<bool>(1)
+    defer { entered.close(); std.sync.Channel.release(move entered) }
+    let gate = std.sync.Channel.new<bool>(1)
+    defer { gate.close(); std.sync.Channel.release(move gate) }
+    let n = node<ProbeBinding>("cancel-test", 2, Limits { executions: 1, watchers: 0 })?
+    defer Node.close(move n)
+    let initial = probe("cancelled", released)
+    let registered: Option<EndpointLease<ProbeBinding>> = try n.register("first", initial)
+    Binding.release(move initial)
+    let .Some(lease) = move registered else { return false }
+    let old = lease.reference()
+    let sibling = probe("sibling", released)
+    let registered_sibling: Option<EndpointLease<ProbeBinding>> = try n.register("second", sibling)
+    Binding.release(move sibling)
+    let .Some(other) = move registered_sibling else { let _ = EndpointLease.retire(move lease); return false }
+    defer EndpointLease.retire(move other)
+    let second = other.reference()
+    let result = scope {
+        let active = fork { n.admit(old, |binding| {
+            let _ = entered.try_send(true)
+            let _ = gate.recv_timeout(5000000000)
+            marker(binding)
+        }) }
+        let started = entered.recv_timeout(2000000000) is .Ok(true)
+        let busy = n.admit(second, marker) is .Err(.Busy)
+        let retired = EndpointLease.retire(move lease)
+        let retained = released.try_recv().is_err()
+        std.tasks.Task.cancel(move active)
+        started && busy && retired && retained
+    }
+    // Cancellation is scoped: after joining the cancelled callback, its
+    // retained resource and permit must be gone; the sibling is still live.
+    result && released.recv_timeout(2000000000) is .Ok("cancelled") &&
+        n.admit(old, marker) is .Err(.Stale) && n.admit(second, marker) is .Ok("sibling") &&
+        n.watch(0, 1) is .Invalid
+}
+
+@tag("runtime_contract")
+test "cancelled admission joins and releases its retired binding and permit" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, std.tasks.Tasks.Deterministic } {
+        std.sim.Env.seed(75)
+        assert cancelled_admission()?
+    }
+}
+@tag("local_execution")
+test "native cancellation does not consume sibling admission capacity" {
+    provide { std.sys.Random.Live, std.tasks.PoolTasks } {
+        assert cancelled_admission()?
+    }
+}

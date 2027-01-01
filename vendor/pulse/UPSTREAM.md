@@ -13,3 +13,8 @@ No change to Pulse's scheduler, mailbox, reply-slot ownership or teardown.
 Using a workspace member makes native builds reproducible offline with the
 pinned 0.0.29 compiler. Upstream's test suite is not part of this workspace;
 the reference applications exercise selected APIs and actual compositions.
+Turn 042 qualified all 103 upstream tests in an isolated workspace against
+the vendored code and pinned Linux compiler. The upstream test-only primitive
+implementation `priv impl Message for u64` required removal of `priv` for
+0.0.29; no production source or assertions were changed for qualification.
+The full upstream suite is not repeated in each Vasweft acceptance lane.

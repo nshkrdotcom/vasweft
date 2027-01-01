@@ -18,21 +18,21 @@ priv linear struct State {
 }
 pub struct Session {
     priv fd: std.os.Fd,
-    pub remote: vasweft_service.reference.Identity,
+    pub remote: vasweft_identity.reference.Identity,
     priv state: std.sync.Mutex<State>,
     priv outgoing: std.sync.Channel<Vec<std.bytes.Bytes>>,
     priv capacity: u64
 }
 
-pub fn connect(address: std.sys.SocketAddr, local: vasweft_service.reference.Identity, expected: str, budget_ms: i64, capacity: u64 = vasweft_rpc.message.MAX_IN_FLIGHT) -> Session needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, vasweft.Error, std.Malformed, vasweft_rpc.Error, std.tasks.Timeout } {
-    if !valid_budget(budget_ms) || !vasweft_service.reference.valid_name(expected) || capacity == 0 || capacity > vasweft_rpc.message.MAX_IN_FLIGHT { fail vasweft_rpc.Error.Configuration }
+pub fn connect(address: std.sys.SocketAddr, local: vasweft_identity.reference.Identity, expected: str, budget_ms: i64, capacity: u64 = vasweft_rpc.message.MAX_IN_FLIGHT) -> Session needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, vasweft.Error, std.Malformed, vasweft_rpc.Error, std.tasks.Timeout } {
+    if !valid_budget(budget_ms) || !vasweft_identity.reference.valid_name(expected) || capacity == 0 || capacity > vasweft_rpc.message.MAX_IN_FLIGHT { fail vasweft_rpc.Error.Configuration }
     let dial = std.os.Timespec { sec: budget_ms / 1000, nsec: (budget_ms % 1000) * 1000000 }
     let fd = std.sys.Net.connect(address, .Some(dial))?
     errdefer std.sys.Net.close_quiet(move fd)
     let remote = with_timeout(std.time.millis(budget_ms)) {
         let hello = vasweft_rpc.message.hello(local)?
         vasweft.send_frame(fd, .Long, hello.view_of())?
-        let packet = vasweft.recv_frame_range(fd, .Long, 23, 22 + vasweft_service.reference.MAX_NAME)?
+        let packet = vasweft.recv_frame_range(fd, .Long, 23, 22 + vasweft_identity.reference.MAX_NAME)?
         let remote = vasweft_rpc.message.decode_hello(packet.view_of())?
         if remote.name != expected { fail vasweft_rpc.Error.WrongPeer }
         remote
@@ -74,7 +74,7 @@ pub fn Session.close(move s: Session) needs { std.sys.Net } {
 pub struct Operation {
     pub name: str,
     pub target: str,
-    pub incarnation: vasweft_service.reference.Incarnation,
+    pub incarnation: vasweft_identity.reference.Incarnation,
     pub generation: u64,
     pub kind: vasweft_rpc.message.RequestKind,
     pub payload: std.bytes.Bytes
@@ -82,7 +82,7 @@ pub struct Operation {
 pub fn resolve(s: Session, name: str) -> Operation {
     Operation { name: name.clone(), target: s.remote.name.clone(), incarnation: s.remote.incarnation, generation: 0, kind: .Resolve, payload: std.bytes.Bytes.new() }
 }
-pub fn call(endpoint: vasweft_service.reference.Endpoint, move payload: std.bytes.Bytes) -> Operation {
+pub fn call(endpoint: vasweft_identity.reference.Endpoint, move payload: std.bytes.Bytes) -> Operation {
     Operation { name: endpoint.name.clone(), target: endpoint.node.name.clone(), incarnation: endpoint.node.incarnation, generation: endpoint.generation, kind: .Call, payload }
 }
 
@@ -240,15 +240,15 @@ pub fn Session.batch(s: Session, ops: Vec<Operation>, budget_ms: i64) -> BatchRe
     BatchResult { first, responses, interrupted }
 }
 
-pub fn endpoint(s: Session, name: str, response: vasweft_rpc.message.Response) -> Option<vasweft_service.reference.Endpoint> {
+pub fn endpoint(s: Session, name: str, response: vasweft_rpc.message.Response) -> Option<vasweft_identity.reference.Endpoint> {
     if response.status != .Completed || response.generation == 0 || response.payload.len() != 0 { return .None }
-    let node = vasweft_service.reference.Identity { name: s.remote.name.clone(), incarnation: s.remote.incarnation }
-    .Some(vasweft_service.reference.Endpoint { node, name: name.clone(), generation: response.generation })
+    let node = vasweft_identity.reference.Identity { name: s.remote.name.clone(), incarnation: s.remote.incarnation }
+    .Some(vasweft_identity.reference.Endpoint { node, name: name.clone(), generation: response.generation })
 }
 
-pub fn Session.invoke(s: Session, endpoint_ref: vasweft_service.reference.Endpoint, move payload: std.bytes.Bytes, budget_ms: i64) -> vasweft_service.Outcome {
+pub fn Session.invoke(s: Session, endpoint_ref: vasweft_identity.reference.Endpoint, move payload: std.bytes.Bytes, budget_ms: i64) -> vasweft_service.Outcome {
     if !valid_budget(budget_ms) { return vasweft_service.rejected(.Invalid) }
-    if endpoint_ref.node.name != s.remote.name || endpoint_ref.node.incarnation != s.remote.incarnation { return vasweft_service.rejected(.Stale) }
+    if endpoint_ref.node != s.remote { return vasweft_service.rejected(.Stale) }
     let ticket = s.submit(call(endpoint_ref, move payload)) catch {
         vasweft_rpc.Error.Busy => { return vasweft_service.rejected(.Busy) },
         vasweft_rpc.Error.Closed => { return vasweft_service.rejected(.Closed) },
@@ -264,8 +264,8 @@ pub struct Peer { pub name: str, pub address: std.sys.SocketAddr }
 /// Resolve then call an exact incarnation. No mutating request has been sent
 /// during discovery; failure in that phase is definitively before admission.
 /// The budget applies to each phase. No automatic retry is performed.
-pub fn invoke_named(peer: Peer, local: vasweft_service.reference.Identity, service: str, payload: [u8], budget_ms: i64) -> vasweft_service.Outcome needs { std.sys.Net, std.tasks.Tasks } {
-    if !valid_budget(budget_ms) || !vasweft_service.reference.valid_name(service) || payload.len() > vasweft_service.MAX_PAYLOAD { return vasweft_service.rejected(.Invalid) }
+pub fn invoke_named(peer: Peer, local: vasweft_identity.reference.Identity, service: str, payload: [u8], budget_ms: i64) -> vasweft_service.Outcome needs { std.sys.Net, std.tasks.Tasks } {
+    if !valid_budget(budget_ms) || !vasweft_identity.reference.valid_name(service) || payload.len() > vasweft_service.MAX_PAYLOAD { return vasweft_service.rejected(.Invalid) }
     let connected: Option<Session> = try connect(peer.address, local, peer.name, budget_ms)
     let .Some(session) = move connected else { return vasweft_service.rejected(.Unavailable) }
     Session.with_running(move session) { session =>
@@ -297,7 +297,7 @@ pub fn Session.catalog(s: Session, budget_ms: i64) -> Option<vasweft_identity.en
 
 /// Never silently rediscover or redirect an exact reference. A different
 /// incarnation at this address is rejected before any application submission.
-pub fn invoke_exact(peer: Peer, local: vasweft_service.reference.Identity, endpoint: vasweft_service.reference.Endpoint, payload: [u8], budget_ms: i64) -> vasweft_service.Outcome needs { std.sys.Net, std.tasks.Tasks } {
+pub fn invoke_exact(peer: Peer, local: vasweft_identity.reference.Identity, endpoint: vasweft_identity.reference.Endpoint, payload: [u8], budget_ms: i64) -> vasweft_service.Outcome needs { std.sys.Net, std.tasks.Tasks } {
     if peer.name != endpoint.node.name || !valid_budget(budget_ms) || payload.len() > vasweft_service.MAX_PAYLOAD { return vasweft_service.rejected(.Invalid) }
     let connected: Option<Session> = try connect(peer.address, local, peer.name, budget_ms)
     let .Some(session) = move connected else { return vasweft_service.rejected(.Unavailable) }

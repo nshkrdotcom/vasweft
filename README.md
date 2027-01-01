@@ -25,10 +25,10 @@ networking, supervision or persistence is required for every application.
 
 | Package | Host capabilities | Responsibility |
 |---|---|---|
-| `vasweft_identity` | None | Named owner-local registry, generations and revisions |
+| `vasweft_identity` | None | Named owner-local registry, generations, revisions, exact reference values and canonical encoding |
 | `vasweft_execution` | Scheduler | Bounded replacement policy over joined typed incarnations |
 | `vasweft` | Net | Bounded framing, byte cursor and sequential native protocol |
-| `vasweft_service` | Random, Scheduler | Exact references, typed binding ownership, admission, remote outcomes and optional catalog observation; no Net |
+| `vasweft_service` | Random, Scheduler | Owner incarnation generation, typed binding ownership, admission, remote outcomes and optional catalog observation; no Net |
 | `vasweft_rpc` | Net, Random, Scheduler | Native wire envelopes, TCP connection ownership, concurrent sessions and correlation |
 | `vasweft_topology` | Net, Random, Scheduler | Optional stamped observations, discovery, event journal and subscribers |
 | `shunt` | Net, Random | EPMD, cookie authentication, ETF and supported Erlang distribution |
@@ -125,6 +125,14 @@ on exhausted budget, and never replays work. The build lane constructs and
 runs this consumer from a fresh source workspace, with Scheduler and application
 Stdio only. See the recipe for Blood 0.0.29's local path dependency constraints.
 
+[`examples/bindings`](examples/bindings/README.md) is an independent, network-
+and actor-free consumer of `vasweft_identity` and `vasweft_service`. It uses
+one application-defined binding enum for a direct constant and a mutable
+resource, with typed admission, scoped registration and exact replacement.
+The recipe also shows how to consume these libraries as revision-pinned
+Git subdirectory packages. The local Git fetch path has been exercised;
+remote repository access is still dependent on the consumer's credentials.
+
 ### Federated typed worker
 
 With a disposable local cookie and an already running local EPMD:
@@ -175,6 +183,13 @@ reenter the node; release runs outside the lock. Retirement fences future
 admission, but the old resource remains owned until admitted callbacks end.
 Cancellation of an admitted callback releases its retained binding and execution
 permit when the scope unwinds. It does not undo work already performed.
+`Node.with_registration` is the scoped alternative to an explicitly owned
+lease: register, invoke the callback with an exact reference, then retire
+the registration on scope exit. Return callback failures as values; use
+`register` and `EndpointLease.retire` for explicit failure propagation or
+custom lifetime ownership. The reference types and canonical codec are in
+`vasweft_identity.reference`; equality compares all exact identity fields.
+Only owner incarnation generation uses the service's Random effect.
 Admission does not itself promise acceptance by a worker. A heterogeneous host uses its own linear enum of
 binding choices. `Remote` is a shareable effect service consumed by TCP and Shunt;
 it does not select an execution engine. `Catalog` is a separate effect selected

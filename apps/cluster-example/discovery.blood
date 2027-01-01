@@ -19,7 +19,7 @@ pub fn peers(args: Vec<str>, first: u64) -> Option<Vec<vasweft_rpc.client.Peer>>
     let seen = Map.new<str, bool>()
     for i in 0..((args.len() - first) / 2) {
         let name = args[first + i * 2]
-        if !vasweft_service.reference.valid_name(name) || seen.contains_str(name) { return .None }
+        if !vasweft_identity.reference.valid_name(name) || seen.contains_str(name) { return .None }
         let address: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse(args[first + 1 + i * 2])
         let .Some(addr) = address else { return .None }
         seen.insert_str_view(name, true)
@@ -28,8 +28,8 @@ pub fn peers(args: Vec<str>, first: u64) -> Option<Vec<vasweft_rpc.client.Peer>>
     .Some(peers)
 }
 
-pub fn route(local: vasweft_service.reference.Identity, topology: vasweft_topology.Topology, service: str, payload: [u8]) -> vasweft_service.Outcome needs { std.sys.Net, std.tasks.Tasks } {
-    if !vasweft_service.reference.valid_name(service) || service == "route" || service == "job" || service == "relay" { return vasweft_service.rejected(.Invalid) }
+pub fn route(local: vasweft_identity.reference.Identity, topology: vasweft_topology.Topology, service: str, payload: [u8]) -> vasweft_service.Outcome needs { std.sys.Net, std.tasks.Tasks } {
+    if !vasweft_identity.reference.valid_name(service) || service == "route" || service == "job" || service == "relay" { return vasweft_service.rejected(.Invalid) }
     match topology.unique(service) {
         .Unique(found) => found.invoke(local, payload, 5000),
         .Missing => vasweft_service.rejected(.Missing),
@@ -43,8 +43,8 @@ pub fn inspect(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Random, std.sy
     let .Some(configured) = peers(args, first) else { return 2 }
     let configured: Option<vasweft_rpc.discovery.Directory> = try vasweft_rpc.discovery.directory(configured)
     let .Some(directory) = configured else { return 2 }
-    if !vasweft_service.reference.valid_name(args[1]) { return 2 }
-    let local = vasweft_service.reference.Identity { name: args[1].clone(), incarnation: vasweft_service.reference.incarnation()? }
+    if !vasweft_identity.reference.valid_name(args[1]) { return 2 }
+    let local = vasweft_identity.reference.Identity { name: args[1].clone(), incarnation: vasweft_service.fresh_incarnation()? }
     let observations = directory.refresh(local, 3000)
     if args[0] == "discover" {
         for observation in observations {

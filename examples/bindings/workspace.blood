@@ -1,0 +1,4 @@
+Workspace {
+    members: ["app", "deps/vasweft-identity", "deps/vasweft-service"],
+    toolchain: "0.0.29"
+}

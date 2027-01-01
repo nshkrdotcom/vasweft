@@ -17,7 +17,7 @@ pub fn ledger(worker: pulse.Ref<typed_worker.Command>, managed: bool, payload: [
     let operation = if managed && input == "replace" { typed_worker.Operation.End(.Replace) }
         else if managed && input == "retire" { typed_worker.Operation.End(.Retire) }
         else {
-            if fields.len() < 2 || !vasweft_service.reference.valid_name(fields[1]) { return bad("invalid key") }
+            if fields.len() < 2 || !vasweft_identity.reference.valid_name(fields[1]) { return bad("invalid key") }
             let key = fields[1].clone()
             match fields[0] {
                 "put" => { if fields.len() != 3 || fields[2].len() > 4096 { return bad("invalid value") }; typed_worker.Operation.Put { key, value: fields[2].clone() } },
@@ -56,16 +56,17 @@ pub fn ledger_incarnation(n: vasweft_service.Node<worker_projection.Binding>, re
     pulse.spawn(typed_worker.fresh(), 32, { mut state, move command => typed_worker.handle(mut state, move command, done) }) { worker =>
         let binding = worker_projection.worker_binding(worker)
         defer vasweft_service.Binding.release(move binding)
-        let registered: Option<vasweft_service.EndpointLease<worker_projection.Binding>> = try n.register("ledger", binding)
-        let .Some(lease) = move registered else {
+        let result: Option<LedgerExit> = try n.with_registration("ledger", binding, |_reference| {
+            if announce { let _ = ready.try_send(true) }
+            let reason: Option<typed_worker.Termination> = try done.recv()
+            worker.stop()
+            if std.tasks.scope_cancelled() { return LedgerExit.Cancelled }
+            match reason { .Some(why) => LedgerExit.Ended(why), .None => LedgerExit.Cancelled }
+        })
+        let .Some(exit) = result else {
             if announce { let _ = ready.try_send(false) }
             return LedgerExit.RegistrationFailed
         }
-        defer vasweft_service.EndpointLease.retire(move lease)
-        if announce { let _ = ready.try_send(true) }
-        let reason: Option<typed_worker.Termination> = try done.recv()
-        worker.stop()
-        if std.tasks.scope_cancelled() { return LedgerExit.Cancelled }
-        match reason { .Some(why) => LedgerExit.Ended(why), .None => LedgerExit.Cancelled }
+        exit
     }
 }

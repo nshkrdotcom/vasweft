@@ -3,9 +3,9 @@ namespace vasweft_rpc.client
 // Exercise the production reader, writer, admission and correlation over an
 // actual loopback connection. Gates establish overlap, not relative sleeps.
 priv layer Gated(n: vasweft_service.Node<vasweft_service.Direct>, entered: std.sync.Channel<u8>, first: std.sync.Channel<bool>, second: std.sync.Channel<bool>): vasweft_service.Remote {
-    fn identity() -> vasweft_service.reference.Identity { n.identity.clone() }
-    fn resolve(name: str) -> Option<vasweft_service.reference.Endpoint> { n.resolve(name) }
-    fn invoke(endpoint: vasweft_service.reference.Endpoint, payload: [u8]) -> vasweft_service.Outcome {
+    fn identity() -> vasweft_identity.reference.Identity { n.identity.clone() }
+    fn resolve(name: str) -> Option<vasweft_identity.reference.Endpoint> { n.resolve(name) }
+    fn invoke(endpoint: vasweft_identity.reference.Endpoint, payload: [u8]) -> vasweft_service.Outcome {
         n.invoke(endpoint, payload, { _binding, _name, _generation, data =>
             if data == [1u8] || data == [2u8] {
                 let which = data[0]
@@ -19,7 +19,7 @@ priv layer Gated(n: vasweft_service.Node<vasweft_service.Direct>, entered: std.s
         })
     }
 }
-priv fn one_byte(ref: vasweft_service.reference.Endpoint, byte: u8) -> Operation {
+priv fn one_byte(ref: vasweft_identity.reference.Endpoint, byte: u8) -> Operation {
     let data = std.bytes.Bytes.new()
     data.push_byte(byte)
     call(ref, move data)
@@ -28,7 +28,7 @@ priv fn wait_reply(move ticket: Ticket, byte: u8) -> bool {
     let response = ticket.wait(2000000000)
     response.status == .Completed && response.payload.view_of() == [byte]
 }
-priv fn is_busy(s: Session, ref: vasweft_service.reference.Endpoint) -> bool {
+priv fn is_busy(s: Session, ref: vasweft_identity.reference.Endpoint) -> bool {
     let ticket = s.submit(one_byte(ref, 4)) catch {
         vasweft_rpc.Error.Busy => { return true },
         vasweft_rpc.Error.Configuration | vasweft_rpc.Error.Closed | vasweft_rpc.Error.WrongPeer | vasweft.Error.Truncated | vasweft.Error.Oversize | vasweft.Error.Invalid | vasweft.Error.Closed => { return false }
@@ -82,11 +82,11 @@ priv fn native_overlap() -> bool needs { std.sys.Net, std.sys.Random, std.tasks.
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener)?
-    let local = vasweft_service.reference.Identity { name: "caller", incarnation: vasweft_service.reference.incarnation()? }
+    let local = vasweft_identity.reference.Identity { name: "caller", incarnation: vasweft_service.fresh_incarnation()? }
     run_overlap(n, entered, first, second, listener, port, local)?
 }
 
-priv fn run_overlap(n: vasweft_service.Node<vasweft_service.Direct>, entered: std.sync.Channel<u8>, first: std.sync.Channel<bool>, second: std.sync.Channel<bool>, listener: std.os.Fd, port: u16, local: vasweft_service.reference.Identity) -> bool needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, vasweft.Error, vasweft_rpc.Error, std.tasks.Timeout } {
+priv fn run_overlap(n: vasweft_service.Node<vasweft_service.Direct>, entered: std.sync.Channel<u8>, first: std.sync.Channel<bool>, second: std.sync.Channel<bool>, listener: std.os.Fd, port: u16, local: vasweft_identity.reference.Identity) -> bool needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, vasweft.Error, vasweft_rpc.Error, std.tasks.Timeout } {
     let stopped = std.sync.Channel.new<bool>(1)
     defer { stopped.close(); std.sync.Channel.release(move stopped) }
     provide { Gated(n, entered, first, second), vasweft_service.Catalog.Disabled } {

@@ -50,7 +50,7 @@ priv fn respond(req: vasweft_rpc.message.Request, limits: Limits) -> std.bytes.B
         if found is .Some(ref) { return vasweft_rpc.message.response(id, .Completed, ref.generation, [])? }
         return vasweft_rpc.message.response(id, .Rejected, 0, [])?
     }
-    let endpoint = vasweft_service.reference.Endpoint { node: vasweft_service.Remote.identity().clone(), name: req.name.clone(), generation: req.generation }
+    let endpoint = vasweft_identity.reference.Endpoint { node: vasweft_service.Remote.identity().clone(), name: req.name.clone(), generation: req.generation }
     let result = vasweft_service.invoke_remote(endpoint, req.payload.view_of(), limits.work_ms)
     let status = status(result)
     let generation = if status == .Completed || status == .ApplicationError { req.generation } else { 0u64 }
@@ -96,7 +96,7 @@ priv fn execute_requests(limits: Limits, jobs: std.sync.Channel<vasweft_rpc.mess
 
 priv fn connection(fd: std.os.Fd, limits: Limits) needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } fails { std.sys.IoError, vasweft.Error, std.Malformed, std.tasks.Timeout } {
     with_timeout(std.time.millis(limits.idle_ms)) {
-        let packet = vasweft.recv_frame_range(fd, .Long, 23, 22 + vasweft_service.reference.MAX_NAME)?
+        let packet = vasweft.recv_frame_range(fd, .Long, 23, 22 + vasweft_identity.reference.MAX_NAME)?
         let _ = vasweft_rpc.message.decode_hello(packet.view_of())?
         let hello = vasweft_rpc.message.hello(vasweft_service.Remote.identity())?
         vasweft.send_frame(fd, .Long, hello.view_of())?
