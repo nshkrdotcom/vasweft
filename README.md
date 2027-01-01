@@ -36,8 +36,11 @@ describes the experimental package. Turn 010 extends the native probe to a
 bounded sequence of correlated exchanges on one authenticated connection; it
 passed 19 Blood tests, 39 independent wire tests (twice), zero lint findings
 and stock OTP acceptance in both directions. Turn 011 bounds echo registration
-startup and cancels its listener scope on EPMD connection loss. Run the expanded
-native and live suites after changing the code.
+startup and cancels its listener scope on EPMD connection loss; it passed 20
+Blood tests, 48 independent wire tests twice, zero lint findings and live OTP
+acceptance including actual EPMD loss. Turn 012 shares the outbound registered
+request envelope and correlated reply path across echo and description clients.
+Run the expanded native and live suites after changing the code.
 See the limitations below before experimenting.
 
 ## Build and test
@@ -153,10 +156,23 @@ SHUNT_COOKIE=vasweft_local_dev SHUNT_PROBE_COUNT=3 \
   ./build/probe native_probe shunt_echo echo "hello Blood"
 ```
 
-Expected: one authentication line followed by three echo lines. For unattended
+Expected: one authentication line followed by three echo lines. The second
+native application protocol can also be queried using the same probe:
+
+```sh
+SHUNT_COOKIE=vasweft_local_dev SHUNT_PROBE_MODE=describe SHUNT_PROBE_COUNT=3 \
+  ./build/probe native_probe shunt_echo vasweft_info
+```
+
+Expected: three `describe: vasweft native 1` lines after authentication. In
+this mode omit TEXT; the request is the bare atom `:describe` and the expected
+reply is `{:vasweft, :native, 1}`. This is a native application convention;
+ordinary OTP mailboxes cannot see the REG_SEND control sender. Default mode
+is `echo`. Both modes use one fresh synthetic PID per request and the same
+total deadline; neither supports concurrent requests on the socket. For unattended
 validation use `tests/live.py`, which checks both one-shot and three-request
 Blood-initiated sessions with stock OTP, distinct remote PIDs, duplicate stale
-replies and node-down notification. The client registers an ephemeral listener
+replies and node-down notification. The live suite also checks three description and three echo exchanges with a native acceptor through private EPMD. The client registers an ephemeral listener
 with EPMD for creation/lifetime purposes but does not accept incoming connections.
 
 ### C. Native Blood peer protocol
@@ -185,9 +201,9 @@ apps/peer  -----------------> packages/vasweft -> Blood std.sys.Net
 packages/vasweft/lib.blood    checked cursor, length framing, native protocol
 packages/shunt/lib.blood   EPMD registration, identity, both handshake roles
 packages/shunt/epmd.blood  EPMD lookup
-packages/shunt/probe.blood correlated registered-name echo request/reply
+packages/shunt/probe.blood echo and description application protocols
 packages/shunt/etf.blood   bounded structural ETF scanner, reply encoders
-packages/shunt/dist.blood  authenticated envelopes, RegisteredHandler service
+packages/shunt/dist.blood  registered envelopes, correlated replies, handler service
 apps/echo/handler.blood    demo echo/ping and info application layer
 apps/echo/main.blood       listener, EPMD lifetime, four scoped session workers
 apps/peer/main.blood       one-shot native TCP client and server
@@ -202,7 +218,12 @@ It returns an optional unversioned ETF reply. The adapter validates that
 reply, bounds the complete frame, and sends it only to the authenticated
 control sender. `apps/echo` wires `echo.handler.Demo` using `provide`. This
 is a synchronous application seam, not a mailbox, actor registry, or generic
-remote call API. No Erlang types or dependency in `packages/vasweft`.
+remote call API. The outbound side also factors its registered-name envelope,
+current-PID reply extraction and tick loop into `shunt.dist`; it deals in one
+structurally checked unversioned ETF term at a time, not a typed term tree.
+`shunt.probe` retains the demo echo and description payload policies. The
+connection owner must serialize exchanges, allocate IDs and supply a deadline.
+No Erlang types or dependency in `packages/vasweft`.
 
 ## Limits / safety
 
@@ -213,7 +234,7 @@ remote call API. No Erlang types or dependency in `packages/vasweft`.
 - A node name can be reserved by only one pending or active session. Duplicate connections are closed without replacing the earlier session. Reservations are released on failure, EOF, or timeout. A fresh attempt may need to retry until closure has been observed. No full OTP simultaneous-connect/alive negotiation. A local unauthenticated peer can temporarily reserve a name or occupy a slot.
 - 1 MiB frame limit, 64-level ETF nesting and bounded aggregate arity. No application-level outbound queue. Limits are not a production security audit.
 - ETF is a structural scanner with raw payload preservation, not a complete typed term model or canonicalizing encoder. UTF-8 atoms are length-bounded but not fully semantically validated. Unsupported fun/compressed/record/cache terms are rejected on the echo path. Mandatory flags are advertised to attempt modern OTP negotiation despite this subset; full compatibility is not claimed.
-- The outbound client accepts a matching `SEND` reply for the current synthetic PID and exact binary payload. At most 32 sequential requests per connection; no pipelining, mailbox, generic requests, or remote process creation. Wrong-PID and unrelated control traffic is ignored; a malformed or wrong-payload reply to the current PID aborts the batch. The deadline cannot be extended by ticks, unrelated messages, or a successful earlier exchange. PID correlation is not cryptographic authentication of an application response.
+- The outbound client accepts a matching `SEND` reply for the current synthetic PID and expected application payload (exact binary for echo, fixed description tuple for describe). At most 32 sequential requests per connection; no pipelining, mailbox, arbitrary remote calls, or remote process creation. Wrong-PID and unrelated control traffic is ignored; a malformed or wrong-payload reply to the current PID aborts the batch. The deadline cannot be extended by ticks, unrelated messages, or a successful earlier exchange. PID correlation is not cryptographic authentication of an application response.
 - The demo handles named echo/ping and `vasweft_info`; unknown destination/control operations are ignored. Modern control PIDs for handled names must identify the authenticated node and creation; the echo-specific embedded reply PID must exactly match the sender. Handlers run synchronously on a session worker and are not separately deadline-bounded; long/blocking application code can occupy that slot. The service contract does not bound arbitrary handler allocations or confer an independent security sandbox. No actual Erlang processes, links, monitors, aliases, remote spawn, fragments, atom caches, or supervision are provided. Node-down detection in the live test is performed by stock OTP when the socket closes.
 - MD5 is used only because Erlang distribution requires it; it is not a modern security protocol. `std.Redacted` avoids accidental logging; no memory-zeroization promise.
 

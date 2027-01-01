@@ -532,12 +532,15 @@ class Outbound(unittest.TestCase):
         self.epmd = self.listener()
         self.dist = self.listener()
 
-    def start_probe(self, budget=2500, count=1):
+    def start_probe(self, budget=2500, count=1, mode="echo"):
         env = {**os.environ, "SHUNT_COOKIE": self.cookie,
                "ERL_EPMD_PORT": str(self.epmd.getsockname()[1]),
-               "SHUNT_PROBE_MS": str(budget), "SHUNT_PROBE_COUNT": str(count)}
-        self.proc = subprocess.Popen([str(BIN / "probe"), "native_probe",
-                                      "otp_peer", "echo", self.TEXT],
+               "SHUNT_PROBE_MS": str(budget), "SHUNT_PROBE_COUNT": str(count),
+               "SHUNT_PROBE_MODE": mode}
+        self.mode = mode
+        args = [str(BIN / "probe"), "native_probe", "otp_peer"]
+        args += ["vasweft_info"] if mode == "describe" else ["echo", self.TEXT]
+        self.proc = subprocess.Popen(args,
                                      env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.addCleanup(stop, self.proc)
         self.registration, _ = self.epmd.accept()
@@ -592,7 +595,11 @@ class Outbound(unittest.TestCase):
 
     def request(self, sock, request_id=1):
         sender = pid(request_id, self.LOCAL, CREATION)
-        self.assertEqual(recv_frame(sock, 4), reg("echo", tup(atom("shunt"), atom("echo"), sender, binary(self.TEXT.encode())), sender))
+        if self.mode == "describe":
+            expected = reg("vasweft_info", atom("describe"), sender)
+        else:
+            expected = reg("echo", tup(atom("shunt"), atom("echo"), sender, binary(self.TEXT.encode())), sender)
+        self.assertEqual(recv_frame(sock, 4), expected)
         return sender
 
     def finish(self, success, completed=None, timeout=6):
@@ -603,7 +610,8 @@ class Outbound(unittest.TestCase):
             self.assertNotEqual(self.proc.returncode, 0, (out, err))
         if completed is None:
             completed = 1 if success else 0
-        self.assertEqual(out.splitlines().count(f"echo: {self.TEXT}".encode()), completed, out)
+        line = b"describe: vasweft native 1" if self.mode == "describe" else f"echo: {self.TEXT}".encode()
+        self.assertEqual(out.splitlines().count(line), completed, out)
         if completed:
             self.assertEqual(out.count(b"peer authenticated:"), 1, out)
         self.assertEqual(self.registration.recv(1), b"")
@@ -617,6 +625,76 @@ class Outbound(unittest.TestCase):
         # tick response proves the current exchange accepted unrelated data.
         sock.sendall(b"".join(irrelevant) + frame(b"", 4))
         self.assertEqual(recv_frame(sock, 4), b"")
+
+    def description(self, sender, payload=None):
+        if payload is None:
+            payload = tup(atom("vasweft"), atom("native"), small(1))
+        return frame(response(payload, sender), 4)
+
+    def test_description_batch_correlates_and_accepts_alternate_encoding(self):
+        sock = self.accept_name(self.start_probe(count=3, mode="describe"))
+        self.handshake(sock)
+        first = self.request(sock, 1)
+        self.tick_barrier(sock, self.description(pid(2, self.LOCAL, CREATION)))
+        sock.sendall(self.description(first))
+        second = self.request(sock, 2)
+        self.tick_barrier(sock, self.description(first), self.description(first),
+                          self.description(pid(2, self.LOCAL, CREATION - 1)),
+                          self.description(pid(2, self.LOCAL, CREATION, serial=1)))
+        # Large tuple, long UTF-8 atom and INTEGER_EXT, not bytewise equality.
+        alternate = b"i" + u32(3) + b"v" + u16(7) + b"vasweft" + atom("native") + b"b" + u32(1)
+        sock.sendall(self.description(second, alternate))
+        third = self.request(sock, 3)
+        self.tick_barrier(sock, self.description(second))
+        sock.sendall(self.description(third))
+        self.finish(True, completed=3)
+        self.assertEqual(sock.recv(1), b"")
+
+    def test_description_wrong_version_stops_batch(self):
+        sock = self.accept_name(self.start_probe(count=3, mode="describe"))
+        self.handshake(sock)
+        sock.sendall(self.description(self.request(sock, 1)))
+        second = self.request(sock, 2)
+        sock.sendall(self.description(second, tup(atom("vasweft"), atom("native"), small(2))))
+        self.finish(False, completed=1)
+        self.assertEqual(sock.recv(1), b"")
+
+    def test_description_matching_trailing_term_rejected(self):
+        sock = self.accept_name(self.start_probe(mode="describe"))
+        self.handshake(sock)
+        sender = self.request(sock)
+        sock.sendall(self.description(sender, tup(atom("vasweft"), atom("native"), small(1)) + b"j"))
+        self.finish(False)
+        self.assertEqual(sock.recv(1), b"")
+
+    def test_description_matching_unsupported_term_rejected(self):
+        sock = self.accept_name(self.start_probe(mode="describe"))
+        self.handshake(sock)
+        sender = self.request(sock)
+        sock.sendall(self.description(sender, b"P"))
+        self.finish(False)
+        self.assertEqual(sock.recv(1), b"")
+
+    def test_description_matching_echo_protocol_rejected(self):
+        sock = self.accept_name(self.start_probe(mode="describe"))
+        self.handshake(sock)
+        sender = self.request(sock)
+        sock.sendall(self.echo_reply(sender))
+        self.finish(False)
+        self.assertEqual(sock.recv(1), b"")
+
+    def test_probe_mode_and_description_args_rejected_before_network(self):
+        import select
+        for mode, extra in (("invalid", []), ("describe", ["ignored"])):
+            with self.subTest(mode=mode):
+                env = {**os.environ, "SHUNT_COOKIE": self.cookie,
+                       "ERL_EPMD_PORT": str(self.epmd.getsockname()[1]),
+                       "SHUNT_PROBE_MODE": mode}
+                proc = subprocess.run([str(BIN / "probe"), "native_probe", "otp_peer",
+                                       "vasweft_info", *extra], env=env, capture_output=True, timeout=3)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertNotIn(b"peer authenticated:", proc.stdout)
+                self.assertFalse(select.select([self.epmd], [], [], 0)[0])
 
     def test_batch_distinct_pids_ignore_duplicate_and_wrong_replies(self):
         sock = self.accept_name(self.start_probe(count=3))
@@ -690,7 +768,8 @@ class Outbound(unittest.TestCase):
             with self.subTest(count=count):
                 env = {**os.environ, "SHUNT_COOKIE": self.cookie,
                        "ERL_EPMD_PORT": str(self.epmd.getsockname()[1]),
-                       "SHUNT_PROBE_COUNT": count, "SHUNT_PROBE_MS": "2500"}
+                       "SHUNT_PROBE_COUNT": count, "SHUNT_PROBE_MS": "2500",
+                       "SHUNT_PROBE_MODE": "echo"}
                 proc = subprocess.run([str(BIN / "probe"), "native_probe",
                                        "otp_peer", "echo", self.TEXT],
                                       env=env, capture_output=True, timeout=3)

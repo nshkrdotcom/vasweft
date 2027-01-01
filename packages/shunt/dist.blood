@@ -31,6 +31,63 @@ priv fn send_reply(sender: [u8], payload: [u8]) -> std.bytes.Bytes fails { shunt
     out
 }
 
+/// Encode one registered-name request carrying a structurally checked,
+/// unversioned ETF term. The caller owns the synthetic PID sequence and the
+/// authenticated connection. This does not create a process or mailbox.
+pub fn registered_request(local: shunt.Identity, destination: str, id: u32, payload: [u8]) -> std.bytes.Bytes fails { shunt.Error, vasweft.Error } {
+    if destination.len() == 0 || id == 0 { fail shunt.Error.Malformed }
+    if payload.len() > vasweft.MAX_FRAME { fail vasweft.Error.Oversize }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([112u8, 131, 104, 4, 97, 6])
+    shunt.etf.push_pid(mut out, local, id, 0)?
+    shunt.etf.push_atom(mut out, "")?
+    shunt.etf.push_atom(mut out, destination)?
+    out.push_byte(131)
+    if payload.len() > vasweft.MAX_FRAME - out.len() { fail vasweft.Error.Oversize }
+    let c = vasweft.Cursor {}
+    let _ = shunt.etf.term(mut c, payload)?
+    if c.pos != payload.len() { fail shunt.Error.Malformed }
+    out.push_bytes(payload)
+    out
+}
+
+/// Extract one owned, unversioned ETF reply for the current synthetic PID.
+/// Unrelated control messages and other PIDs remain ignored. A SEND to the
+/// current PID must contain exactly one supported term. Application meaning
+/// is deliberately left to the caller; this is not semantic ETF validation.
+pub fn correlated_reply(packet: [u8], local: shunt.Identity, id: u32) -> Option<std.bytes.Bytes> fails { shunt.Error, vasweft.Error } {
+    if packet.len() > vasweft.MAX_FRAME { fail vasweft.Error.Oversize }
+    if id == 0 { fail shunt.Error.Malformed }
+    let c = vasweft.Cursor {}
+    if c.byte(packet)? != 112 || c.byte(packet)? != 131 { fail shunt.Error.Unsupported }
+    let n = shunt.etf.tuple_arity(mut c, packet)?
+    if n == 0 { fail shunt.Error.Malformed }
+    if c.byte(packet)? != 97 || c.byte(packet)? != 2 { return .None }
+    if n != 3 { fail shunt.Error.Malformed }
+    let _ = shunt.etf.atom(mut c, packet)?
+    let target = shunt.etf.pid(mut c, packet)?
+    if !shunt.etf.matches_pid(target, local, id, 0)? { return .None }
+    if c.byte(packet)? != 131 { fail shunt.Error.Malformed }
+    let payload = shunt.etf.term(mut c, packet)?
+    if c.pos != packet.len() { fail shunt.Error.Malformed }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(payload)
+    .Some(out)
+}
+
+/// Wait for the current PID under the connection owner's total deadline.
+/// Only one request may be outstanding; ticks do not complete an exchange.
+/// On failure the owner must close the connection, not retry or reuse an id.
+pub fn await_reply(fd: std.os.Fd, local: shunt.Identity, id: u32) -> std.bytes.Bytes needs { std.sys.Net } fails { shunt.Error, vasweft.Error, std.sys.IoError } {
+    if id == 0 { fail shunt.Error.Malformed }
+    loop {
+        let packet = vasweft.recv_frame(fd, .Long)?
+        if packet.len() == 0 {
+            vasweft.send_frame(fd, .Long, [])?
+        } else if correlated_reply(packet.view_of(), local, id)? is .Some(payload) { return payload }
+    }
+}
+
 /// Pass-through distribution envelope and registered-name routing only.
 /// Unknown destinations and unsupported operations remain ignored. Ticks do
 /// not reach the handler. Authentication and the response target are not under
@@ -122,4 +179,42 @@ test "a handler cannot return multiple ETF terms" {
         let bad: Option<Option<std.bytes.Bytes>> = try reply(packet.view_of(), peer)
         assert bad.is_none()
     }
+}
+
+test "outbound registered request and correlated reply carry arbitrary supported terms" {
+    let local = shunt.Identity { name: "peer@127.0.0.1", creation: 7 }
+    let payload = [104u8, 2, 97, 42, 106]
+    let req = registered_request(local, "raw", 1, payload)?
+    let expected = fixture(local, "raw", payload)?
+    assert req.view_of() == expected.view_of()
+    provide { TestEcho } {
+        let .Some(response) = reply(req.view_of(), local)? else { assert false; return }
+        assert correlated_reply(response.view_of(), local, 2)?.is_none()
+        let .Some(term) = correlated_reply(response.view_of(), local, 1)? else { assert false; return }
+        assert term.view_of() == payload
+    }
+}
+
+test "outbound registered envelopes reject invalid terms and exact frame overflow" {
+    let local = shunt.Identity { name: "p@127.0.0.1", creation: 7 }
+    let empty: Option<std.bytes.Bytes> = try registered_request(local, "raw", 1, [])
+    let trailing: Option<std.bytes.Bytes> = try registered_request(local, "raw", 1, [97u8, 1, 106])
+    let unsupported: Option<std.bytes.Bytes> = try registered_request(local, "raw", 1, [80u8])
+    let zero: Option<std.bytes.Bytes> = try registered_request(local, "raw", 0, [106u8])
+    assert empty.is_none() && trailing.is_none() && unsupported.is_none() && zero.is_none()
+    let base_frame = registered_request(local, "raw", 1, [106u8])?
+    // Replace the one-byte NIL with a binary that exactly fills the frame.
+    let n = vasweft.MAX_FRAME - (base_frame.len() - 1) - 5
+    let term = std.bytes.Bytes.with_capacity(n + 6)
+    term.push_byte(109)
+    term.push_u32_be(n.to_u32())
+    for _i in 0..n { term.push_byte(42) }
+    assert registered_request(local, "raw", 1, term.view_of())?.len() == vasweft.MAX_FRAME
+    let larger = std.bytes.Bytes.with_capacity(n + 6)
+    larger.push_byte(109)
+    larger.push_u32_be((n + 1).to_u32())
+    larger.push_bytes(term.view_of()[5..term.len()])
+    larger.push_byte(0)
+    let oversized: Option<std.bytes.Bytes> = try registered_request(local, "raw", 1, larger.view_of())
+    assert oversized.is_none()
 }

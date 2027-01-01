@@ -5,7 +5,8 @@ priv struct Request {
     target: str,
     destination: str,
     text: str,
-    count: u64
+    count: u64,
+    describe: bool
 }
 
 /// Register a short-lived hidden node, discover a peer, and initiate a
@@ -30,21 +31,29 @@ priv fn run(req: Request, cookie: std.Redacted<str>, port: u16) needs { std.sys.
     // One outstanding request, distinct PID per request, same payload by
     // design: replay of the previous payload cannot satisfy the new request.
     for i in 0..req.count {
-        shunt.probe.exchange(fd, local, req.destination, bytes, (i + 1).to_u32())?
-        std.sys.Stdio.write_out("echo: ${req.text}\n")?
+        if req.describe {
+            shunt.probe.describe(fd, local, req.destination, (i + 1).to_u32())?
+            std.sys.Stdio.write_out("describe: vasweft native 1\n")?
+        } else {
+            shunt.probe.exchange(fd, local, req.destination, bytes, (i + 1).to_u32())?
+            std.sys.Stdio.write_out("echo: ${req.text}\n")?
+        }
     }
 }
 
 pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, std.os.Errno, shunt.Error, vasweft.Error, std.tasks.Timeout } {
     let args = std.os.args()
     if args.len() != 3 && args.len() != 4 {
-        std.sys.Stdio.write_out("usage: probe ALIVE TARGET_ALIVE REGISTERED_NAME [TEXT] (loopback; SHUNT_COOKIE required; optional SHUNT_PROBE_COUNT=1..32)\n")?
+        std.sys.Stdio.write_out("usage: probe ALIVE TARGET_ALIVE REGISTERED_NAME [TEXT] (loopback; SHUNT_COOKIE required; optional SHUNT_PROBE_COUNT=1..32, SHUNT_PROBE_MODE=echo|describe)\n")?
         return 2
     }
     let alive = args[0]
     let target = args[1]
     let dest = args[2]
     let text = if args.len() == 4 { args[3] } else { "hello" }
+    let mode = std.sys.Env.var("SHUNT_PROBE_MODE") ?? "echo"
+    if mode != "echo" && mode != "describe" { return 2 }
+    if mode == "describe" && args.len() != 3 { return 2 }
     let .Some(secret) = std.sys.Env.var("SHUNT_COOKIE") else { return 2 }
     if secret.len() == 0 || secret.len() > 255 || alive == target { return 2 }
     let cookie = std.Redacted.new(move secret)
@@ -54,7 +63,7 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.St
     if port == 0 || port > 65535 || budget < 50 || budget > 600000 || count == 0 || count > shunt.probe.MAX_REQUESTS { return 2 }
     provide { std.tasks.PoolTasks } {
         with_timeout(std.time.millis(budget.to_i64())) {
-            run(Request { alive: alive.clone(), target: target.clone(), destination: dest.clone(), text: text.clone(), count: count }, cookie, port.to_u16())?
+            run(Request { alive: alive.clone(), target: target.clone(), destination: dest.clone(), text: text.clone(), count: count, describe: mode == "describe" }, cookie, port.to_u16())?
         }
     }
     0

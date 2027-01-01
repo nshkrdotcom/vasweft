@@ -109,7 +109,7 @@ def main():
             text = "outbound-vasweft-λ"
             outbound_env = {**env, "SHUNT_OUTBOUND_NODE": f"{native_alive}@{host}",
                             "SHUNT_OUTBOUND_TEXT": text, "SHUNT_PROBE_MS": "10000",
-                            "SHUNT_PROBE_COUNT": str(count)}
+                            "SHUNT_PROBE_COUNT": str(count), "SHUNT_PROBE_MODE": "echo"}
             service, service_lines = start(["elixir", "--name", f"{target_alive}@{host}",
                 "--cookie", cookie, str(ROOT / "tests/live_outbound.exs")], outbound_env, "otp-service", procs)
             expect(service_lines, "VASWEFT_OUTBOUND_READY", 25)
@@ -124,6 +124,30 @@ def main():
             if service.wait(timeout=5) != 0:
                 raise RuntimeError("OTP outbound service failed")
             print(f"PASS: Blood-initiated EPMD lookup, hidden connection, {count} correlated echo(es), and nodedown")
+        # A real native client talks to the existing native application using
+        # the second, bare-atom protocol and the same Shunt outbound envelope.
+        # OTP's ordinary mailbox cannot see REG_SEND's control sender, so this
+        # particular application convention is not an OTP mailbox protocol.
+        info_alive = "vasweft_info_" + secrets.token_hex(4)
+        info_echo, info_lines = start([str(BIN / "echo"), info_alive, host], env, "blood-info", procs)
+        expect(info_lines, "listening:", 5)
+        for mode, destination, extra, marker in (
+            ("describe", "vasweft_info", [], "describe: vasweft native 1"),
+            ("echo", "echo", ["native-reuse"], "echo: native-reuse"),
+        ):
+            native_alive = "vasweft_native_" + secrets.token_hex(4)
+            native_env = {**env, "SHUNT_PROBE_MODE": mode, "SHUNT_PROBE_COUNT": "3", "SHUNT_PROBE_MS": "10000"}
+            client, client_lines = start([str(BIN / "probe"), native_alive, info_alive,
+                destination, *extra], native_env, f"blood-{mode}", procs)
+            for _ in range(3):
+                expect(client_lines, marker, 10)
+            if client.wait(timeout=5) != 0:
+                raise RuntimeError(f"native {mode} client failed")
+            if info_echo.poll() is not None:
+                raise RuntimeError("native handler listener exited during probe")
+        info_echo.terminate()
+        info_echo.wait(timeout=5)
+        print("PASS: native Shunt client/acceptor, three description and three echo exchanges")
         # Finally verify the new lifetime policy against the actual daemon.
         # No other distribution node is needed here; the earlier OTP clients
         # already finished, so their own EPMD behavior cannot mask the result.
