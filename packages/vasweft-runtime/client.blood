@@ -267,7 +267,7 @@ pub fn invoke_named(peer: Peer, local: vasweft_runtime.message.Identity, service
 
 /// The catalog is a read-only control operation on the existing multiplexed
 /// session. It neither invokes a handler nor spends an application permit.
-pub fn Session.catalog(s: Session, budget_ms: i64) -> Option<vasweft.endpoint.Snapshot> {
+pub fn Session.catalog(s: Session, budget_ms: i64) -> Option<vasweft_identity.endpoint.Snapshot> {
     if budget_ms <= 0 || budget_ms.to_u64() > std.u64.MAX / 1000000 { return .None }
     let op = Operation { name: "catalog", target: s.remote.name.clone(), incarnation: s.remote.incarnation, generation: 0, kind: .Catalog, payload: std.bytes.Bytes.new() }
     let submitted: Option<Ticket> = try s.submit(move op)
@@ -303,7 +303,7 @@ pub fn Session.watch(s: Session, since_revision: u64, wait_ms: u32, budget_ms: i
     let response = ticket.wait(budget_ms.to_u64() * 1000000)
     if response.status == .Busy { return .Busy }
     if response.status != .Completed || response.generation != 0 { return .Invalid }
-    let snapshot: Option<vasweft.endpoint.Snapshot> = try vasweft_runtime.message.decode_catalog(response.payload.view_of())
+    let snapshot: Option<vasweft_identity.endpoint.Snapshot> = try vasweft_runtime.message.decode_catalog(response.payload.view_of())
     if snapshot is .Some(catalog) {
         if catalog.revision <= since_revision { return .Invalid }
         return .Changed(catalog)

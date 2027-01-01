@@ -1,0 +1,48 @@
+namespace cluster_example.topology
+
+priv fn event_name(kind: vasweft_topology.EventKind) -> str {
+    match kind {
+        .PeerAdded => "peer-added", .PeerRemoved => "peer-removed", .PeerRetargeted => "peer-retargeted",
+        .NodeObserved => "observed", .NodeUnreachable => "unreachable", .WrongIdentity => "wrong-identity", .NoCatalog => "no-catalog",
+        .IncarnationChanged => "incarnation-changed", .EndpointRegistered => "registered", .EndpointRetired => "retired", .EndpointInvalidated => "invalidated"
+    }
+}
+priv fn show(event: vasweft_topology.Event) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let kind = event_name(event.kind)
+    if event.endpoint is .Some(ref) {
+        std.sys.Stdio.write_out("event $kind ${event.peer} ${ref.name} ${ref.generation}\n")?
+    } else { std.sys.Stdio.write_out("event $kind ${event.peer}\n")? }
+}
+/// Continuous catalog/lifecycle stream for applications and operators.
+/// The user owns termination; overflow returns an explicit fresh baseline.
+pub fn watch(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.os.Errno, std.sys.IoError, vasweft_topology.Error } {
+    let .Some(peers) = cluster_example.discovery.peers(args, 2) else { return 2 }
+    if peers.is_empty() || !vasweft_runtime.message.valid_name(args[1]) { return 2 }
+    let t = vasweft_topology.topology(peers.len())?
+    defer vasweft_topology.Topology.close(move t)
+    let (sub, _) = t.subscribe()
+    defer vasweft_topology.Subscription.close(move sub)
+    for peer in peers { t.configure(peer)? }
+    let local = vasweft_runtime.message.Identity { name: args[1].clone(), incarnation: vasweft_runtime.message.incarnation()? }
+    scope {
+        let observer = fork { t.run(local)? }
+        defer std.tasks.Task.cancel(move observer)
+        std.sys.Stdio.write_out("watch-ready\n")?
+        while !std.tasks.scope_cancelled() {
+            match sub.next(t, 1000) {
+                .Events(events) => { for event in events { show(event)? } },
+                .ObservationGap(views) => {
+                    std.sys.Stdio.write_out("observation-gap\n")?
+                    for view in views {
+                        if view.catalog is .Some(c) {
+                            for e in c.snapshot.entries { std.sys.Stdio.write_out("snapshot ${view.peer.name} ${e.name} ${e.generation}\n")? }
+                        }
+                    }
+                },
+                .Closed => { return 1 },
+                _ => {}
+            }
+        }
+    }
+    0
+}

@@ -1,0 +1,331 @@
+/// News of an actor that ended, for the actors that [[Me.watch]] it.
+///
+/// Blood can't store values of different types together, so the actor that is watched knows its watchers
+/// by number only: a [[Hub]] and a [[Ticket]]. The message itself waits in the watcher's [[Drawer]], and a
+/// worker of the watcher's pool, which knows its type, delivers it.
+namespace pulse
+
+/// What the workers of a pool tell each other, and what the watchers from other pools reach.
+///
+/// Only the worker that holds `searching` looks around for work. It calls another one, asleep on `bell`,
+/// when it found some and there's more. So a light load keeps few workers awake.
+///
+/// `busy` counts the actors that have a turn coming or running, and the tickets. At 0, nothing is left
+/// to do.
+priv struct Hub {
+    // Every worker that looks for work reads these two.
+    ticketed: std.sync.Atomic<u64>,
+    /// When the first of `dues` is due.
+    next: std.sync.Atomic<u64>,
+    bell: std.sync.Channel<u64>,
+    quiet: std.sync.Channel<u64>,
+    tickets: std.sync.Mutex<Vec<Ticket>>,
+    last_watch: std.sync.Atomic<u64>,
+    /// What the clock will hand over.
+    dues: std.sync.Mutex<Vec<Due>>,
+    /// Until when the worker that watches the clock sleeps.
+    watched: std.sync.Atomic<u64>,
+    // Every message changes these. They're far from the first two, or each change would slow down every
+    // worker that looks.
+    ending: std.sync.Atomic<u32>,
+    searching: std.sync.Atomic<u32>,
+    asleep: std.sync.Atomic<u32>,
+    busy: std.sync.Atomic<u64>,
+}
+
+/// Which message to deliver: the one at `at` in that [[Drawer]], if its number is `watch`. Numbers are
+/// never used twice in a pool, so an actor that took over the drawer of another can't get its news.
+@derive(Copy)
+priv struct Ticket { drawer: u64, at: u64, watch: u64 }
+
+/// Tells one watcher.
+priv struct Notice { hub: std.sync.Shared<Hub>, ticket: Ticket }
+
+/// Who wants to know when an actor from [[spawn]] ends.
+priv struct End { ended: bool, notices: Vec<Notice> }
+
+/// A message that waits for a [[Ticket]]. Without a message, the place is free.
+priv struct Watch<M> { id: u64, msg: Option<M> }
+
+/// The messages that wait for one actor, the one in `seat`. It's on the same [[Shelf]], and emptied under
+/// the lock that frees the seat, so nothing in it can reach the next actor there.
+///
+/// An [[Inbox]] can't hold them: the type of a [[Ref]] would nest too deep (wiki/decisions/0014-depth.md).
+priv struct Drawer<M> { seat: u64, watches: Vec<Watch<M>>, free: Vec<u64> }
+
+/// The part of an [[Inbox]] that few actors need: senders waiting for room, and who to tell when it ends.
+/// It's made when first used, and only touched under the inbox's lock, so its own is always free.
+priv struct Aside { waiting: Vec<std.sync.Shared<std.sync.WaitFlag>>, notices: Vec<Notice> }
+
+/// For an actor without a [[Drawer]]. The others are numbered from 1.
+priv const NO_DRAWER: u32 = 0
+
+priv fn new_hub() -> std.sync.Shared<Hub> {
+    std.sync.Shared.new(Hub {
+        bell: std.sync.Channel.new<u64>(1),
+        quiet: std.sync.Channel.new<u64>(1),
+        searching: std.sync.Atomic.new<u32>(0),
+        asleep: std.sync.Atomic.new<u32>(0),
+        busy: std.sync.Atomic.new<u64>(0),
+        ending: std.sync.Atomic.new<u32>(0),
+        tickets: std.sync.Mutex.new<Vec<Ticket>>([]),
+        ticketed: std.sync.Atomic.new<u64>(0),
+        last_watch: std.sync.Atomic.new<u64>(0),
+        dues: std.sync.Mutex.new<Vec<Due>>([]), next: std.sync.Atomic.new<u64>(NEVER), watched: std.sync.Atomic.new<u64>(NEVER),
+    })
+}
+
+priv fn drop_hub(move hub: std.sync.Shared<Hub>) {
+    std.sync.Shared.release_with<Hub>(move hub) { move h =>
+        let Hub { bell, quiet, searching: _, asleep: _, busy: _, ending: _, tickets, ticketed: _, last_watch: _, dues, next: _, watched: _ } = move h
+        let _ = std.sync.Mutex.into_inner(move tickets)
+        let _ = std.sync.Mutex.into_inner(move dues)
+        std.sync.Channel.release(move bell)
+        std.sync.Channel.release(move quiet)
+    }
+}
+
+/// Wakes a worker, unless one already looks for work or none sleeps.
+priv fn call_worker(h: Hub) {
+    std.sync.fence(std.sync.Ordering.SeqCst)
+    if h.asleep.load(std.sync.Ordering.SeqCst) == 0 || h.searching.load(std.sync.Ordering.SeqCst) != 0 { return }
+    if take_search(h) { let _ = h.bell.try_send(1); () }
+}
+
+priv fn take_search(h: Hub) -> bool {
+    let (_, mine) = h.searching.compare_exchange(0, 1, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+    mine
+}
+
+/// One thing less to do. The last one lets a pool that is ending go on.
+priv fn one_done(h: Hub) {
+    if h.busy.fetch_sub(1, std.sync.Ordering.SeqCst) == 1 && h.ending.load(std.sync.Ordering.SeqCst) == 1 {
+        let _ = h.quiet.try_send(1)
+        ()
+    }
+}
+
+/// Leaves tickets that `busy` counts already.
+priv fn leave(h: Hub, new: Vec<Ticket>) {
+    h.tickets.with { mut all =>
+        for t in new { all.push(t) }
+        let _ = h.ticketed.fetch_add(new.len(), std.sync.Ordering.SeqCst)
+    }
+}
+
+priv fn drop_notice(move n: Notice) { drop_hub(move n.hub) }
+
+/// Hands the ticket to the watcher's pool. It counts as work there, so a pool can't end in between.
+priv fn tell_watcher(move n: Notice) {
+    let ticket = n.ticket
+    n.hub.with { h =>
+        let _ = h.busy.fetch_add(1, std.sync.Ordering.SeqCst)
+        leave(h, [ticket])
+        call_worker(h)
+    }
+    drop_notice(move n)
+}
+
+/// Sends `msg` to this actor when the one behind `other` ends, for whatever reason, or at once if it
+/// already did. It comes after everything the other one sent here, and always finds room. News of two
+/// actors can come in either order.
+///
+/// Watching keeps neither actor alive: one that nobody has an address of still ends. An actor that wants
+/// to hear the news anyway keeps [[Me.address]] in its state. But an address of `other` inside `msg` does
+/// keep `other` alive, until it's told to stop.
+pub fn Me.watch<M: ?Discard + std.Portable + std.Storable + Message, S: ?Discard + std.Portable + std.Storable, N: ?Discard + std.Portable + std.Storable + Message>(
+    me: Me<M, S>,
+    other: Ref<N>,
+    move msg: M,
+) {
+    let hub = me.pool.line.with { l => l.hub.share() }
+    let ticket = keep_message(me, move msg)
+    let notice: Option<Notice> = .Some(Notice { hub, ticket })
+    match other.to {
+        .Sink { mailbox: _, end } => end.with_mutex { mut e => sign_up(mut e, mut notice) },
+        .Door(d) => d.inbox.with_mutex { mut i => if !i.ended { add_notice(mut i, mut notice) } },
+    }
+    // Too late to sign up. This actor is in its turn, so it will look in its inbox again before it ends.
+    match move notice {
+        .Some(n) => {
+            me.pool.line.with { l => me.pool.seats.with { s => deliver_one(l, s, n.ticket) } }
+            drop_notice(move n)
+        },
+        .None => (),
+    }
+}
+
+/// Puts `msg` in the actor's drawer until [[deliver]] gets the ticket. This is the one place that locks a
+/// shelf inside an inbox; nobody does it the other way round.
+priv fn keep_message<M: ?Discard + std.Portable + std.Storable + Message, S: ?Discard + std.Portable + std.Storable>(me: Me<M, S>, move msg: M) -> Ticket {
+    let id = me.pool.line.with { l => l.hub.with { h => h.last_watch.fetch_add(1, std.sync.Ordering.Relaxed) } }
+    let new: Option<Watch<M>> = .Some(Watch<M> { id, msg: .Some(move msg) })
+    let (drawer, at) = me.turn.inbox.with_mutex { mut i =>
+        let has = i.drawer
+        let (drawer, at) = me.pool.seats.with { s =>
+            s.shelves[me.turn.seat % SHELVES].with { mut on => add_watch(mut on, me.turn.seat, has, mut new) }
+        }
+        i.drawer = drawer
+        (drawer, at)
+    }
+    match move new { .Some(w) => drop_watch(move w), .None => () }
+    Ticket { drawer: me.turn.seat % SHELVES + SHELVES * (drawer.to_u64() - 1), at, watch: id }
+}
+
+priv fn sign_up(mut end: End, mut notice: Option<Notice>) {
+    if end.ended { return }
+    match move std.mem.replace(mut notice, .None) { .Some(n) => end.notices.push(move n), .None => () }
+}
+
+/// Marks an actor as ended and returns who to [[tell_watcher]]. The second time there's nobody left.
+priv fn close_end(mut end: End) -> Vec<Notice> {
+    end.ended = true
+    std.mem.replace(mut end.notices, [])
+}
+
+priv fn tell_watchers(move notices: Vec<Notice>) { for n in move notices { tell_watcher(move n) } }
+
+/// Moves the messages whose actors ended into the inboxes of their watchers.
+priv fn deliver<M: ?Discard + std.Portable + std.Storable + Message, S: ?Discard + std.Portable + std.Storable>(l: Line, s: Seats<M, S>, h: Hub) {
+    let tickets: Vec<Ticket> = []
+    h.tickets.with { mut all =>
+        std.mem.swap(mut all, mut tickets)
+        let _ = h.ticketed.fetch_sub(tickets.len(), std.sync.Ordering.SeqCst)
+    }
+    for t in tickets {
+        deliver_one(l, s, t)
+        one_done(h)
+    }
+}
+
+/// Nothing is there any more if the watcher ended, and it takes no news if it was told to stop.
+priv fn deliver_one<M: ?Discard + std.Portable + std.Storable + Message, S: ?Discard + std.Portable + std.Storable>(l: Line, s: Seats<M, S>, t: Ticket) {
+    let news: Option<M> = .None
+    let to: Option<std.sync.Shared<std.sync.Mutex<Inbox<M>>>> = .None
+    let seat = s.shelves[t.drawer % SHELVES].with { mut on =>
+        let seat = on.drawers[t.drawer / SHELVES].seat
+        let found = take_watch(mut on.drawers[t.drawer / SHELVES], t)
+        std.mem.swap(mut news, mut found)
+        match move found { .Some(m) => Message.decline(move m), .None => () }
+        // Without a message, the seat may belong to another actor by now. Leave it alone.
+        if news is .None { return seat }
+        let inbox: Option<std.sync.Shared<std.sync.Mutex<Inbox<M>>>> = match on.seats[seat / SHELVES].inbox { .Some(i) => .Some(i.share()), .None => .None }
+        std.mem.swap(mut to, mut inbox)
+        match move inbox { .Some(i) => drop_inbox(move i), .None => () }
+        seat
+    }
+    match move to {
+        .Some(inbox) => {
+            let joins = inbox.with_mutex { mut i =>
+                if news is .None || !i.open { false } else {
+                    match move std.mem.replace(mut news, .None) { .Some(m) => i.items.push(move m), .None => () }
+                    let joins = !i.queued
+                    i.queued = true
+                    if joins { l.hub.with { h => let _ = h.busy.fetch_add(1, std.sync.Ordering.SeqCst); () } }
+                    joins
+                }
+            }
+            if joins { join_line(l, seat) }
+            drop_inbox(move inbox)
+        },
+        .None => (),
+    }
+    match move news { .Some(m) => Message.decline(move m), .None => () }
+}
+
+priv fn need_aside<M: ?Discard + std.Portable + std.Storable + Message>(mut i: Inbox<M>) {
+    if i.aside is .Some(_) { return }
+    let new: Option<std.sync.Shared<std.sync.Mutex<Aside>>> = .Some(std.sync.Shared.new_mutex(Aside { waiting: [], notices: [] }))
+    std.mem.swap(mut i.aside, mut new)
+    match move new { .Some(a) => drop_aside(move a), .None => () }
+}
+
+priv fn add_waiting<M: ?Discard + std.Portable + std.Storable + Message>(mut i: Inbox<M>, mut one: Option<std.sync.Shared<std.sync.WaitFlag>>) {
+    if one is .None { return }
+    need_aside(mut i)
+    if i.aside is .Some(a) {
+        a.with_mutex { mut x => match move std.mem.replace(mut one, .None) { .Some(it) => x.waiting.push(move it), .None => () } }
+    }
+}
+
+/// Puts the new one in the drawer of the actor in `seat`, or in a free drawer if it has none. Returns the
+/// number of the drawer, and the place in it.
+priv fn add_watch<M: ?Discard + std.Portable + std.Storable + Message, S: ?Discard + std.Portable + std.Storable>(mut on: Shelf<M, S>, seat: u64, has: u32, mut one: Option<Watch<M>>) -> (u32, u64) {
+    let drawer = if has != NO_DRAWER { has.to_u64() - 1 } else {
+        match try on.free_drawers.pop() {
+            .Ok(n) => n,
+            .Err(_) => {
+                on.drawers.push(Drawer<M> { seat, watches: [], free: [] })
+                on.drawers.len() - 1
+            },
+        }
+    }
+    on.drawers[drawer].seat = seat
+    let at = place_watch(mut on.drawers[drawer], mut one)
+    ((drawer + 1).to_u32(), at)
+}
+
+/// Puts the new one in a free place, and returns which.
+priv fn place_watch<M: ?Discard + std.Portable + std.Storable + Message>(mut d: Drawer<M>, mut one: Option<Watch<M>>) -> u64 {
+    match move std.mem.replace(mut one, .None) {
+        .None => 0,
+        .Some(w) => match try d.free.pop() {
+            .Ok(at) => {
+                let empty = move w
+                std.mem.swap(mut d.watches[at], mut empty)
+                drop_watch(move empty)
+                at
+            },
+            .Err(_) => {
+                d.watches.push(move w)
+                d.watches.len() - 1
+            },
+        },
+    }
+}
+
+/// Takes everything out of a drawer, and frees it for another actor of this shelf.
+priv fn empty_drawer<M: ?Discard + std.Portable + std.Storable + Message, S: ?Discard + std.Portable + std.Storable>(mut on: Shelf<M, S>, drawer: u32, mut into: Vec<Watch<M>>) {
+    if drawer == NO_DRAWER { return }
+    let at = drawer.to_u64() - 1
+    std.mem.swap(mut on.drawers[at].watches, mut into)
+    on.drawers[at].free = []
+    on.free_drawers.push(at)
+}
+
+priv fn add_notice<M: ?Discard + std.Portable + std.Storable + Message>(mut i: Inbox<M>, mut one: Option<Notice>) {
+    need_aside(mut i)
+    if i.aside is .Some(a) {
+        a.with_mutex { mut x => match move std.mem.replace(mut one, .None) { .Some(it) => x.notices.push(move it), .None => () } }
+    }
+}
+
+priv fn take_waiting<M: ?Discard + std.Portable + std.Storable + Message>(mut i: Inbox<M>, mut into: Vec<std.sync.Shared<std.sync.WaitFlag>>) {
+    if i.aside is .Some(a) { a.with_mutex { mut x => std.mem.swap(mut x.waiting, mut into) } }
+}
+
+priv fn take_notices<M: ?Discard + std.Portable + std.Storable + Message>(mut i: Inbox<M>, mut into: Vec<Notice>) {
+    if i.aside is .Some(a) { a.with_mutex { mut x => std.mem.swap(mut x.notices, mut into) } }
+}
+
+/// Takes the message of a ticket, if it's still there.
+priv fn take_watch<M: ?Discard + std.Portable + std.Storable + Message>(mut d: Drawer<M>, t: Ticket) -> Option<M> {
+    if t.at >= d.watches.len() || d.watches[t.at].id != t.watch || d.watches[t.at].msg is .None { return .None }
+    d.free.push(t.at)
+    std.mem.replace(mut d.watches[t.at].msg, .None)
+}
+
+priv fn drop_aside(move a: std.sync.Shared<std.sync.Mutex<Aside>>) {
+    std.sync.Shared.release_mutex_with(move a) { move x =>
+        let Aside { waiting, notices } = move x
+        for w in move waiting { std.sync.Shared.release(move w) }
+        for n in move notices { drop_notice(move n) }
+    }
+}
+
+priv fn drop_watches<M: ?Discard + std.Portable + Message>(move watches: Vec<Watch<M>>) { for w in move watches { drop_watch(move w) } }
+
+priv fn drop_watch<M: ?Discard + std.Portable + Message>(move w: Watch<M>) {
+    let Watch { id: _, msg } = move w
+    match move msg { .Some(m) => Message.decline(move m), .None => () }
+}

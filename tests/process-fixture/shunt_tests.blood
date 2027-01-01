@@ -324,6 +324,3 @@ test "probe reply wrong value" {
         shunt_case("probe", "reply-wrong-value", 1)?
     }
 }
-
-// Independent runtime-demo wire oracle: standard bytes and TCP only, no
-// Vasweft dependency. Values chosen independently of its encoder/decoder.

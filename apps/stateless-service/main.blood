@@ -1,0 +1,43 @@
+namespace stateless_service
+
+/// Ordinary direct application computation, no worker or mailbox.
+pub fn summarize(payload: [u8]) -> str {
+    let sum = 0u64
+    let zeros = 0u64
+    for byte in payload { sum += byte.to_u64(); if byte == 0 { zeros += 1 } }
+    "bytes=${payload.len()} sum=$sum zeros=$zeros"
+}
+priv fn statistics(_binding: vasweft_runtime.Direct, name: str, _generation: u64, payload: [u8]) -> vasweft_runtime.Outcome {
+        if name == "echo" { let bytes = std.bytes.Bytes.new(); bytes.push_bytes(payload); return vasweft_runtime.completed(move bytes) }
+        if name != "analyze" { return vasweft_runtime.rejected(.Missing) }
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str(summarize(payload))
+        vasweft_runtime.completed(move bytes)
+}
+pub layer Statistics(n: vasweft_runtime.Node<vasweft_runtime.Direct>): vasweft_runtime.Remote needs { std.tasks.Tasks } {
+    fn identity() -> vasweft_runtime.message.Identity { n.identity.clone() }
+    fn resolve(name: str) -> Option<vasweft_runtime.message.Endpoint> { n.resolve(name) }
+    fn catalog() -> vasweft_identity.endpoint.Snapshot { n.catalog() }
+    fn watch(since: u64, wait_ms: u32) -> vasweft_runtime.CatalogChange { n.watch(since, wait_ms) }
+    fn invoke(endpoint: vasweft_runtime.message.Endpoint, payload: [u8]) -> vasweft_runtime.Outcome { n.invoke(endpoint, payload, statistics) }
+}
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.os.Errno, vasweft_runtime.Error, vasweft_identity.endpoint.Error } {
+    let args = std.os.args()
+    if args.len() != 2 { return 2 }
+    let address = std.sys.SocketAddr.parse(args[1])?
+    let n = vasweft_runtime.node<vasweft_runtime.Direct>(args[0], 2)?
+    defer vasweft_runtime.Node.close(move n)
+    let echo = n.register("echo", vasweft_runtime.Direct {})?
+    defer vasweft_runtime.EndpointLease.retire(move echo)
+    let lease = n.register("analyze", vasweft_runtime.Direct {})?
+    defer vasweft_runtime.EndpointLease.retire(move lease)
+    let listener = std.sys.Net.listen(address, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    std.sys.Stdio.write_out("ready:$port\n")?
+    provide { std.tasks.PoolTasks } { run(listener, n) }
+    0
+}
+priv fn run(listener: std.os.Fd, n: vasweft_runtime.Node<vasweft_runtime.Direct>) needs { std.sys.Net, std.tasks.Tasks } {
+    provide { Statistics(n) } { vasweft_runtime.serve(listener, vasweft_runtime.Limits {}) }
+}

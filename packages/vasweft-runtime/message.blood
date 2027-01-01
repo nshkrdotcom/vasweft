@@ -56,25 +56,25 @@ priv fn header(kind: u8) -> std.bytes.Bytes {
     bytes.push_bytes([86u8, 87, 1, kind])
     bytes
 }
-priv fn check(mut c: vasweft.Cursor, packet: [u8], kind: u8) fails { vasweft.Error } {
-    if c.take(packet, 4)? != [86u8, 87, 1, kind] { fail .Invalid }
+priv fn check(mut c: std.bytes.Reader, kind: u8) fails { vasweft.Error } {
+    if (c.take(4) ?? { fail vasweft.Error.Truncated }) != [86u8, 87, 1, kind] { fail .Invalid }
 }
 priv fn put_incarnation(mut bytes: std.bytes.Bytes, value: Incarnation) {
     bytes.push_u64_be(value.high)
     bytes.push_u64_be(value.low)
 }
-priv fn read_incarnation(mut c: vasweft.Cursor, packet: [u8]) -> Incarnation fails { vasweft.Error } {
-    Incarnation { high: c.u64be(packet)?, low: c.u64be(packet)? }
+priv fn read_incarnation(mut c: std.bytes.Reader) -> Incarnation fails { vasweft.Error } {
+    Incarnation { high: (c.u64_be() ?? { fail vasweft.Error.Truncated }), low: (c.u64_be() ?? { fail vasweft.Error.Truncated }) }
 }
 priv fn put_name(mut bytes: std.bytes.Bytes, name: str) fails { vasweft.Error } {
     if !valid_name(name) { fail .Invalid }
     bytes.push_u16_be(name.len().to_u16())
     bytes.push_str(name)
 }
-priv fn read_name(mut c: vasweft.Cursor, packet: [u8]) -> str fails { vasweft.Error, std.Malformed } {
-    let n = c.u16be(packet)?.to_u64()
+priv fn read_name(mut c: std.bytes.Reader) -> str fails { vasweft.Error, std.Malformed } {
+    let n = (c.u16_be() ?? { fail vasweft.Error.Truncated }).to_u64()
     if n == 0 || n > MAX_NAME { fail vasweft.Error.Invalid }
-    let name = std.text.from_utf8_slice(c.take(packet, n)?)?
+    let name = std.text.from_utf8_slice((c.take(n) ?? { fail vasweft.Error.Truncated }))?
     if !valid_name(name) { fail vasweft.Error.Invalid }
     name
 }
@@ -86,11 +86,11 @@ pub fn hello(identity: Identity) -> std.bytes.Bytes fails { vasweft.Error } {
     bytes
 }
 pub fn decode_hello(packet: [u8]) -> Identity fails { vasweft.Error, std.Malformed } {
-    let c = vasweft.Cursor {}
-    check(mut c, packet, 1)?
-    let incarnation = read_incarnation(mut c, packet)?
-    let name = read_name(mut c, packet)?
-    if c.pos != packet.len() { fail vasweft.Error.Invalid }
+    let c = std.bytes.Reader.new(packet)
+    check(mut c, 1)?
+    let incarnation = read_incarnation(mut c)?
+    let name = read_name(mut c)?
+    if c.pos() != packet.len() { fail vasweft.Error.Invalid }
     Identity { name, incarnation }
 }
 
@@ -118,13 +118,13 @@ pub fn request(id: u64, kind: RequestKind, name: str, incarnation: Incarnation, 
 }
 pub fn decode_request(packet: [u8]) -> Request fails { vasweft.Error, std.Malformed } {
     if packet.len() < 4 { fail vasweft.Error.Invalid }
-    let c = vasweft.Cursor {}
-    check(mut c, packet, packet[3])?
-    let id = c.u64be(packet)?
-    let incarnation = read_incarnation(mut c, packet)?
-    let generation = c.u64be(packet)?
-    let name = read_name(mut c, packet)?
-    let rest = packet[c.pos..packet.len()]
+    let c = std.bytes.Reader.new(packet)
+    check(mut c, packet[3])?
+    let id = (c.u64_be() ?? { fail vasweft.Error.Truncated })
+    let incarnation = read_incarnation(mut c)?
+    let generation = (c.u64_be() ?? { fail vasweft.Error.Truncated })
+    let name = read_name(mut c)?
+    let rest = packet[c.pos()..packet.len()]
     if id == 0 || rest.len() > MAX_PAYLOAD { fail vasweft.Error.Invalid }
     let kind: RequestKind = match packet[3] {
         3 => { if generation != 0 || rest.len() != 0 { fail vasweft.Error.Invalid }; .Resolve },
@@ -132,8 +132,8 @@ pub fn decode_request(packet: [u8]) -> Request fails { vasweft.Error, std.Malfor
         7 => { if generation != 0 || rest.len() != 0 || name != "catalog" { fail vasweft.Error.Invalid }; .Catalog },
         9 => {
             if generation != 0 || rest.len() != 12 || name != "catalog" { fail vasweft.Error.Invalid }
-            let since_revision = c.u64be(packet)?
-            let wait_ms = c.u32be(packet)?
+            let since_revision = (c.u64_be() ?? { fail vasweft.Error.Truncated })
+            let wait_ms = (c.u32_be() ?? { fail vasweft.Error.Truncated })
             if wait_ms == 0 || wait_ms > MAX_WATCH_MS { fail vasweft.Error.Invalid }
             .Watch { since_revision, wait_ms }
         },
@@ -151,10 +151,10 @@ pub fn unchanged(revision: u64) -> std.bytes.Bytes {
     bytes
 }
 pub fn decode_unchanged(packet: [u8]) -> u64 fails { vasweft.Error } {
-    let c = vasweft.Cursor {}
-    check(mut c, packet, 10)?
-    let revision = c.u64be(packet)?
-    if c.pos != packet.len() { fail .Invalid }
+    let c = std.bytes.Reader.new(packet)
+    check(mut c, 10)?
+    let revision = (c.u64_be() ?? { fail vasweft.Error.Truncated })
+    if c.pos() != packet.len() { fail .Invalid }
     revision
 }
 
@@ -174,13 +174,13 @@ pub fn response(id: u64, status: Status, generation: u64, payload: [u8]) -> std.
     bytes
 }
 pub fn decode_response(packet: [u8]) -> Response fails { vasweft.Error } {
-    let c = vasweft.Cursor {}
-    check(mut c, packet, 5)?
-    let id = c.u64be(packet)?
-    let code = c.byte(packet)?
+    let c = std.bytes.Reader.new(packet)
+    check(mut c, 5)?
+    let id = (c.u64_be() ?? { fail vasweft.Error.Truncated })
+    let code = (c.u8() ?? { fail vasweft.Error.Truncated })
     let status: Status = match code { 0 => .Completed, 1 => .ApplicationError, 2 => .Rejected, 3 => .Stale, 4 => .Busy, 5 => .Unknown, _ => { fail vasweft.Error.Invalid } }
-    let generation = c.u64be(packet)?
-    let rest = packet[c.pos..packet.len()]
+    let generation = (c.u64_be() ?? { fail vasweft.Error.Truncated })
+    let rest = packet[c.pos()..packet.len()]
     if id == 0 || rest.len() > MAX_PAYLOAD || (status != .Completed && status != .ApplicationError && (generation != 0 || rest.len() != 0)) { fail .Invalid }
     let payload = std.bytes.Bytes.new()
     payload.push_bytes(rest)
@@ -212,13 +212,13 @@ pub fn encode_endpoint(ref: Endpoint) -> std.bytes.Bytes fails { vasweft.Error }
     bytes
 }
 pub fn decode_endpoint(packet: [u8]) -> Endpoint fails { vasweft.Error, std.Malformed } {
-    let c = vasweft.Cursor {}
-    check(mut c, packet, 6)?
-    let inc = read_incarnation(mut c, packet)?
-    let node = read_name(mut c, packet)?
-    let name = read_name(mut c, packet)?
-    let generation = c.u64be(packet)?
-    if generation == 0 || c.pos != packet.len() { fail vasweft.Error.Invalid }
+    let c = std.bytes.Reader.new(packet)
+    check(mut c, 6)?
+    let inc = read_incarnation(mut c)?
+    let node = read_name(mut c)?
+    let name = read_name(mut c)?
+    let generation = (c.u64_be() ?? { fail vasweft.Error.Truncated })
+    if generation == 0 || c.pos() != packet.len() { fail vasweft.Error.Invalid }
     Endpoint { node: Identity { name: node, incarnation: inc }, name, generation }
 }
 
@@ -228,7 +228,7 @@ pub fn catalog_request(id: u64, incarnation: Incarnation) -> std.bytes.Bytes fai
 
 /// Catalog payload is independent of the application codec. The handshake
 /// identifies its owner; revision is monotonic only in that incarnation.
-pub fn encode_catalog(snapshot: vasweft.endpoint.Snapshot) -> std.bytes.Bytes fails { vasweft.Error } {
+pub fn encode_catalog(snapshot: vasweft_identity.endpoint.Snapshot) -> std.bytes.Bytes fails { vasweft.Error } {
     if snapshot.entries.len() > MAX_SERVICES { fail .Oversize }
     let bytes = header(8)
     bytes.push_u64_be(snapshot.revision)
@@ -240,27 +240,27 @@ pub fn encode_catalog(snapshot: vasweft.endpoint.Snapshot) -> std.bytes.Bytes fa
     }
     bytes
 }
-pub fn decode_catalog(packet: [u8]) -> vasweft.endpoint.Snapshot fails { vasweft.Error, std.Malformed } {
-    let c = vasweft.Cursor {}
-    check(mut c, packet, 8)?
-    let revision = c.u64be(packet)?
-    let count = c.u16be(packet)?.to_u64()
+pub fn decode_catalog(packet: [u8]) -> vasweft_identity.endpoint.Snapshot fails { vasweft.Error, std.Malformed } {
+    let c = std.bytes.Reader.new(packet)
+    check(mut c, 8)?
+    let revision = (c.u64_be() ?? { fail vasweft.Error.Truncated })
+    let count = (c.u16_be() ?? { fail vasweft.Error.Truncated }).to_u64()
     if count > MAX_SERVICES || count > revision { fail vasweft.Error.Invalid }
-    let entries = Vec.new<vasweft.endpoint.Entry>()
+    let entries = Vec.new<vasweft_identity.endpoint.Entry>()
     let seen = Map.new<str, u64>()
     for _ in 0..count {
-        let name = read_name(mut c, packet)?
-        let generation = c.u64be(packet)?
+        let name = read_name(mut c)?
+        let generation = (c.u64_be() ?? { fail vasweft.Error.Truncated })
         if generation == 0 || generation > revision || seen.contains_str(name) { fail vasweft.Error.Invalid }
         seen.insert_str_view(name, generation)
-        entries.push(vasweft.endpoint.Entry { name, generation })
+        entries.push(vasweft_identity.endpoint.Entry { name, generation })
     }
-    if c.pos != packet.len() { fail vasweft.Error.Invalid }
-    vasweft.endpoint.Snapshot { revision, entries }
+    if c.pos() != packet.len() { fail vasweft.Error.Invalid }
+    vasweft_identity.endpoint.Snapshot { revision, entries }
 }
 
 test "catalog control frames are bounded and round trip actual registry state" {
-    let r = vasweft.endpoint.registry(2)?
+    let r = vasweft_identity.endpoint.registry(2)?
     let g = r.claim("work")?
     let _ = r.claim("sibling")?
     assert r.release("work", g)
@@ -274,6 +274,6 @@ test "catalog control frames are bounded and round trip actual registry state" {
     let req = decode_request(frame.view_of())?
     assert req.kind is .Catalog && req.id == 42 && req.incarnation == inc
     encoded.push_byte(0)
-    let malformed: Option<vasweft.endpoint.Snapshot> = try decode_catalog(encoded.view_of())
+    let malformed: Option<vasweft_identity.endpoint.Snapshot> = try decode_catalog(encoded.view_of())
     assert malformed.is_none()
 }

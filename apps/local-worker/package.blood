@@ -1,0 +1,7 @@
+Package {
+    name: "local_worker",
+    version: "0.1.0",
+    entry: "local_worker.main",
+    caps: [.Scheduler, .Stdio],
+    deps: [Dep { name: "typed_worker", caps: [.Scheduler] }, Dep { name: "pulse", caps: [.Scheduler] }, Dep { name: "vasweft_execution", caps: [.Scheduler] }]
+}

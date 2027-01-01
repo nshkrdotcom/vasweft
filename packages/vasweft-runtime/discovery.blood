@@ -18,7 +18,7 @@ pub fn directory(peers: Vec<vasweft_runtime.client.Peer>) -> Directory fails { E
 }
 pub struct Catalog {
     pub owner: vasweft_runtime.message.Identity,
-    pub snapshot: vasweft.endpoint.Snapshot
+    pub snapshot: vasweft_identity.endpoint.Snapshot
 }
 pub enum Health { Observed(Catalog), Unreachable, WrongIdentity, NoCatalog }
 pub struct Observation { pub peer: vasweft_runtime.client.Peer, pub health: Health }

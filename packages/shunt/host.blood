@@ -37,7 +37,7 @@ pub fn Listener.close(move host: Listener) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move listener)
 }
 
-priv fn session(fd: std.os.Fd, local: shunt.Identity, cookie: std.Redacted<str>, names: std.sync.Mutex<vasweft.endpoint.Registry>, limits: Limits) needs { std.sys.Net, std.sys.Random, std.tasks.Tasks, shunt.dist.RegisteredHandler, Events } fails { shunt.Error, vasweft.Error, std.sys.IoError, std.Malformed, std.os.Errno, std.tasks.Timeout } {
+priv fn session(fd: std.os.Fd, local: shunt.Identity, cookie: std.Redacted<str>, names: std.sync.Mutex<vasweft_identity.endpoint.Registry>, limits: Limits) needs { std.sys.Net, std.sys.Random, std.tasks.Tasks, shunt.dist.RegisteredHandler, Events } fails { shunt.Error, vasweft.Error, std.sys.IoError, std.Malformed, std.os.Errno, std.tasks.Timeout } {
     let peer = with_timeout(std.time.millis(limits.handshake_ms)) { shunt.receive_name(fd)? }
     let claimed = names.with { mut live => let result: Option<u64> = try live.claim(peer.name); result }
     let .Some(generation) = claimed else { fail shunt.Error.Rejected }
@@ -46,7 +46,7 @@ priv fn session(fd: std.os.Fd, local: shunt.Identity, cookie: std.Redacted<str>,
     Events.authenticated()
     shunt.dist.serve(fd, peer, limits.receive_ms, limits.handshake_ms)?
 }
-priv fn worker(listener: std.os.Fd, local: shunt.Identity, cookie: std.Redacted<str>, names: std.sync.Mutex<vasweft.endpoint.Registry>, limits: Limits) needs { std.sys.Net, std.sys.Random, std.tasks.Tasks, shunt.dist.RegisteredHandler, Events } fails { std.sys.IoError } {
+priv fn worker(listener: std.os.Fd, local: shunt.Identity, cookie: std.Redacted<str>, names: std.sync.Mutex<vasweft_identity.endpoint.Registry>, limits: Limits) needs { std.sys.Net, std.sys.Random, std.tasks.Tasks, shunt.dist.RegisteredHandler, Events } fails { std.sys.IoError } {
     while !std.tasks.scope_cancelled() {
         let fd = std.sys.Net.accept(listener)?
         defer std.sys.Net.close_quiet(move fd)
@@ -58,7 +58,7 @@ priv fn worker(listener: std.os.Fd, local: shunt.Identity, cookie: std.Redacted<
 /// Four bounded concurrent distribution peers, with name reservations and
 /// registration-loss cancellation. The owner keeps Listener until run joins.
 pub fn Listener.run(host: Listener, cookie: std.Redacted<str>) needs { std.sys.Net, std.sys.Random, std.tasks.Tasks, shunt.dist.RegisteredHandler, Events } fails { std.sys.IoError, shunt.Error, vasweft.Error } {
-    let registry: Option<vasweft.endpoint.Registry> = try vasweft.endpoint.registry(4)
+    let registry: Option<vasweft_identity.endpoint.Registry> = try vasweft_identity.endpoint.registry(4)
     let .Some(owned) = registry else { fail shunt.Error.Rejected }
     let names = std.sync.Mutex.new(move owned)
     defer { let _ = std.sync.Mutex.into_inner(move names) }

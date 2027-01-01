@@ -1,0 +1,119 @@
+namespace typed_worker
+
+/// Example application operations. No remote identity, bytes or protocol.
+@derive(Copy, std.Eq)
+pub enum Termination { Failed, Replace, Retire }
+pub enum Operation { Put { key: str, value: str }, Read(str), Delete(str), End(Termination) }
+pub enum Result { Stored, Found(str), Missing, Deleted, Full, Ending(Termination), Interrupted }
+pub linear enum Command { Tell(Operation), Ask { operation: Operation, reply: std.sync.Sink<Result> } }
+
+priv fn answer(move reply: std.sync.Sink<Result>, move value: Result) {
+    let _ = reply.try_send(move value)
+    std.sync.Sink.release(move reply)
+}
+impl pulse.Message for Command {
+    fn decline(move command: Command) {
+        match move command { .Tell(_) => {}, .Ask { operation: _, reply } => answer(move reply, .Interrupted) }
+    }
+}
+
+pub struct State { priv values: Map<str, str>, priv ended: bool = false }
+pub fn fresh() -> State { State { values: Map.new<str, str>() } }
+
+priv fn apply(mut state: State, operation: Operation) -> Result {
+    if state.ended { return .Interrupted }
+    match operation {
+        .Put { key, value } => {
+            if !state.values.contains_str(key) && state.values.len() >= 1024 { return .Full }
+            state.values.insert_str_view(key, value.clone())
+            .Stored
+        },
+        .Read(key) => match state.values.lookup_str(key) { .Some(v) => .Found(v), .None => .Missing },
+        .Delete(key) => if state.values.remove(key).is_some() { .Deleted } else { .Missing },
+        .End(reason) => { state.ended = true; .Ending(reason) }
+    }
+}
+
+/// The same handler is used by local and remote applications. A terminal
+/// operation makes later admitted work uncertain, never replays it. The owner
+/// observes termination, closes admission, and joins the actual Pulse task.
+pub fn handle(mut state: State, move command: Command, done: std.sync.Channel<Termination>) {
+    let reason: Option<Termination> = match move command {
+        .Tell(operation) => {
+            let result = apply(mut state, operation)
+            if result is .Ending(reason) { .Some(reason) } else { .None }
+        },
+        .Ask { operation, reply } => {
+            let result = apply(mut state, operation)
+            let reason = if result is .Ending(reason) { .Some(reason) } else { .None }
+            answer(move reply, move result)
+            reason
+        }
+    }
+    if reason is .Some(reason) { let _ = done.try_send(reason) }
+}
+
+/// The caller selects whether to send a one-way message or request a reply.
+/// Preserve returned ownership on rejection and uncertainty after admission.
+pub enum Call { Answer(Result), Busy, Closed, Unknown }
+pub fn tell(r: pulse.Ref<Command>, move operation: Operation) -> bool {
+    match r.try_send(Command.Tell(move operation)) {
+        .Ok(_) => true,
+        .Err(.Full { item }) | .Err(.Closed { item }) => { pulse.Message.decline(move item); false }
+    }
+}
+pub fn request(r: pulse.Ref<Command>, move operation: Operation, budget_ns: u64) -> Call {
+    let response = std.sync.Channel.new<Result>(1)
+    defer { response.close(); std.sync.Channel.release(move response) }
+    match r.try_send(Command.Ask { operation: move operation, reply: response.sink() }) {
+        .Ok(_) => {},
+        .Err(.Full { item }) => { pulse.Message.decline(move item); return .Busy },
+        .Err(.Closed { item }) => { pulse.Message.decline(move item); return .Closed }
+    }
+    match response.recv_timeout(budget_ns) {
+        .Ok(.Interrupted) => .Unknown,
+        .Ok(result) => .Answer(result),
+        .Err(_) => .Unknown
+    }
+}
+
+/// Gates establish overlap rather than depending on relative sleeps. A caller
+/// can time out after admission while the worker remains independently owned.
+priv fn bounded_contract() -> bool needs { std.tasks.Tasks } {
+    let entered = std.sync.Channel.new<bool>(1)
+    defer { entered.close(); std.sync.Channel.release(move entered) }
+    let gate = std.sync.Channel.new<bool>(1)
+    defer { gate.close(); std.sync.Channel.release(move gate) }
+    let processed = std.sync.Channel.new<bool>(2)
+    defer { processed.close(); std.sync.Channel.release(move processed) }
+    let done = std.sync.Channel.new<Termination>(1)
+    defer { done.close(); std.sync.Channel.release(move done) }
+    pulse.spawn(fresh(), 1, { mut state, move command =>
+        if state.values.is_empty() {
+            let _ = entered.try_send(true)
+            let _ = gate.recv_timeout(5000000000)
+        }
+        handle(mut state, move command, done)
+        let _ = processed.try_send(true)
+    }) { worker =>
+        defer { let _ = gate.try_send(true) }
+        let pending = request(worker, Operation.Put { key: "first", value: "committed" }, 10000000)
+        if !(pending is .Unknown) || !(entered.recv_timeout(2000000000) is .Ok(true)) { return false }
+        if !tell(worker, Operation.Put { key: "second", value: "queued" }) { return false }
+        if !(request(worker, Operation.Read("first"), 2000000000) is .Busy) { return false }
+        let _ = gate.try_send(true)
+        if !(processed.recv_timeout(2000000000) is .Ok(true)) || !(processed.recv_timeout(2000000000) is .Ok(true)) { return false }
+        let result = request(worker, Operation.Read("first"), 2000000000)
+        let committed = if result is .Answer(.Found(v)) { v == "committed" } else { false }
+        worker.stop()
+        committed && request(worker, Operation.Read("second"), 2000000000) is .Closed
+    }
+}
+@tag("local_execution_vm")
+test "owned requests distinguish busy closed and uncertain after admission" {
+    provide { std.tasks.Tasks.Deterministic } { assert bounded_contract() }
+}
+@tag("local_execution")
+test "native admission and caller timeout preserve independent worker lifetime" {
+    provide { std.tasks.PoolTasks } { assert bounded_contract() }
+}

@@ -5,13 +5,12 @@ namespace vasweft_topology
 /// snapshot. The producer never waits for subscribers or allocates per event
 /// per subscriber. Only concurrently waiting cursors consume waiter permits.
 pub const MAX_HISTORY: u64 = 4096
-priv linear struct Wake { id: u64, sink: std.sync.Sink<u64> }
 priv linear struct SharedState {
     state: State,
     journal: Vec<Event>,
     next: u64 = 0,
     exhausted: bool = false,
-    waiters: Vec<Wake>
+    changed: std.sync.Shared<std.sync.WaitFlag>
 }
 priv linear struct Control { changed: std.sync.Channel<u64> }
 pub struct Topology {
@@ -28,30 +27,23 @@ pub fn topology(capacity: u64 = MAX_PEERS, history: u64 = 1024, waiting: u64 = 3
     let initial = state(capacity)?
     let controls = Vec.new<Control>()
     for _ in 0..capacity { controls.push(Control { changed: std.sync.Channel.new<u64>(1) }) }
-    Topology { id: std.sync.next_unique_id(), capacity, history, shared: std.sync.Mutex.new(SharedState { state: initial, journal: Vec.new<Event>(), waiters: Vec.new<Wake>() }), controls: std.sync.Mutex.new(move controls), wait_permits: std.sync.Semaphore.new(waiting), driver: std.sync.Semaphore.new(1) }
+    Topology { id: std.sync.next_unique_id(), capacity, history, shared: std.sync.Mutex.new(SharedState { state: initial, journal: Vec.new<Event>(), changed: std.sync.Shared.new(std.sync.WaitFlag.new()) }), controls: std.sync.Mutex.new(move controls), wait_permits: std.sync.Semaphore.new(waiting), driver: std.sync.Semaphore.new(1) }
 }
-priv fn append(mut shared: SharedState, events: Vec<Event>, history: u64) -> Vec<Wake> {
-    let wake = Vec.new<Wake>()
-    if events.is_empty() { return move wake }
+priv fn append(mut shared: SharedState, events: Vec<Event>, history: u64) -> Option<std.sync.Shared<std.sync.WaitFlag>> {
+    if events.is_empty() { return .None }
     for event in events {
         if shared.next == std.u64.MAX { shared.exhausted = true; break }
         if shared.journal.len() < history { shared.journal.push(event.clone()) }
         else { shared.journal[shared.next % history] = event.clone() }
         shared.next += 1
     }
-    while !shared.waiters.is_empty_linear() {
-        let next: Option<Wake> = try shared.waiters.pop()
-        let .Some(item) = move next else { break }
-        wake.push(move item)
-    }
-    move wake
+    .Some(std.mem.replace(mut shared.changed, std.sync.Shared.new(std.sync.WaitFlag.new())))
 }
-priv fn notify(move waiters: Vec<Wake>) {
-    std.Vec.drain_with(move waiters, |move item| {
-        let Wake { id: _, sink } = move item
-        let _ = sink.try_send(1)
-        std.sync.Sink.release(move sink)
-    })
+priv fn notify(move changed: Option<std.sync.Shared<std.sync.WaitFlag>>) {
+    if (move changed) is .Some(flag) {
+        flag.with(|f| f.notify_all())
+        std.sync.Shared.release_with(move flag, std.sync.WaitFlag.close)
+    }
 }
 pub fn Topology.configure(t: Topology, peer: vasweft_runtime.client.Peer) fails { Error } {
     let (slot, changed, wake) = t.shared.with { mut shared =>
@@ -63,10 +55,10 @@ pub fn Topology.configure(t: Topology, peer: vasweft_runtime.client.Peer) fails 
     notify(move wake)
 }
 pub fn Topology.remove(t: Topology, name: str) -> bool {
-    let (slot, wake): (Option<u64>, Vec<Wake>) = t.shared.with { mut shared =>
+    let (slot, wake): (Option<u64>, Option<std.sync.Shared<std.sync.WaitFlag>>) = t.shared.with { mut shared =>
         let result = shared.state.remove(name)
         if result is .Some((slot, events)) { (.Some(slot), append(mut shared, events, t.history)) }
-        else { (.None, Vec.new<Wake>()) }
+        else { (.None, .None) }
     }
     if slot is .Some(i) { t.controls.with { mut c => let _ = c[i].changed.try_send(1) } }
     notify(move wake)
@@ -111,8 +103,8 @@ pub fn Subscription.poll(mut s: Subscription, t: Topology) -> Delivery {
     if s.owner != t.id { return .Closed }
     t.shared.with { mut shared => read(mut s, shared, t.history) }
 }
-/// Bounded wait using a one-shot coalesced notification. A mutation detaches
-/// waiters under the same lock as the journal update and signals outside it.
+/// Bounded wait sharing the current revision flag. A mutation rotates the flag
+/// under the same lock as the journal update and signals outside it.
 /// Overflow cannot lose a gap marker: the cursor detects a gap on every read.
 pub fn Subscription.next(mut s: Subscription, t: Topology, wait_ms: u32) -> Delivery {
     if s.owner != t.id || wait_ms > 60000 { return .Closed }
@@ -120,28 +112,18 @@ pub fn Subscription.next(mut s: Subscription, t: Topology, wait_ms: u32) -> Deli
     if !(initial is .Idle) || wait_ms == 0 { return initial }
     if !t.wait_permits.try_acquire_one() { return .Busy }
     defer t.wait_permits.release(1)
-    let ch = std.sync.Channel.new<u64>(1)
-    defer { ch.close(); std.sync.Channel.release(move ch) }
-    let id = std.sync.next_unique_id()
-    let again = t.shared.with { mut shared =>
-        let result = read(mut s, shared, t.history)
-        if result is .Idle { shared.waiters.push(Wake { id, sink: ch.sink() }) }
-        result
+    let (again, flag) = t.shared.with { mut shared =>
+        (read(mut s, shared, t.history), shared.changed.share())
     }
+    defer std.sync.Shared.release_with(move flag, std.sync.WaitFlag.close)
     if !(again is .Idle) { return again }
-    defer t.shared.with { mut shared =>
-        if shared.waiters.find_index(|w| { w.id == id }) is .Some(i) {
-            let removed: Option<Wake> = try shared.waiters.swap_remove(i)
-            if (move removed) is .Some(w) { let Wake { id: _, sink } = move w; std.sync.Sink.release(move sink) }
-        }
-    }
-    let _ = ch.recv_timeout(wait_ms.to_u64() * 1000000)
+    let _ = flag.with(|f| f.wait_cancel(.Some(wait_ms.to_u64() * 1000000)))
     s.poll(t)
 }
 /// The owning scope must join the observer and subscription waiters first.
 pub fn Topology.close(move t: Topology) {
     let Topology { id: _, capacity: _, history: _, shared, controls, wait_permits: _, driver: _ } = move t
-    let SharedState { state: _, journal: _, next: _, exhausted: _, waiters } = std.sync.Mutex.into_inner(move shared)
-    notify(move waiters)
+    let SharedState { state: _, journal: _, next: _, exhausted: _, changed } = std.sync.Mutex.into_inner(move shared)
+    notify(.Some(move changed))
     std.Vec.drain_with(std.sync.Mutex.into_inner(move controls), |move c| { let Control { changed } = move c; changed.close(); std.sync.Channel.release(move changed) })
 }

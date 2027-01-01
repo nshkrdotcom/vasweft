@@ -1,0 +1,75 @@
+namespace cluster_example
+
+priv fn host(name: str, address: std.sys.SocketAddr, move peers: Vec<vasweft_runtime.client.Peer>, services: Vec<str>, managed: bool) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { vasweft_runtime.Error, vasweft_topology.Error, vasweft_identity.endpoint.Error, std.os.Errno, std.sys.IoError, vasweft.Error, std.tasks.Timeout } {
+    let n = vasweft_runtime.node<worker_projection.Binding>(name, 32)?
+    defer vasweft_runtime.Node.close(move n)
+    let topology = vasweft_topology.topology(vasweft_topology.MAX_PEERS)?
+    defer vasweft_topology.Topology.close(move topology)
+    for peer in peers { topology.configure(peer)? }
+    let has_peers = !peers.is_empty()
+    let leases = Vec.new<vasweft_runtime.EndpointLease<worker_projection.Binding>>()
+    defer std.Vec.drain_with(move leases, |move lease| { let _ = vasweft_runtime.EndpointLease.retire(move lease) })
+    let has_ledger = false
+    for service in services {
+        if service == "ledger" { has_ledger = true; continue }
+        let binding = worker_projection.direct_binding()
+        defer vasweft_runtime.Binding.release(move binding)
+        let lease = n.register(service, binding)?
+        leases.push(move lease)
+    }
+    let listener = std.sys.Net.listen(address, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    serve_host(n, topology, listener, port, move peers, has_peers, has_ledger, managed)?
+}
+
+priv fn serve_host(n: vasweft_runtime.Node<worker_projection.Binding>, topology: vasweft_topology.Topology, listener: std.os.Fd, port: u16, move peers: Vec<vasweft_runtime.client.Peer>, has_peers: bool, has_ledger: bool, managed: bool) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { vasweft_runtime.Error, std.sys.IoError } {
+    let local = n.identity.clone()
+    let ready = std.sync.Channel.new<bool>(1)
+    defer { ready.close(); std.sync.Channel.release(move ready) }
+    provide { cluster_example.services.Services(move local, move peers, topology), worker_projection.Host(n, managed) } {
+        scope {
+            let worker = fork { if has_ledger { worker_projection.ledger_owner(n, ready, managed) } }
+            defer std.tasks.Task.cancel(move worker)
+            if has_ledger {
+                let result = ready.recv_timeout(5000000000)
+                if !result.is_ok() || !(result is .Ok(true)) { fail vasweft_runtime.Error.Configuration }
+            }
+            let observer = fork { if has_peers { topology.run(n.identity)? } }
+            defer std.tasks.Task.cancel(move observer)
+            if has_peers { let _ = topology.await_initial(5000) }
+            std.sys.Stdio.write_out("ready:$port\n")?
+            vasweft_runtime.serve(listener, vasweft_runtime.Limits {})
+        }
+    }
+}
+
+pub fn status_name(status: vasweft_runtime.message.Status) -> str {
+    match status { .Completed => "ok", .ApplicationError => "application-error", .Rejected => "rejected", .Stale => "stale", .Busy => "busy", .Unknown => "unknown" }
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.os.Errno, vasweft.Error, vasweft_runtime.Error, vasweft_topology.Error, vasweft_identity.endpoint.Error, std.tasks.Timeout } {
+    let args = std.os.args()
+    if args.len() == 0 { return 2 }
+    let mode = args[0]
+    if mode == "watch" {
+        if args.len() < 4 { return 2 }
+        provide { std.tasks.PoolTasks } { return cluster_example.topology.watch(args)? }
+    }
+    if mode == "discover" || mode == "route" {
+        if (mode == "discover" && args.len() < 4) || (mode == "route" && args.len() < 6) { return 2 }
+        provide { std.tasks.PoolTasks } { return cluster_example.discovery.inspect(args)? }
+    }
+    if mode == "host" || mode == "host-services" || mode == "host-managed" {
+        let first_peer = if mode == "host" { 3u64 } else { 4u64 }
+        if args.len() < first_peer { return 2 }
+        let .Some(peers) = cluster_example.discovery.peers(args, first_peer) else { return 2 }
+        let names: Option<Vec<str>> = if mode == "host-services" || mode == "host-managed" { cluster_example.discovery.service_list(args[3]) } else { .Some(["echo", "analyze", "ledger", "wait", "relay", "job", "route"]) }
+        let .Some(services) = names else { return 2 }
+        let address = std.sys.SocketAddr.parse(args[2])?
+        if mode == "host-managed" && address.ip().text() != "127.0.0.1" { return 2 }
+        provide { std.tasks.PoolTasks } { host(args[1], address, move peers, services, mode == "host-managed")? }
+        return 0
+    }
+    2
+}

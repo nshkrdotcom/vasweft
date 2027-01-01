@@ -1,0 +1,38 @@
+namespace vasweft_execution
+
+/// Observation of a completed, joined incarnation, not of a process-fatal trap.
+/// The owner must retire admission and reclaim admitted messages before returning
+/// this result from the incarnation function. Restart never replays messages.
+pub enum Exit<E> { Stopped, Failed(E), Cancelled }
+@derive(Copy, std.Eq)
+pub enum Decision { Stop, Restart }
+
+/// Runs an application-selected scoped incarnation and applies its policy only
+/// after that incarnation has ended. The restart budget bounds replacement
+/// independently of the policy. Cancellation always wins over replacement.
+/// A policy may select fresh state, or the caller may explicitly carry state
+/// between invocations. Neither messaging nor a scheduler is imposed here.
+pub fn supervise<E>(max_restarts: u64, run: || -> Exit<E> from { run }, policy: (Exit<E>, u64) -> Decision from { policy }) -> Exit<E> {
+    let restarts = 0u64
+    loop {
+        if std.tasks.scope_cancelled() { return .Cancelled }
+        let exit = run()
+        if std.tasks.scope_cancelled() { return .Cancelled }
+        if restarts == max_restarts || policy(exit, restarts) == .Stop { return exit }
+        restarts += 1
+    }
+}
+
+test "replacement policy is bounded and sees the completed incarnation" {
+    let runs = 0u64
+    let exit = supervise<u64>(2, || { runs += 1; Exit<u64>.Failed(runs) }, { reason, _ =>
+        if reason is .Failed(_) { Decision.Restart } else { Decision.Stop }
+    })
+    assert runs == 3 && exit is .Failed(3u64)
+}
+
+test "stop policy does not restart even on a typed failure" {
+    let runs = 0u64
+    let exit = supervise<u64>(4, || { runs += 1; Exit<u64>.Failed(7) }, { _reason, _ => Decision.Stop })
+    assert runs == 1 && exit is .Failed(7u64)
+}

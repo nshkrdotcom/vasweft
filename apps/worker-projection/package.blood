@@ -1,0 +1,4 @@
+Package {
+    name: "worker_projection", version: "0.1.0", caps: [.Net, .Random, .Scheduler],
+    deps: [Dep { name: "vasweft_runtime", caps: [.Net, .Random, .Scheduler] }, Dep { name: "vasweft_identity", caps: [] }, Dep { name: "pulse", caps: [.Scheduler] }, Dep { name: "typed_worker", caps: [.Scheduler] }]
+}

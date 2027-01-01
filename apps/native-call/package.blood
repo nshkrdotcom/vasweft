@@ -1,0 +1,4 @@
+Package {
+    name: "native_call", version: "0.1.0", entry: "native_call.main", caps: [.Net, .Random, .Scheduler, .Stdio, .Env],
+    deps: [Dep { name: "vasweft_runtime", caps: [.Net, .Random, .Scheduler] }, Dep { name: "vasweft", caps: [.Net] }]
+}

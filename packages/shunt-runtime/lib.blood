@@ -24,8 +24,8 @@ priv fn outcome_atom(outcome: vasweft_runtime.Outcome) -> str {
 }
 
 /// No native wire codec, transport session, or mailbox is implemented here.
-/// The owner must keep the common Node and Handler alive for this projection.
-pub layer Projection(n: vasweft_runtime.Node): shunt.dist.RegisteredHandler needs { vasweft_runtime.Handler, std.tasks.Tasks } {
+/// The owner must keep the provided Remote service and its bindings alive.
+pub layer Projection: shunt.dist.RegisteredHandler needs { vasweft_runtime.Remote, std.tasks.Tasks } {
     fn accepts(destination: [u8]) -> bool { destination == std.bytes.of_str("vasweft").view_of() }
     fn respond(_destination: [u8], sender: [u8], payload: [u8]) -> Option<std.bytes.Bytes> fails { shunt.Error, vasweft.Error } {
         let c = vasweft.Cursor {}
@@ -41,7 +41,7 @@ pub layer Projection(n: vasweft_runtime.Node): shunt.dist.RegisteredHandler need
             if c.pos != payload.len() { fail shunt.Error.Malformed }
             let text: Option<str> = try std.text.from_utf8_slice(name)
             let .Some(service) = text else { return .Some(result(tag, "rejected", [])?) }
-            let .Some(ref) = n.resolve(service) else { return .Some(result(tag, "rejected", [])?) }
+            let .Some(ref) = vasweft_runtime.Remote.resolve(service) else { return .Some(result(tag, "rejected", [])?) }
             let encoded = vasweft_runtime.message.encode_endpoint(ref)?
             return .Some(result(tag, "resolved", encoded.view_of())?)
         }
@@ -51,7 +51,7 @@ pub layer Projection(n: vasweft_runtime.Node): shunt.dist.RegisteredHandler need
         if c.pos != payload.len() { fail shunt.Error.Malformed }
         let decoded: Option<vasweft_runtime.message.Endpoint> = try vasweft_runtime.message.decode_endpoint(reference)
         let .Some(ref) = decoded else { return .Some(result(tag, "rejected", [])?) }
-        let outcome = n.invoke(ref, data)
+        let outcome = vasweft_runtime.invoke_remote(ref, data, 10000)
         .Some(result(tag, outcome_atom(outcome), outcome.payload().view_of())?)
     }
 }

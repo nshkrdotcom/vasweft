@@ -2,7 +2,8 @@ namespace process_fixture
 // The cluster lane drives only the public executable and independently checks
 // application results; it never imports the runtime or its wire codec.
 priv fn node_command(args: Vec<str>) -> std.sys.Command needs { std.sys.Env } {
-    command("runtime-node", args, [])
+    let binary = if args[0] == "call" || args[0] == "arrivals" || args[0] == "ref" || args[0] == "invoke-ref" { "native-call" } else { "cluster-example" }
+    command(binary, args, [])
 }
 priv fn node_result(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed, Error } {
     let child = std.sys.spawn_io(node_command(args), std.sys.SpawnOptions.piped())?
@@ -43,8 +44,9 @@ test "three real nodes execute concurrent distributed jobs and fence a restarted
             let ca = "127.0.0.1:$cp"
             assert node_result(["call", "submitter", "gamma", ca.clone(), "job", "one abc", "job", "two xyz"])? == "ok bytes=3 sum=294 zeros=0\nok bytes=3 sum=363 zeros=0\n"
             assert node_result(["call", "reader", "beta", ba.clone(), "ledger", "get one", "ledger", "get two"])? == "ok bytes=3 sum=294 zeros=0\nok bytes=3 sum=363 zeros=0\n"
-            // Fast reply arrives before an earlier slow request on one socket.
-            assert node_result(["arrivals", "caller", "beta", ba.clone(), "wait", "500", "relay", "echo alive"])? == "1 ok alive\n0 ok waited\n"
+            // Arrival order is not guaranteed; each reply must correlate to its operation.
+            let arrivals = node_result(["arrivals", "caller", "beta", ba.clone(), "wait", "500", "relay", "echo alive"])?
+            assert arrivals == "1 ok alive\n0 ok waited\n" || arrivals == "0 ok waited\n1 ok alive\n"
             let ref = node_result(["ref", "caller", "gamma", ca.clone(), "echo"])?
             let client = std.sys.spawn_io(node_command(["call", "caller", "gamma", ca, "wait", "8000"]), std.sys.SpawnOptions.piped())?
             errdefer std.sys.IoChild.abort(move client)

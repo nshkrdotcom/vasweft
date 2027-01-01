@@ -1,0 +1,331 @@
+/// Fast, lightweight actors for Blood: private state, a mailbox, and one message at a time.
+///
+/// [[spawn]] starts an actor from its state and the function that handles its messages. Talk to it
+/// through its [[Ref]]. An actor lives inside the `spawn` call that started it, so it never
+/// outlives its caller.
+namespace pulse
+
+/// A type actors can receive.
+pub trait Message {
+    /// Gives up on a message no actor will handle. Call [[Reply.decline]] on any reply it carries;
+    /// there's nothing to do for the rest.
+    fn decline(move msg: Self);
+}
+
+/// An actor's address. Anyone holding one can send it messages.
+pub struct Ref<M> { priv to: Way<M> }
+
+/// An actor of its own, from [[spawn]], or one of a [[pool]].
+priv enum Way<M> { Sink { mailbox: std.sync.Sink<M>, end: std.sync.Shared<std.sync.Mutex<End>> }, Door(Door<M>) }
+
+/// The right to answer one question, once. It's linear, so a handler can't drop one by accident:
+/// it has to answer, decline, or pass it on in another message.
+pub linear struct Reply<T> { priv slot: std.sync.Shared<Slot<T>> }
+
+/// The right to answer one question with an address, once. See [[Ref.ask_ref]].
+pub linear struct RefReply<M> { priv slot: std.sync.Shared<Slot<Ref<M>>> }
+
+/// Where one answer arrives, shared by the asker and its [[Reply]]. `answer` has its final value once
+/// `state` is `ANSWERED`; `.None` then means declined.
+///
+/// Putting a thread to sleep and waking it costs far more than answering does. So the asker watches
+/// `state` for a moment first, and `wake` is only used if it did fall `ASLEEP`.
+priv struct Slot<T> { answer: std.sync.Mutex<Option<T>>, state: std.sync.Atomic<u32>, wake: std.sync.WaitFlag }
+
+priv const PENDING: u32 = 0
+priv const ASLEEP: u32 = 1
+priv const ANSWERED: u32 = 2
+
+/// How many times an asker checks for its answer before it sleeps: about a microsecond, less than
+/// sleeping costs. Measured in wiki/decisions/0006-answers-without-sleeping.md.
+priv const CHECKS: u64 = 2000
+
+/// Why a message or a question failed.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The actor had already stopped, so it never saw the message.
+    Stopped,
+    /// The question was declined: by the actor, or because the actor stopped first.
+    Declined,
+    /// The caller's own task was cancelled. The actor may still handle a question it was asked.
+    Cancelled,
+    /// No answer in time. The actor may still handle the question; its answer is then dropped.
+    TimedOut,
+}
+
+/// Queues `msg`, waiting while the mailbox is full. Declines `msg` if it can't be queued.
+pub fn Ref.send<M: ?Discard + std.Portable + std.Storable + Message>(r: Ref<M>, move msg: M) fails { Error } {
+    let sent = match r.to {
+        .Sink { mailbox, end: _ } => mailbox.send(move msg),
+        .Door(door) => door_send(door, move msg),
+    }
+    match move sent {
+        .Ok(_) => (),
+        .Err(.Closed { item }) => {
+            Message.decline(move item)
+            fail cancelled_or(Error.Stopped)
+        },
+        .Err(.Full { item }) => {
+            Message.decline(move item)
+            fail Error.Cancelled
+        },
+    }
+}
+
+/// Queues `msg` only if there's room right now; otherwise hands it back in `.Full` or `.Closed`.
+pub fn Ref.try_send<M: ?Discard + std.Portable + std.Storable + Message>(r: Ref<M>, move msg: M) -> Result<(), std.sync.SendError<M>> {
+    match r.to {
+        .Sink { mailbox, end: _ } => mailbox.try_send(move msg),
+        .Door(door) => door_try_send(door, move msg),
+    }
+}
+
+/// Asks the actor to stop: it takes no new messages, handles those already queued, then ends.
+pub fn Ref.stop<M: ?Discard + std.Portable + std.Storable + Message>(r: Ref<M>) {
+    match r.to {
+        .Sink { mailbox, end: _ } => mailbox.close(),
+        .Door(door) => door_close(door),
+    }
+}
+
+/// Another address for the same actor, to give to someone else. Release each one.
+pub fn Ref.share<M: ?Discard + std.Portable + std.Storable + Message>(r: Ref<M>) -> Ref<M> {
+    match r.to {
+        .Sink { mailbox, end } => Ref<M> { to: .Sink { mailbox: mailbox.share(), end: end.share() } },
+        .Door(door) => Ref<M> { to: .Door(door_share(door)) },
+    }
+}
+
+pub fn Ref.release<M: ?Discard + std.Portable + std.Storable + Message>(move r: Ref<M>) {
+    let Ref { to } = move r
+    match move to {
+        .Sink { mailbox, end } => {
+            std.sync.Sink.release(move mailbox)
+            std.sync.Shared.release_mutex_with(move end) { move e => for n in move e.notices { drop_notice(move n) } }
+        },
+        .Door(door) => door_release(move door),
+    }
+}
+
+/// Sends the message `question` builds around a [[Reply]], then waits for the answer.
+///
+/// An actor that asks itself, or two that ask each other, wait forever; [[Ref.ask_timeout]] doesn't.
+pub fn Ref.ask<M: ?Discard + std.Portable + std.Storable + Message, T: std.Portable + std.Storable>(
+    r: Ref<M>,
+    question: (move Reply<T>) -> M,
+) -> T fails { Error } {
+    let slot = new_slot<T>()
+    defer drop_slot(move slot) { move _old => () }
+    r.send(question(move Reply<T> { slot: slot.share() }))?
+    wait_answer(slot, .None)?
+}
+
+/// Like [[Ref.ask]], but gives up with `Error.TimedOut` after about `timeout`, whether it was waiting
+/// for room in the mailbox or for the answer.
+///
+/// It's a limit on waiting, not a deadline. While the mailbox is full it runs over a little, about 6%
+/// of a long timeout, and an answer that arrives meanwhile is returned. Tasks waiting in [[Ref.send]]
+/// get the free places first, so under steady pressure a short timeout often fails.
+pub fn Ref.ask_timeout<M: ?Discard + std.Portable + std.Storable + Message, T: std.Portable + std.Storable>(
+    r: Ref<M>,
+    timeout: std.time.Duration,
+    question: (move Reply<T>) -> M,
+) -> T fails { Error } {
+    let slot = new_slot<T>()
+    defer drop_slot(move slot) { move _old => () }
+    let left = send_within(r, slot, std.num.max(timeout.ns, 0).to_u64(), question(move Reply<T> { slot: slot.share() }))?
+    wait_answer(slot, .Some(left))?
+}
+
+/// Like [[Ref.ask]], for an answer that is an address. It's yours: release it.
+///
+/// If you stop waiting, because your task is cancelled, an address that still arrives is released.
+pub fn Ref.ask_ref<M: ?Discard + std.Portable + std.Storable + Message, N: ?Discard + std.Portable + std.Storable + Message>(
+    r: Ref<M>,
+    question: (move RefReply<N>) -> M,
+) -> Ref<N> fails { Error } {
+    let slot = new_slot<Ref<N>>()
+    defer drop_slot(move slot) { move unused => unused.release() }
+    r.send(question(move RefReply<N> { slot: slot.share() }))?
+    wait_answer(slot, .None)?
+}
+
+/// Queues `msg` within `budget` nanoseconds and returns how many are left. Between attempts it naps on
+/// `slot`, which nobody can answer yet, so only time or cancellation ends a nap.
+///
+/// It adds up the naps rather than reading a clock, which Blood refuses in deterministic tests. Each
+/// nap runs a little over, so a wait for room can too.
+priv fn send_within<M: ?Discard + std.Portable + std.Storable + Message, T: std.Portable + std.Storable>(
+    r: Ref<M>,
+    slot: std.sync.Shared<Slot<T>>,
+    budget: u64,
+    move msg: M,
+) -> u64 fails { Error } {
+    let left = budget
+    let pause = 20_000
+    let item = move msg
+    loop {
+        match move r.try_send(move item) {
+            .Ok(_) => return left,
+            .Err(.Closed { item: back }) => {
+                Message.decline(move back)
+                fail cancelled_or(Error.Stopped)
+            },
+            .Err(.Full { item: back }) => {
+                if left == 0 || std.tasks.scope_cancelled() {
+                    Message.decline(move back)
+                    fail cancelled_or(Error.TimedOut)
+                }
+                let nap = std.num.min(pause, left)
+                let _ = slot.with { s => s.wake.wait_cancel(.Some(nap)) }
+                left -= nap
+                pause = std.num.min(pause * 2, 1_000_000)
+                item = move back
+            },
+        }
+    }
+}
+
+/// Answers the question.
+pub fn Reply.send<T: std.Portable + std.Storable>(move reply: Reply<T>, move answer: T) {
+    let Reply { slot } = move reply
+    fill_slot(move slot, .Some(move answer)) { move _old => () }
+}
+
+/// Refuses to answer: the asker gets `Error.Declined`.
+pub fn Reply.decline<T: std.Portable + std.Storable>(move reply: Reply<T>) {
+    let Reply { slot } = move reply
+    fill_slot(move slot, .None) { move _old => () }
+}
+
+/// Answers with an address, which now belongs to the asker. To keep one yourself, send a [[Ref.share]].
+pub fn RefReply.send<M: ?Discard + std.Portable + std.Storable + Message>(move reply: RefReply<M>, move answer: Ref<M>) {
+    let RefReply { slot } = move reply
+    fill_slot(move slot, .Some(move answer)) { move unused => unused.release() }
+}
+
+/// Refuses to answer: the asker gets `Error.Declined`.
+pub fn RefReply.decline<M: ?Discard + std.Portable + std.Storable + Message>(move reply: RefReply<M>) {
+    let RefReply { slot } = move reply
+    fill_slot(move slot, .None) { move unused => unused.release() }
+}
+
+priv fn new_slot<T: ?Discard + std.Portable>() -> std.sync.Shared<Slot<T>> {
+    std.sync.Shared.new(Slot<T> {
+        answer: std.sync.Mutex.new<Option<T>>(.None),
+        state: std.sync.Atomic.new<u32>(PENDING),
+        wake: std.sync.WaitFlag.new(),
+    })
+}
+
+/// Lets go of one side's share. The last one out closes the slot, and frees an answer nobody took.
+priv fn drop_slot<T: ?Discard + std.Portable>(move slot: std.sync.Shared<Slot<T>>, free: (move T) -> () from { free }) {
+    std.sync.Shared.release_with<Slot<T>>(move slot) { move s =>
+        let Slot { answer, state, wake } = move s
+        match std.sync.Mutex.into_inner(move answer) { .Some(unused) => free(move unused), .None => () }
+        let _ = std.sync.Atomic.into_inner(move state)
+        std.sync.WaitFlag.close(move wake)
+    }
+}
+
+/// Puts the final answer in, and lets go of the slot.
+priv fn fill_slot<T: ?Discard + std.Portable + std.Storable>(
+    move slot: std.sync.Shared<Slot<T>>,
+    move answer: Option<T>,
+    free: (move T) -> () from { free },
+) {
+    match put_answer(slot, move answer) { .Some(old) => free(move old), .None => () }
+    drop_slot(move slot, free)
+}
+
+/// Wakes the asker if it sleeps. Returns what was there before: nothing, but Blood can't know that.
+///
+/// On its own because Blood 0.0.25 refuses to pass `final` to a callback after a block has changed it.
+priv fn put_answer<T: ?Discard + std.Portable + std.Storable>(slot: std.sync.Shared<Slot<T>>, move answer: Option<T>) -> Option<T> {
+    let final = move answer
+    slot.with { s =>
+        s.answer.with { mut a => std.mem.swap(mut a, mut final) }
+        if s.state.swap(ANSWERED, std.sync.Ordering.AcqRel) == ASLEEP { s.wake.notify_all() }
+    }
+    final
+}
+
+/// How many times to look for something before sleeping. In deterministic tests tasks take turns, so
+/// nothing new can arrive while one of them looks.
+priv fn patience(times: u64) -> u64 { if std.perf.steps() > 0 { 1 } else { times } }
+
+/// Whether the slot was filled, rather than the wait ended by cancellation or after `timeout`
+/// nanoseconds.
+priv fn wait_slot<T: ?Discard + std.Portable>(slot: std.sync.Shared<Slot<T>>, timeout: Option<u64>) -> bool {
+    slot.with { s =>
+        for _ in 0..patience(CHECKS) { if s.state.load(std.sync.Ordering.Acquire) == ANSWERED { return true } }
+        let (_, asleep) = s.state.compare_exchange(PENDING, ASLEEP, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+        // The answer may land just as the wait gives up: it still counts.
+        !asleep || s.wake.wait_cancel(timeout) || s.state.load(std.sync.Ordering.Acquire) == ANSWERED
+    }
+}
+
+/// Takes the answer, waiting at most `timeout` nanoseconds for it. Without a limit, only cancellation
+/// can end the wait early.
+priv fn wait_answer<T: ?Discard + std.Portable + std.Storable>(slot: std.sync.Shared<Slot<T>>, timeout: Option<u64>) -> T fails { Error } {
+    if !wait_slot(slot, timeout) { fail if timeout is .None { Error.Cancelled } else { cancelled_or(Error.TimedOut) } }
+    let answer: Option<T> = .None
+    slot.with { s => s.answer.with { mut a => std.mem.swap(mut a, mut answer) } }
+    move answer ?? fail cancelled_or(Error.Declined)
+}
+
+/// A cancelled task finds every channel closed, so `why` would blame the actor for it.
+priv fn cancelled_or(why: Error) -> Error { if std.tasks.scope_cancelled() { Error.Cancelled } else { why } }
+
+/// The actor's task: takes its state from `seat`, since `fork` can't take ownership, and handles
+/// messages until the mailbox is closed and empty.
+///
+/// Cancellation ends the loop early. Closing the mailbox and declining the rest right here means no
+/// later message is accepted then forgotten, and nobody waits for an answer that can't come.
+priv fn drive<M: ?Discard + std.Portable + std.Storable + Message, S: std.Portable>(
+    mailbox: std.sync.Channel<M>,
+    seat: std.sync.Channel<S>,
+    end: std.sync.Shared<std.sync.Mutex<End>>,
+    handle: (mut S, move M) -> () from { handle },
+) {
+    if seat.try_recv() is .Ok(state) {
+        while (try mailbox.recv()) is .Ok(msg) { handle(mut state, move msg) }
+    }
+    mailbox.close()
+    while mailbox.try_recv() is .Ok(msg) { Message.decline(move msg) }
+    tell_watchers(move end.with_mutex { mut e => close_end(mut e) })
+}
+
+/// Runs an actor on its own task while `body` talks to it, then stops it and waits for it to handle
+/// everything already queued. Returns `body`'s result.
+///
+/// `handle` gets the actor's state and one message at a time, and may use any service its caller
+/// has. The state can't hold a [[Ref]] or a [[Reply]], but with [[pool_with]] it can. `capacity` bounds
+/// the mailbox. To read the state, [[Ref.ask]] for it: the answer reflects every message you sent before.
+/// If the surrounding task is cancelled, messages still queued are declined instead of handled.
+pub fn spawn<M: ?Discard + std.Portable + std.Storable + Message, S: std.Portable, R: ?Discard>(
+    move state: S,
+    capacity: u64,
+    handle: (mut S, move M) -> () from { handle },
+    body: Ref<M> -> R from { body },
+) -> R needs { std.tasks.Tasks } requires capacity > 0 {
+    let mailbox = std.sync.Channel.new<M>(capacity)
+    let end = std.sync.Shared.new_mutex(End { ended: false, notices: [] })
+    let address = Ref<M> { to: .Sink { mailbox: mailbox.sink(), end: end.share() } }
+    let seat = std.sync.Channel.new<S>(1)
+    let _ = seat.try_send(move state)
+    let result = scope {
+        let task = fork { drive<M, S>(mailbox, seat, end, handle) }
+        let result = body(address)
+        mailbox.close()
+        task.join_ok()
+        result
+    }
+    // For a task that never ran.
+    tell_watchers(move end.with_mutex { mut e => close_end(mut e) })
+    std.sync.Shared.release_mutex_with(move end) { move e => for n in move e.notices { drop_notice(move n) } }
+    Ref.release(move address)
+    seat.release()
+    for left in move std.sync.Channel.into_vec(move mailbox) { Message.decline(move left) }
+    result
+}

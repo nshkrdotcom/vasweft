@@ -1,0 +1,62 @@
+namespace cluster_example.services
+
+priv fn analyze(payload: [u8]) -> vasweft_runtime.Outcome {
+    let sum = 0u64
+    let zeros = 0u64
+    for value in payload {
+        sum += value.to_u64()
+        if value == 0 { zeros += 1 }
+    }
+    vasweft_runtime.completed(worker_projection.bytes("bytes=${payload.len()} sum=$sum zeros=$zeros"))
+}
+
+/// Resolve by logical service name, then call the exact incarnation. This is
+/// ordinary client API use from a handler, not a special server-side shortcut.
+priv fn remote(local: vasweft_runtime.message.Identity, peer: vasweft_runtime.client.Peer, service: str, payload: [u8]) -> vasweft_runtime.Outcome needs { std.sys.Net, std.tasks.Tasks } {
+    vasweft_runtime.client.invoke_named(peer, local, service, payload, 3000)
+}
+
+/// The handler selects independent execution policies. The runtime has no
+/// dependency on these names, payloads, state or application topology.
+pub layer Services(move local: vasweft_runtime.message.Identity, move peers: Vec<vasweft_runtime.client.Peer>, topology: vasweft_topology.Topology): worker_projection.DirectHandler needs { std.sys.Net, std.tasks.Tasks, std.sys.Stdio } {
+    fn handle(name: str, _generation: u64, payload: [u8]) -> vasweft_runtime.Outcome {
+        if name == "echo" {
+            let out = std.bytes.Bytes.new()
+            out.push_bytes(payload)
+            return vasweft_runtime.completed(move out)
+        }
+        if name == "analyze" { return analyze(payload) }
+        if name == "wait" {
+            let text: Option<str> = try std.text.from_utf8_slice(payload)
+            let .Some(input) = text else { return worker_projection.bad("invalid wait") }
+            let delay: Option<u64> = try std.num.parse_u64(input)
+            let .Some(ms) = delay else { return worker_projection.bad("invalid wait") }
+            if ms > 8000 { return worker_projection.bad("wait too long") }
+            let logged: Option<()> = try std.sys.Stdio.write_out("admitted wait\n")
+            if logged.is_none() { return vasweft_runtime.uncertain(.Interrupted) }
+            let slept: Option<()> = try std.tasks.sleep(std.time.millis(ms.to_i64()))
+            if slept.is_none() { return vasweft_runtime.uncertain(.Interrupted) }
+            return vasweft_runtime.completed(worker_projection.bytes("waited"))
+        }
+        let text: Option<str> = try std.text.from_utf8_slice(payload)
+        let .Some(input) = text else { return worker_projection.bad("invalid text") }
+        let fields = std.text.splitn(input, " ", 2)
+        if fields.len() != 2 { return worker_projection.bad("expected name and data") }
+        if name == "route" { return cluster_example.discovery.route(local, topology, fields[0], std.bytes.of_str(fields[1]).view_of()) }
+        if name == "relay" {
+            if peers.len() < 1 || fields[0] == "relay" || fields[0] == "job" { return worker_projection.bad("relay unavailable") }
+            return remote(local, peers[0], fields[0], std.bytes.of_str(fields[1]).view_of())
+        }
+        if name == "job" {
+            if peers.len() < 2 || !vasweft_runtime.message.valid_name(fields[0]) { return worker_projection.bad("job unavailable or invalid key") }
+            let stats = remote(local, peers[0], "analyze", std.bytes.of_str(fields[1]).view_of())
+            if stats.status() != .Completed { return stats }
+            let value: Option<str> = try stats.payload().to_str()
+            let .Some(summary) = value else { return worker_projection.bad("invalid analysis") }
+            let stored = remote(local, peers[1], "ledger", std.bytes.of_str("put ${fields[0]} $summary").view_of())
+            if stored.status() != .Completed { return stored }
+            return stats
+        }
+        worker_projection.bad("no handler")
+    }
+}

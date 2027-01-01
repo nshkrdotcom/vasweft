@@ -1,0 +1,29 @@
+namespace worker_projection
+
+pub linear enum Binding { Direct, Worker(pulse.Ref<typed_worker.Command>) }
+impl vasweft_runtime.Binding for Binding {
+    fn retain(value: Binding) -> Binding {
+        match value { .Direct => .Direct, .Worker(worker) => .Worker(worker.share()) }
+    }
+    fn release(move value: Binding) {
+        match move value { .Direct => {}, .Worker(worker) => worker.release() }
+    }
+}
+pub fn worker_binding(worker: pulse.Ref<typed_worker.Command>) -> Binding { .Worker(worker.share()) }
+pub layer Host(n: vasweft_runtime.Node<Binding>, managed: bool): vasweft_runtime.Remote needs { worker_projection.DirectHandler, std.tasks.Tasks } {
+    fn identity() -> vasweft_runtime.message.Identity { n.identity.clone() }
+    fn resolve(name: str) -> Option<vasweft_runtime.message.Endpoint> { n.resolve(name) }
+    fn catalog() -> vasweft_identity.endpoint.Snapshot { n.catalog() }
+    fn watch(since: u64, wait_ms: u32) -> vasweft_runtime.CatalogChange { n.watch(since, wait_ms) }
+    fn invoke(endpoint: vasweft_runtime.message.Endpoint, payload: [u8]) -> vasweft_runtime.Outcome {
+        n.invoke(endpoint, payload, { binding, name, generation, data =>
+            match binding {
+                .Direct => worker_projection.DirectHandler.handle(name, generation, data),
+                .Worker(worker) => worker_projection.ledger(worker, managed, data)
+            }
+        })
+    }
+}
+
+pub shareable service DirectHandler { fn handle(name: str, generation: u64, payload: [u8]) -> vasweft_runtime.Outcome; }
+pub fn direct_binding() -> Binding { .Direct }

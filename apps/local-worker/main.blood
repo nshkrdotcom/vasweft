@@ -1,0 +1,62 @@
+namespace local_worker
+
+priv fn put(r: pulse.Ref<typed_worker.Command>, key: str, value: str) -> bool {
+    typed_worker.tell(r, typed_worker.Operation.Put { key: key.clone(), value: value.clone() })
+}
+priv fn value(r: pulse.Ref<typed_worker.Command>, key: str) -> str {
+    match typed_worker.request(r, typed_worker.Operation.Read(key.clone()), 2000000000) {
+        .Answer(.Found(v)) => v, .Answer(.Missing) => "missing", _ => "unavailable"
+    }
+}
+/// The sibling's scope outlives both incarnations of the supervised worker.
+priv fn exercise() -> bool needs { std.tasks.Tasks } {
+    let sibling_done = std.sync.Channel.new<typed_worker.Termination>(1)
+    defer { sibling_done.close(); std.sync.Channel.release(move sibling_done) }
+    pulse.spawn(typed_worker.fresh(), 8, { mut state, move command => typed_worker.handle(mut state, move command, sibling_done) }) { sibling =>
+        if !put(sibling, "key", "sibling") { return false }
+        let old = std.sync.Channel.new<pulse.Ref<typed_worker.Command>>(1)
+        defer std.sync.Channel.close_drain(move old, |move r| r.release())
+        let runs = 0u64
+        let ok = true
+        let exit = vasweft_execution.supervise<typed_worker.Termination>(1, || {
+            runs += 1
+            let done = std.sync.Channel.new<typed_worker.Termination>(1)
+            defer { done.close(); std.sync.Channel.release(move done) }
+            pulse.spawn(typed_worker.fresh(), 8, { mut state, move command => typed_worker.handle(mut state, move command, done) }) { worker =>
+                if runs == 1 {
+                    ok = ok && put(worker, "key", "old") && value(worker, "key") == "old"
+                    match old.try_send(worker.share()) {
+                        .Ok(_) => {},
+                        .Err(.Full { item }) | .Err(.Closed { item }) => { item.release(); ok = false }
+                    }
+                    let failure = typed_worker.request(worker, typed_worker.Operation.End(.Failed), 2000000000)
+                    let observed = done.recv_timeout(2000000000)
+                    worker.stop()
+                    ok = ok && failure is .Answer(.Ending(.Failed)) && observed is .Ok(.Failed)
+                    vasweft_execution.Exit<typed_worker.Termination>.Failed(.Failed)
+                } else {
+                    if old.try_recv() is .Ok(stale) {
+                        defer stale.release()
+                        ok = ok && !put(stale, "key", "stale")
+                    } else { ok = false }
+                    ok = ok && value(worker, "key") == "missing" && put(worker, "key", "fresh") && value(worker, "key") == "fresh"
+                    vasweft_execution.Exit<typed_worker.Termination>.Stopped
+                }
+            }
+        }, { reason, _ => if reason is .Failed(_) { vasweft_execution.Decision.Restart } else { vasweft_execution.Decision.Stop } })
+        ok && runs == 2 && exit is .Stopped && value(sibling, "key") == "sibling"
+    }
+}
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } { if !exercise() { return 1 } }
+    std.sys.Stdio.write_out("typed worker replaced; sibling retained state\n")?
+    0
+}
+@tag("local_execution_vm")
+test "typed worker replacement leaves old references closed and sibling alive" {
+    provide { std.tasks.Tasks.Deterministic } { assert exercise() }
+}
+@tag("local_execution")
+test "native typed worker ownership and replacement" {
+    provide { std.tasks.PoolTasks } { assert exercise() }
+}

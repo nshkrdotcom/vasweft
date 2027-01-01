@@ -28,6 +28,9 @@ pub fn Outcome.status(result: Outcome) -> vasweft_runtime.message.Status {
         .Uncertain { cause: _ } => .Unknown
     }
 }
+pub fn Outcome.payload_len(result: Outcome) -> u64 {
+    match result { .Confirmed { payload } | .ApplicationFailure { payload } => payload.len(), _ => 0 }
+}
 pub fn Outcome.payload(result: Outcome) -> std.bytes.Bytes {
     match result {
         .Confirmed { payload } => payload.clone(),
@@ -46,8 +49,18 @@ pub fn from_response(reply: vasweft_runtime.message.Response) -> Outcome {
     }
 }
 
-/// Execution policy is independent of native framing and ETF. A handler may
-/// run directly, submit to a task-owned mailbox or compose other services.
-pub shareable service Handler {
-    fn handle(name: str, generation: u64, payload: [u8]) -> Outcome;
+/// Optional remote projection interface. A transport does not select the
+/// binding type, mailbox, execution strategy, or application state.
+pub shareable service Remote {
+    fn identity() -> vasweft_runtime.message.Identity;
+    fn resolve(name: str) -> Option<vasweft_runtime.message.Endpoint>;
+    fn catalog() -> vasweft_identity.endpoint.Snapshot;
+    fn watch(since: u64, wait_ms: u32) -> CatalogChange;
+    fn invoke(endpoint: vasweft_runtime.message.Endpoint, payload: [u8]) -> Outcome;
+}
+
+/// Apply a remote caller's execution budget at the projection boundary.
+pub fn invoke_remote(endpoint: vasweft_runtime.message.Endpoint, payload: [u8], work_ms: i64) -> Outcome needs { Remote, std.tasks.Tasks } {
+    let result: Option<Outcome> = try { with_timeout(std.time.millis(work_ms)) { Remote.invoke(endpoint, payload) } }
+    result ?? uncertain(.Deadline)
 }

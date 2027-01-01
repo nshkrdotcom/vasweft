@@ -1,22 +1,43 @@
 # Vasweft engineering instructions
 
-Read README.md and the package sources. Build independently reusable distributed runtime components in Blood, not a universal actor system or a BEAM clone. Pin Blood 0.0.29; Linux compiler #60aab0c7, Windows #1d5852f2, store #0a10e4f8. Consult the installed Blood guide, std signatures and package documentation rather than inventing APIs.
+Build independently selectable Blood-native runtime mechanisms, not a universal
+actor engine, RPC-only framework, BEAM clone or distributed database. Pin Blood
+0.0.29: Linux #60aab0c7, Windows #1d5852f2, store #0a10e4f8. Consult actual guide,
+standard source and dependency implementations before writing abstractions.
 
-## Boundaries
+- Keep `vasweft_identity` capability-free. Keep `vasweft_execution` independent
+  of networking, serialization, actors and application messages.
+- `vasweft_runtime` owns remote exact-reference admission, generic bindings,
+  native sessions and catalog watches. Never require byte mailboxes for typed
+  local execution. Use application-owned bindings and `Remote` layers.
+- `vasweft_topology` is optional observation, not authority. Shunt is optional
+  Erlang interoperability. Keep the native and Shunt projections independent in
+  lifetime; do not embed either in worker logic.
+- `vendor/pulse` is the audited optional upstream snapshot. Preserve provenance
+  and license; do not develop a competing engine. The examples share typed
+  worker logic, not a framework-specific counter runtime. Keep stateless,
+  local, federated and topology compositions independently usable.
+- Greenfield: delete obsolete code and dependencies in coherent cutovers. No
+  compatibility layers or speculative durability/replication/consensus. Do not
+  introduce a new scheduler or builder. Use existing Blood facilities.
 
-- `packages/vasweft`: bounded/exact framing, checked bytes, sequential request contract and local endpoint registry. Keep Erlang-specific semantics and execution dependencies out of this foundation.
-- `packages/vasweft-runtime`: versioned native envelopes, process incarnations, endpoint references, connection ownership, multiplexing, admission, typed handler outcomes, sealed linear registration leases, atomic optional task-backed mailbox bindings and bounded catalog watches. Applications supply their own payloads, policy, state and topology. Use the native Blood task/channel/synchronization facilities. Do not introduce a scheduler.
-- `packages/vasweft-topology`: optional pure stamped topology reducer, explicit dynamic membership, bounded lifecycle journal and caller-owned revision-watch observers. No authority, election, global failure certainty or mandatory supervisor. Keep network and task effects out of the reducer.
-- `packages/vasweft-durable`: optional transport-independent, exclusively owned local journal; pure application transitions, explicit stream/schema, bounded retained keys and recorded receipts. Keep uncertain writes poisoned until locked recovery; never silently reinitialize, evict deduplication keys or claim physical power-loss qualification.
-- `packages/vasweft-durable-runtime`: optional adapter from the durable journal to runtime mailboxes, with explicit typed receipt/rejection/uncertainty. No automatic replay. Native and Shunt share the same application-owned store. Durable job claim generations fence local committed state, not authenticated or partition-safe authority.
-- `packages/shunt`: Erlang distribution adapter above the core; keep EPMD, cookie authentication, ETF structure, PID correlation, registration-loss cancellation and existing protocol behavior here. The adapter does not require the native runtime package.
-- `packages/shunt-runtime`: optional ETF projection of the shared runtime host; depends on both packages without forcing either to depend on the other. Preserve exact endpoint references, typed execution outcomes, independent projection lifetimes and common admission.
-- `apps/runtime-node`: real distributed example consuming the runtime package. `apps/runtime-demo`, peer, echo and probe preserve independently useful local, wire and interoperability contracts; do not expand legacy demonstrations in place of building the framework. Retire them only when their useful guarantees and independent coverage have a replacement.
-
-No fixed application serialization or execution model in the generic runtime. Names and registry generations are not global identity; the native runtime also fences references by the destination process incarnation. Identity is not authentication. Never treat a timeout, cancellation or missing response as proof that an admitted operation did not execute. No automatic retries of potentially completed mutations. Keep locks off network I/O and application work; bound admission, queues and frame sizes; join owned tasks before releasing their resources. A fresh process is not durable state or partition-safe distributed fencing.
+Keep application work and network I/O outside registry locks. Retain exact
+bindings under synchronization, release owned handles, bound admissions and
+join task scopes. Separate pre-admission rejection, completion and uncertainty;
+never retry potentially completed mutations automatically. No promise of native
+process-fatal trap isolation, authenticated native identity or exactly-once.
 
 ## Acceptance
 
-Run `scripts/build.sh` once, then `scripts/test-fixture.sh native`, `shunt`, `runtime`, and `cluster`, the independent `python3 tests/wire.py`, and actual stock OTP/Elixir `python3 tests/live.py`. Exit 77 is not a pass. Repeat only to investigate concrete failures or where changed behavior warrants it. The standalone process fixture package is split by responsibility and remains independent of production codecs. Use native Blood process ownership and testing; disable cached verdicts for external executable tests. Root tests must not depend on built binaries. Preserve deterministic simulation and independent wire/hashlib and real OTP acceptance. Blood's automatic compiler worker policy is authoritative; `BLOOD_THREADS` is a distinct runtime limit. Do not tune by guesswork, duplicate resource discovery, or add Python orchestration.
+Run scripts/build.sh, scripts/test-fixture.sh native, shunt, cluster; independent
+python3 tests/wire.py; mandatory actual stock OTP python3 tests/live.py (77 is
+not a pass). Keep real process tests independent of production codecs, native
+verdict caching off for external binaries, and deterministic tests where the
+pinned compiler supports them. No custom scheduler, repeated blind verification
+or unnecessary Python infrastructure. Respect automatic Blood worker selection.
 
-Windows and WSL use the same source history. Use explicitly configured, controlled local interfaces; do not expose unauthenticated native services or weaken workstation security. Qualify actual platform behavior; no claim of cross-environment execution, production security or exactly-once guarantees without evidence. Shells prepare environments and invoke tools; substantive runtime logic and tests live in Blood. Update the public architecture diagram only for implemented boundaries. Preserve artwork, repository identity and licensing; no website work. Keep private handoffs and workstation coordination outside this repository.
+Use controlled local interfaces and disposable cookies. Never modify firewall,
+WSL networking or workstation security. Same exact source history on both
+platforms. Keep private planning and workstation coordination outside source.
+No website work. Preserve licenses and artwork; update the architecture diagram
+only for implemented boundaries.

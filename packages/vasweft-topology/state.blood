@@ -90,10 +90,10 @@ pub fn State.issue(mut s: State, slot: u64, epoch: u64) -> Option<Probe> {
     s.slots[slot] = .Some(view)
     .Some(probe)
 }
-priv fn endpoint(catalog: vasweft_runtime.discovery.Catalog, entry: vasweft.endpoint.Entry) -> vasweft_runtime.message.Endpoint {
+priv fn endpoint(catalog: vasweft_runtime.discovery.Catalog, entry: vasweft_identity.endpoint.Entry) -> vasweft_runtime.message.Endpoint {
     vasweft_runtime.message.Endpoint { node: catalog.owner.clone(), name: entry.name.clone(), generation: entry.generation }
 }
-priv fn contains(catalog: vasweft_runtime.discovery.Catalog, entry: vasweft.endpoint.Entry) -> bool {
+priv fn contains(catalog: vasweft_runtime.discovery.Catalog, entry: vasweft_identity.endpoint.Entry) -> bool {
     for found in catalog.snapshot.entries { if found.name == entry.name && found.generation == entry.generation { return true } }
     false
 }

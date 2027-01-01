@@ -1,7 +1,0 @@
-Package {
-    name: "vasweft_durable",
-    version: "0.1.0",
-    caps: [.Fs],
-    test_caps: [.Fs, .Env],
-    deps: []
-}

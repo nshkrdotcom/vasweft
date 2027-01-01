@@ -1,69 +1,17 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 520" width="980" height="520" role="img" aria-labelledby="title desc">
-  <title id="title">Vasweft architecture</title>
-  <desc id="desc">Native Blood peers and stock Erlang or Elixir nodes use distinct wire protocols. The native runtime package supplies concurrent node hosting, incarnation-fenced messaging, client correlation and optional mailboxes. Shunt and the native runtime both depend on the Vasweft core. Legacy runtime-demo remains a regression application. Downward arrows show package dependencies; double-ended arrows show wire interoperability.</desc>
-  <defs>
-    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M1 1 L7 4 L1 7" fill="none" stroke="#64748b" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></marker>
-  </defs>
-  <rect x="1" y="1" width="978" height="518" rx="16" fill="#f8fafc" stroke="#cbd5e1"/>
-  <g font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle" fill="#172033">
-    <text x="490" y="33" font-size="19" font-weight="700">Shared foundations for native and interoperable runtimes</text>
-    <g fill="#ffffff" stroke="#a5b4c7" stroke-width="1.5">
-      <rect x="28" y="51" width="286" height="65" rx="10"/>
-      <rect x="347" y="51" width="286" height="65" rx="10"/>
-      <rect x="666" y="51" width="286" height="65" rx="10"/>
-      <rect x="28" y="165" width="286" height="60" rx="10"/>
-      <rect x="347" y="165" width="286" height="60" rx="10"/>
-      <rect x="666" y="165" width="286" height="60" rx="10"/>
-    </g>
-    <g font-size="18" font-weight="650">
-      <text x="171" y="77">Blood native peer</text>
-      <text x="490" y="77">Erlang / Elixir</text>
-      <text x="809" y="77">Blood runtime node</text>
-      <text x="171" y="190">Native peer app</text>
-      <text x="490" y="190">Echo / probe apps</text>
-      <text x="809" y="190">Runtime node</text>
-    </g>
-    <g font-size="13" fill="#475569">
-      <text x="171" y="99">Independent native connection</text>
-      <text x="490" y="99">Stock BEAM nodes</text>
-      <text x="809" y="99">Concurrent native calls</text>
-      <text x="171" y="211">apps/peer</text>
-      <text x="490" y="211">apps/echo &#183; apps/probe</text>
-      <text x="809" y="211">apps/runtime-node</text>
-    </g>
-    <g fill="none" stroke="#64748b" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M171 119 V161 M166 125 L171 119 L176 125 M166 155 L171 161 L176 155"/>
-      <path d="M490 119 V161 M485 125 L490 119 L495 125 M485 155 L490 161 L495 155"/>
-      <path d="M809 119 V161 M804 125 L809 119 L814 125 M804 155 L809 161 L814 155"/>
-    </g>
-    <g font-size="12" fill="#475569" text-anchor="start">
-      <text x="185" y="144">Native TCP</text>
-      <text x="504" y="144">Distribution TCP</text>
-      <text x="823" y="144">Service TCP</text>
-    </g>
-    <rect x="347" y="254" width="286" height="72" rx="10" fill="#fff0f2" stroke="#c91d3c" stroke-width="1.5"/>
-    <text x="490" y="278" font-size="19" font-weight="700" fill="#9f1239">Shunt</text>
-    <text x="490" y="299" font-size="13">EPMD &#183; Authentication &#183; ETF</text>
-    <text x="490" y="315" font-size="13">Distribution message routing</text>
-    <g fill="none" stroke="#64748b" stroke-width="1.7" marker-end="url(#arrow)">
-      <path d="M490 228 V250"/>
-      <path d="M171 228 V354"/>
-      <path d="M490 329 V354"/>
-      <path d="M347 211 H326 V354"/>
-      <path d="M809 228 V250"/><path d="M809 329 V354"/>
-    </g>
-    <text x="316" y="290" font-size="11" fill="#475569" transform="rotate(-90 316 290)">direct core contracts</text>
-    <rect x="666" y="254" width="286" height="72" rx="10" fill="#fff0f2" stroke="#c91d3c" stroke-width="1.5"/>
-    <text x="809" y="278" font-size="19" font-weight="700" fill="#9f1239">Vasweft runtime</text>
-    <text x="809" y="299" font-size="13">Identity &#183; Messages &#183; Correlation</text>
-    <text x="809" y="315" font-size="13">Concurrent nodes &#183; Optional mailboxes</text>
-    <rect x="28" y="358" width="924" height="65" rx="10" fill="#fff0f2" stroke="#c91d3c" stroke-width="1.5"/>
-    <text x="490" y="380" font-size="19" font-weight="700" fill="#9f1239">Vasweft core</text>
-    <text x="490" y="398" font-size="13">Bounded framing &#183; Byte cursors &#183; Native wire protocol</text>
-    <text x="490" y="414" font-size="13">Sequential request lifecycle &#183; Bounded endpoint registry</text>
-    <path d="M490 426 V450" fill="none" stroke="#64748b" stroke-width="1.7" marker-end="url(#arrow)"/>
-    <rect x="28" y="454" width="924" height="50" rx="10" fill="#ffffff" stroke="#a5b4c7" stroke-width="1.5"/>
-    <text x="490" y="475" font-size="17" font-weight="650">Blood standard library</text>
-    <text x="490" y="492" font-size="13" fill="#475569">Networking &#183; Tasks &#183; Channels &#183; Simulation &#183; Cryptography</text>
-  </g>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 450" width="980" height="450" role="img" aria-labelledby="title desc">
+<title id="title">Independent Vasweft compositions</title>
+<desc id="desc">Local worker selects typed worker, Pulse and execution policy. Stateless service and native caller select native runtime without actors. Federated worker selects worker projection and Shunt. Topology example selects worker projection and topology without Shunt. Worker projection selects native runtime and typed worker. All use Blood.</desc>
+<rect x="1" y="1" width="978" height="448" rx="14" fill="#f8fafc" stroke="#cbd5e1"/>
+<g font-family="system-ui,sans-serif" font-size="14" text-anchor="middle" fill="#172033">
+<text x="490" y="31" font-size="19" font-weight="700">Independent runtime compositions</text>
+<g fill="#fff" stroke="#94a3b8"><rect x="20" y="52" width="225" height="50" rx="8"/><rect x="258" y="52" width="225" height="50" rx="8"/><rect x="496" y="52" width="225" height="50" rx="8"/><rect x="734" y="52" width="225" height="50" rx="8"/></g>
+<g font-size="15" font-weight="650"><text x="132" y="73">Local worker</text><text x="370" y="73">Stateless service</text><text x="608" y="73">Federated worker</text><text x="846" y="73">Topology example</text></g>
+<g font-size="11"><text x="132" y="90">No Net, Fs or wire protocols</text><text x="370" y="90">No actors or supervision</text><text x="608" y="90">Same typed worker</text><text x="846" y="90">No Shunt dependency</text></g>
+<g fill="#fff0f2" stroke="#c91d3c"><rect x="20" y="121" width="225" height="120" rx="8"/><rect x="258" y="121" width="225" height="120" rx="8"/><rect x="496" y="121" width="225" height="120" rx="8"/><rect x="734" y="121" width="225" height="120" rx="8"/></g>
+<g fill="#9f1239" font-weight="650"><text x="132" y="143">Selected libraries</text><text x="370" y="143">Selected libraries</text><text x="608" y="143">Selected libraries</text><text x="846" y="143">Selected libraries</text></g>
+<g font-size="13"><text x="132" y="169">Typed worker + Pulse</text><text x="132" y="189">Execution policy</text><text x="370" y="169">Remote admission</text><text x="370" y="189">Native RPC</text><text x="608" y="169">Worker projection</text><text x="608" y="189">Native RPC + Shunt</text><text x="608" y="209">Typed worker + Pulse</text><text x="846" y="169">Worker projection</text><text x="846" y="189">Native RPC + topology</text><text x="846" y="209">Typed worker + Pulse</text></g>
+<g fill="#fff" stroke="#94a3b8"><rect x="20" y="260" width="939" height="46" rx="8"/><rect x="20" y="323" width="939" height="46" rx="8"/><rect x="20" y="386" width="939" height="43" rx="8"/></g>
+<text x="490" y="280" font-weight="650">Shared remote bindings and exact identity</text><text x="490" y="296" font-size="12">Application-owned binding types; transport does not choose execution</text>
+<text x="490" y="343" font-weight="650">Capability-free name registry and optional bounded transport</text><text x="490" y="359" font-size="12">Separate packages; no dependency on either for local worker</text>
+<text x="490" y="412" font-weight="650">Blood standard library: ownership, effects, tasks, channels and networking</text>
+</g></svg>

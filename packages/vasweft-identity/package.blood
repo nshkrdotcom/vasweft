@@ -1,0 +1,6 @@
+Package {
+    name: "vasweft_identity",
+    version: "0.1.0",
+    caps: [],
+    deps: []
+}
