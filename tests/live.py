@@ -164,6 +164,7 @@ def main():
         for i in range(2):
             probe, lines = start(["elixir", "--name", f"probe_{secrets.token_hex(3)}@{host}",
                                   "--cookie", cookie, str(ROOT / "tests/live.exs")], env, f"otp{i+1}", procs)
+            expect(lines, "OTP bounded broad term OK", 25)
             expect(lines, "VASWEFT_WAITING_FOR_DOWN", 25)
             probes.append((probe, lines))
         if any(probe.poll() is not None for probe, _ in probes):
@@ -174,7 +175,7 @@ def main():
             expect(lines, "OTP nodedown OK", 15)
             if probe.wait(timeout=5) != 0:
                 raise RuntimeError("OTP probe exited unsuccessfully")
-        print("PASS: two concurrent stock OTP peers, hidden-node ping, echo, and nodedown")
+        print("PASS: two concurrent stock OTP peers, hidden-node ping, echo, broad term, and nodedown")
         # Reverse direction: stock OTP is now the acceptor and service endpoint.
         # Preserve one-shot coverage as well as the new persistent batch path.
         for count in (1, 3):

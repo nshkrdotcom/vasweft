@@ -33,6 +33,17 @@ after
   5000 -> raise "echo timeout"
 end
 
+# A broad but shallow term using actual OTP encoding, with ample margin
+# under the local 65,536-dispatch limit. Atoms prevent STRING_EXT packing.
+wide = {List.duplicate(:vasweft_item, 8192), List.duplicate(:vasweft_other, 8192)}
+send({:echo, target}, {:shunt, :echo, self(), wide})
+receive do
+  {:shunt, :echo_reply, ^wide} -> IO.puts("OTP bounded broad term OK")
+  _ -> raise "unexpected broad term reply"
+after
+  5000 -> raise "broad term timeout"
+end
+
 # A second application protocol uses a bare atom, not the echo convention.
 send({:vasweft_info, target}, :describe)
 receive do

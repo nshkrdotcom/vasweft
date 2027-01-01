@@ -4,6 +4,10 @@ namespace shunt.etf
 // All term slices omit the version byte. Echo preserves their original wire encoding.
 pub const MAX_DEPTH: u64 = 64
 pub const MAX_ITEMS: u64 = 65536
+// Total scanner dispatches per unversioned term, including container nodes
+// and list tails. Opaque bytes and embedded node-name atoms in leaf terms
+// are not separate dispatches. This is a local work limit, not an OTP rule.
+pub const MAX_TERMS: u64 = 65536
 
 pub fn atom(mut c: vasweft.Cursor, data: [u8]) -> [u8] from { data } fails { shunt.Error, vasweft.Error } {
     let tag = c.byte(data)?
@@ -48,13 +52,19 @@ pub fn peer_pid(encoded: [u8], peer: shunt.Identity) -> bool fails { shunt.Error
     node == name && creation == peer.creation && c.pos == encoded.len()
 }
 
-priv fn many(mut c: vasweft.Cursor, data: [u8], count: u64, depth: u64) fails { shunt.Error, vasweft.Error } {
-    if count > MAX_ITEMS { fail shunt.Error.Malformed }
-    for _i in 0..count { skip(mut c, data, depth)? }
+// Thread the remaining budget through siblings as well as descendants.
+// Each iteration must consume at least one dispatch; reject impossible
+// arities before entering the loop. Keep the pre-existing arity limit.
+priv fn many(mut c: vasweft.Cursor, data: [u8], count: u64, depth: u64, budget: u64) -> u64 fails { shunt.Error, vasweft.Error } {
+    if count > MAX_ITEMS || count > budget { fail shunt.Error.Malformed }
+    let remaining = budget
+    for _i in 0..count { remaining = scan(mut c, data, depth, remaining)? }
+    remaining
 }
 
-pub fn skip(mut c: vasweft.Cursor, data: [u8], depth: u64) fails { shunt.Error, vasweft.Error } {
-    if depth >= MAX_DEPTH { fail shunt.Error.Malformed }
+priv fn scan(mut c: vasweft.Cursor, data: [u8], depth: u64, budget: u64) -> u64 fails { shunt.Error, vasweft.Error } {
+    if depth >= MAX_DEPTH || budget == 0 { fail shunt.Error.Malformed }
+    let remaining = budget - 1
     let start = c.pos
     let tag = c.byte(data)?
     match tag {
@@ -88,17 +98,17 @@ pub fn skip(mut c: vasweft.Cursor, data: [u8], depth: u64) fails { shunt.Error, 
         104 | 105 => {
             c.pos = start
             let n = tuple_arity(mut c, data)?
-            many(mut c, data, n, depth + 1)?
+            remaining = many(mut c, data, n, depth + 1, remaining)?
         },
         108 => {
             let n = c.u32be(data)?.to_u64()
-            many(mut c, data, n, depth + 1)?
-            skip(mut c, data, depth + 1)?
+            remaining = many(mut c, data, n, depth + 1, remaining)?
+            remaining = scan(mut c, data, depth + 1, remaining)?
         },
         116 => {
             let n = c.u32be(data)?.to_u64()
             if n > MAX_ITEMS / 2 { fail shunt.Error.Malformed }
-            many(mut c, data, n * 2, depth + 1)?
+            remaining = many(mut c, data, n * 2, depth + 1, remaining)?
         },
         103 | 88 => {
             c.pos = start
@@ -123,6 +133,14 @@ pub fn skip(mut c: vasweft.Cursor, data: [u8], depth: u64) fails { shunt.Error, 
         // Function terms, compressed terms, cache references and records are not supported.
         _ => fail shunt.Error.Unsupported
     }
+    remaining
+}
+
+/// A fresh total budget for each structural scan, including a nonzero
+/// starting depth if the caller supplies one. Cursor progress on failure
+/// remains unspecified; callers must discard the rejected term.
+pub fn skip(mut c: vasweft.Cursor, data: [u8], depth: u64) fails { shunt.Error, vasweft.Error } {
+    let _ = scan(mut c, data, depth, MAX_TERMS)?
 }
 
 pub fn term(mut c: vasweft.Cursor, data: [u8]) -> [u8] from { data } fails { shunt.Error, vasweft.Error } {
@@ -186,6 +204,86 @@ test "depth limit rejects deeply nested tuple input" {
     let c = vasweft.Cursor {}
     let got: Option<()> = try skip(mut c, b.view_of(), 0)
     assert got.is_none()
+}
+
+// Build a large tuple of NIL_EXT leaves without allocating a term tree.
+priv fn push_nil_tuple(mut b: std.bytes.Bytes, n: u64) {
+    b.push_byte(105)
+    b.push_u32_be(n.to_u32())
+    for _i in 0..n { b.push_byte(106) }
+}
+
+test "total ETF budget counts container roots and carries across siblings" {
+    for extra in 0..2 {
+        let b = std.bytes.Bytes.new()
+        push_small_tuple(mut b, 2)
+        push_nil_tuple(mut b, MAX_TERMS / 2 - 2)
+        push_nil_tuple(mut b, MAX_TERMS / 2 - 1 + extra)
+        // Two child containers plus root: MAX_TERMS + extra dispatches.
+        let c = vasweft.Cursor {}
+        let got: Option<()> = try skip(mut c, b.view_of(), 0)
+        assert got.is_none() == (extra != 0)
+        if extra == 0 { assert c.pos == b.len() }
+    }
+}
+
+test "ETF budget counts the list tail even when elements consume the budget" {
+    for extra in 0..2 {
+        let b = std.bytes.Bytes.new()
+        b.push_byte(108)
+        let n = MAX_TERMS - 2 + extra
+        b.push_u32_be(n.to_u32())
+        for _i in 0..n { b.push_byte(106) }
+        b.push_byte(106)
+        let c = vasweft.Cursor {}
+        let got: Option<()> = try skip(mut c, b.view_of(), 0)
+        assert got.is_none() == (extra != 0)
+        if extra == 0 { assert c.pos == b.len() }
+    }
+}
+
+test "ETF budget counts both map keys and values including nested values" {
+    for extra in 0..2 {
+        let b = std.bytes.Bytes.new()
+        b.push_byte(116)
+        let pairs = MAX_TERMS / 2 - 1
+        b.push_u32_be(pairs.to_u32())
+        for i in 0..pairs {
+            b.push_byte(98)
+            b.push_u32_be(i.to_u32())
+            if i == 0 {
+                push_nil_tuple(mut b, extra)
+            } else { b.push_byte(106) }
+        }
+        // Root + 2*pairs + extra (the first value's children).
+        // Here extra=0 is one under the limit, extra=1 is exactly at it.
+        let c = vasweft.Cursor {}
+        skip(mut c, b.view_of(), 0)?
+        assert c.pos == b.len()
+        // Add a root wrapper: only the exact-boundary map now exceeds it.
+        let wrapped = std.bytes.Bytes.new()
+        push_small_tuple(mut wrapped, 1)
+        wrapped.push_bytes(b.view_of())
+        let w = vasweft.Cursor {}
+        let got: Option<()> = try skip(mut w, wrapped.view_of(), 0)
+        assert got.is_none() == (extra != 0)
+        if extra == 0 { assert w.pos == wrapped.len() }
+    }
+}
+
+test "ETF budget resets for separate scans and does not count opaque bytes" {
+    let b = std.bytes.Bytes.new()
+    push_nil_tuple(mut b, MAX_TERMS - 1)
+    let first = b.len()
+    b.push_byte(109)
+    let size = MAX_TERMS + 1
+    b.push_u32_be(size.to_u32())
+    for _i in 0..size { b.push_byte(106) }
+    let c = vasweft.Cursor {}
+    skip(mut c, b.view_of(), 0)?
+    assert c.pos == first
+    skip(mut c, b.view_of(), 0)?
+    assert c.pos == b.len()
 }
 
 pub fn push_pid(mut b: std.bytes.Bytes, node: shunt.Identity, id: u32, serial: u32) fails { shunt.Error } {

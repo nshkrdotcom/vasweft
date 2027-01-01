@@ -37,7 +37,7 @@ priv fn remote_port(port: u16, target: str) -> u16 needs { std.sys.Net } fails {
     shunt.epmd.lookup(lookup, target)?
 }
 
-priv fn run_registered(req: Request, local: shunt.Identity, cookie: std.Redacted<str>, port: u16) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.os.Errno, shunt.Error, vasweft.Error } {
+priv fn run_registered(req: Request, local: shunt.Identity, cookie: std.Redacted<str>, port: u16) needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.os.Errno, shunt.Error, vasweft.Error } {
     if std.tasks.scope_cancelled() { fail shunt.Error.Rejected }
     let peer_port = remote_port(port, req.target)?
     if std.tasks.scope_cancelled() { fail shunt.Error.Rejected }

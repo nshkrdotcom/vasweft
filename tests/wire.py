@@ -19,6 +19,7 @@ BIN = Path(os.environ.get("VASWEFT_BIN_DIR", ROOT / "build"))
 FLAGS = 0x407070F94
 CREATION = 2026
 REMOTE_CREATION = 314159
+ETF_TERM_BUDGET = 65536
 REMOTE = b"probe@127.0.0.1"
 LOCAL = b"shunt_echo@127.0.0.1"
 
@@ -57,6 +58,10 @@ def atom(s):
 def small(n): return b"a" + bytes([n])
 def binary(data): return b"m" + u32(len(data)) + data
 def tup(*items): return b"h" + bytes([len(items)]) + b"".join(items)
+def wide_nil_tuple(count):
+    return b"i" + u32(count) + b"j" * count
+
+
 def pid(n=42, node=REMOTE, creation=REMOTE_CREATION, serial=0):
     return b"X" + atom(node) + u32(n) + u32(serial) + u32(creation)
 
@@ -449,6 +454,73 @@ class Wire(EchoFixture):
             self.proc.wait(timeout=3)
             self.assertEqual(sock.recv(1), b"")
             self.assertEqual(self.registration.recv(1), b"")
+
+
+class BudgetWire(EchoFixture):
+    # A rejected term must close within the socket's 3s read timeout, not
+    # simply be ignored until the normal receive deadline expires.
+    RECEIVE_MS = "15000"
+
+    # The echo request wrapper has four dispatches (tuple, two atoms, PID).
+    # The reply wrapper has three. The budget is per complete ETF term, not
+    # per aggregate, frame, socket, or byte of an opaque binary/string.
+    def assert_echo_term(self, sock, term, remote=REMOTE):
+        sender = pid(node=remote)
+        body = reg("echo", tup(atom("shunt"), atom("echo"), sender, term), sender)
+        self.assertLess(len(body), 1048576)
+        sock.sendall(frame(body, 4))
+        self.assertEqual(recv_frame(sock, 4), response(tup(atom("shunt"), atom("echo_reply"), term), sender))
+
+    def reject_echo_term(self, sock, term):
+        body = reg("echo", tup(atom("shunt"), atom("echo"), pid(), term))
+        self.assertLess(len(body), 1048576)
+        sock.sendall(frame(body, 4))
+        assert_socket_closed(self, sock)
+
+    def test_etf_total_budget_exact_siblings_and_reset(self):
+        half = ETF_TERM_BUDGET // 2
+        # 4 wrapper + 3 container nodes + (half-3)+(half-4) leaves.
+        exact_term = tup(wide_nil_tuple(half - 3), wide_nil_tuple(half - 4))
+        with self.handshake() as sock:
+            self.assert_echo_term(sock, exact_term)
+            self.assert_echo_term(sock, exact_term)
+            self.ping(sock)
+
+    def test_etf_total_budget_over_siblings_isolates_failure(self):
+        half = ETF_TERM_BUDGET // 2
+        # Individually legal arities; together exactly one dispatch over.
+        over = tup(wide_nil_tuple(half - 3), wide_nil_tuple(half - 3))
+        other = b"budget_steady@127.0.0.1"
+        with self.handshake(remote=other) as steady:
+            self.ping(steady, other)
+            with self.handshake() as sock:
+                self.reject_echo_term(sock, over)
+            self.ping(steady, other)
+            with self.handshake() as recovered:
+                self.ping(recovered)
+
+    def test_etf_total_budget_includes_list_tail(self):
+        count = ETF_TERM_BUDGET - 6  # wrapper + list root + NIL tail
+        with self.handshake() as sock:
+            self.assert_echo_term(sock, b"l" + u32(count) + b"j" * count + b"j")
+            count += 1
+            self.reject_echo_term(sock, b"l" + u32(count) + b"j" * count + b"j")
+
+    def test_etf_total_budget_includes_map_keys_values_and_children(self):
+        pairs = ETF_TERM_BUDGET // 2 - 3
+        # Distinct INTEGER_EXT keys; the first value is an empty tuple at
+        # zero children. One child makes exactly the limit, two make limit+1.
+        def make_map(children):
+            return (b"t" + u32(pairs) + b"b" + u32(0) + tup(*([b"j"] * children))
+                    + b"".join(b"b" + u32(i) + b"j" for i in range(1, pairs)))
+        with self.handshake() as sock:
+            self.assert_echo_term(sock, make_map(1))
+            self.reject_echo_term(sock, make_map(2))
+
+    def test_etf_total_budget_not_opaque_byte_count(self):
+        with self.handshake() as sock:
+            self.assert_echo_term(sock, binary(b"j" * (ETF_TERM_BUDGET * 2)))
+            self.ping(sock)
 
 
 class RegistrationLoss(EchoFixture):
