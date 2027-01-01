@@ -197,7 +197,15 @@ Arrival order is not operation order. The client validates millisecond budgets
 before converting to signed nanoseconds. Default
 limits: 16 connection owners, 8 workers per connection, 32 global execution
 permits, 32 pending requests, 8 watchers when selected, 30 s idle and 10 s work/write budgets.
-The caller owns listeners, session pumps and leases and joins their scopes.
+The caller owns listeners and leases and joins their scopes. For ordinary client
+composition, `vasweft_rpc.client.Session.with_running(move session) { running => ... }`
+consumes a connected session, runs its pump alongside the callback, cancels and
+joins the pump, and closes the socket before returning. The callback borrows
+`running`; it must consume or transfer every ticket it owns and return failures
+as values. For custom task ownership and failure propagation, the explicit
+`Session.run` / `Session.close` pair remains available. Both native RPC and
+Shunt serialize only the blocking accept on each listener; accepted connections
+retain concurrent independent owners.
 
 Known pre-admission rejection, completed application failure and uncertainty are
 different outcomes. Timeout or lost reply is never proof of no execution, and
@@ -367,7 +375,7 @@ rejects a stale creation identifier and a reply to the previous synthetic PID. N
 ## Limits / safety
 
 - Legacy peer and Shunt use IPv4 loopback only. The native RPC reference applications accept explicit bind/connect addresses for controlled development; there is no native authentication or TLS. Do not expose ports to unrelated networks, connect to production clusters, or reuse a real Erlang cookie.
-- Four fixed session workers, one owned socket each, no application-level admission queue. Further connections wait in the OS listen backlog. The separate outbound client supports one loopback connection through EPMD; it does not accept connections or share the echo server's workers.
+- Four fixed session workers, one owned socket each, no application-level admission queue. A listener-local gate prevents competing blocking accepts on Blood 0.0.29; the gate is released before any handshake or connected work. Further connections wait in the OS listen backlog. The separate outbound client supports one loopback connection through EPMD; it does not accept connections or share the echo server's workers.
 - Each accepted socket has two handshake-stage deadlines (name, then challenge/reply), both `SHUNT_HANDSHAKE_MS` (default 5000). The complete connected-frame read has `SHUNT_RECEIVE_MS` (default 120000); writes use the handshake budget. Both settings accept 50-600000 ms. These are task cancellation deadlines, not a full OTP tick scheduler or hard real-time guarantees. Echo EPMD startup uses the handshake budget separately for the TCP dial and the complete registration exchange. No readiness is announced before a successful registration. The outbound client has one total `SHUNT_PROBE_MS` deadline (default 5000, range 50-600000), covering registration, lookup, handshake, and all responses.
 - The echo server keeps one registration watcher alongside its four workers. EOF, I/O failure or unexpected data on the registered EPMD socket fails the scope and cancels and joins the workers before closing the listener and registration. There is no automatic reconnect, heartbeat, or guarantee of prompt detection of a silently partitioned TCP connection. This is a cooperative shutdown, not preemption of arbitrary handler code. The outbound probe races the same watcher against lookup, authentication and the batch under its original total deadline. The first completed result wins; this is not an atomic guarantee against remote registration loss concurrent with successful completion. Cancellation checks guard phase and reply-frame progress once native cancellation is observed. The owner closes the listener and registration after joining both arms. The one-shot lookup socket closes before the peer dial.
 - A node name can be reserved by only one pending or active session. Duplicate connections are closed without replacing the earlier session. Reservations are released on failure, EOF, or timeout. A fresh attempt may need to retry until closure has been observed. No full OTP simultaneous-connect/alive negotiation. A local unauthenticated peer can temporarily reserve a name or occupy a slot.

@@ -46,11 +46,10 @@ priv fn session(fd: std.os.Fd, local: shunt.Identity, cookie: std.Redacted<str>,
     Events.authenticated()
     shunt.dist.serve(fd, peer, limits.receive_ms, limits.handshake_ms)?
 }
-priv fn worker(listener: std.os.Fd, local: shunt.Identity, cookie: std.Redacted<str>, names: std.sync.Mutex<vasweft_identity.endpoint.Registry>, limits: Limits) needs { std.sys.Net, std.sys.Random, std.tasks.Tasks, shunt.dist.RegisteredHandler, Events } fails { std.sys.IoError } {
+priv fn worker(listener: std.os.Fd, gate: std.sync.Mutex<()>, local: shunt.Identity, cookie: std.Redacted<str>, names: std.sync.Mutex<vasweft_identity.endpoint.Registry>, limits: Limits) needs { std.sys.Net, std.sys.Random, std.tasks.Tasks, shunt.dist.RegisteredHandler, Events } fails { std.sys.IoError } {
     while !std.tasks.scope_cancelled() {
-        let fd = std.sys.Net.accept(listener)?
+        let .Some(fd) = move vasweft.accept_serial(listener, gate)? else { return }
         defer std.sys.Net.close_quiet(move fd)
-        if std.tasks.scope_cancelled() { return }
         let result: Option<()> = try session(fd, local, cookie, names, limits)
         if result.is_none() { Events.closed() }
     }
@@ -62,11 +61,13 @@ pub fn Listener.run(host: Listener, cookie: std.Redacted<str>) needs { std.sys.N
     let .Some(owned) = registry else { fail shunt.Error.Rejected }
     let names = std.sync.Mutex.new(move owned)
     defer { let _ = std.sync.Mutex.into_inner(move names) }
+    let gate = std.sync.Mutex.new(())
+    defer { let _ = std.sync.Mutex.into_inner(move gate) }
     let _ = all {
         shunt.epmd.watch_registration(host.epmd)?,
-        worker(host.listener, host.identity, cookie, names, host.limits)?,
-        worker(host.listener, host.identity, cookie, names, host.limits)?,
-        worker(host.listener, host.identity, cookie, names, host.limits)?,
-        worker(host.listener, host.identity, cookie, names, host.limits)?
+        worker(host.listener, gate, host.identity, cookie, names, host.limits)?,
+        worker(host.listener, gate, host.identity, cookie, names, host.limits)?,
+        worker(host.listener, gate, host.identity, cookie, names, host.limits)?,
+        worker(host.listener, gate, host.identity, cookie, names, host.limits)?
     }
 }

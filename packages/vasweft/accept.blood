@@ -1,0 +1,20 @@
+namespace vasweft
+
+/// A shared listener needs exactly one blocking accept at a time. On Blood
+/// 0.0.29 Windows, competing accepts can both observe readiness; the loser
+/// can enter an uncancellable kernel accept. Use one gate per listener and
+/// release it before handshake or application execution. The owning scope
+/// keeps the listener and gate alive until all accepting tasks have joined.
+pub fn accept_serial(listener: std.os.Fd, gate: std.sync.Mutex<()>) -> Option<std.os.Fd> needs { std.sys.Net } fails { std.sys.IoError } {
+    gate.with { mut _turn =>
+        // A cancelled waiter may acquire the gate after the previous accept
+        // unwinds. It must not initiate another blocking operation.
+        if std.tasks.scope_cancelled() { return .None }
+        let fd = std.sys.Net.accept(listener)?
+        if std.tasks.scope_cancelled() {
+            std.sys.Net.close_quiet(move fd)
+            return .None
+        }
+        .Some(move fd)
+    }
+}

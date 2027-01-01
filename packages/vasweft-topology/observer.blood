@@ -22,46 +22,42 @@ priv fn report(t: Topology, slot: u64, epoch: u64, health: vasweft_rpc.discovery
 }
 /// A successful connection retains its own watch revision. Reconnection must
 /// obtain a full catalog before comparing revisions; a reboot may reset them.
-priv fn watch_session(t: Topology, slot: u64, epoch: u64, session: vasweft_rpc.client.Session, limits: ObserveLimits) -> bool needs { std.tasks.Tasks, std.sys.Net } {
-    scope {
-        let pump = fork { session.run() }
-        defer std.tasks.Task.cancel(move pump)
-        let .Some(initial) = session.catalog(limits.budget_ms) else {
-            let _ = report(t, slot, epoch, .NoCatalog)
-            return false
-        }
-        if !report(t, slot, epoch, .Observed(vasweft_rpc.discovery.Catalog { owner: session.remote.clone(), snapshot: initial.clone() })) { return false }
-        let revision = initial.revision
-        while !std.tasks.scope_cancelled() {
-            let .Some(probe) = issue(t, slot, epoch) else { return true }
-            match session.watch(revision, limits.watch_ms, limits.budget_ms) {
-                .Changed(snapshot) => {
-                    revision = snapshot.revision
-                    apply(t, probe, .Observed(vasweft_rpc.discovery.Catalog { owner: session.remote.clone(), snapshot }))
-                },
-                .Unchanged(_) => {},
-                .Busy => {
-                    // Watch saturation is not application admission failure.
-                    // Yield this connection to another observer before retrying.
-                    apply(t, probe, .NoCatalog)
-                    return true
-                },
-                .Invalid => {
-                    apply(t, probe, .NoCatalog)
-                    return true
-                }
+priv fn watch_session(t: Topology, slot: u64, epoch: u64, session: vasweft_rpc.client.Session, limits: ObserveLimits) -> bool {
+    let .Some(initial) = session.catalog(limits.budget_ms) else {
+        let _ = report(t, slot, epoch, .NoCatalog)
+        return false
+    }
+    if !report(t, slot, epoch, .Observed(vasweft_rpc.discovery.Catalog { owner: session.remote.clone(), snapshot: initial.clone() })) { return false }
+    let revision = initial.revision
+    while !std.tasks.scope_cancelled() {
+        let .Some(probe) = issue(t, slot, epoch) else { return true }
+        match session.watch(revision, limits.watch_ms, limits.budget_ms) {
+            .Changed(snapshot) => {
+                revision = snapshot.revision
+                apply(t, probe, .Observed(vasweft_rpc.discovery.Catalog { owner: session.remote.clone(), snapshot }))
+            },
+            .Unchanged(_) => {},
+            .Busy => {
+                // Watch saturation is not application admission failure.
+                // Yield this connection to another observer before retrying.
+                apply(t, probe, .NoCatalog)
+                return true
+            },
+            .Invalid => {
+                apply(t, probe, .NoCatalog)
+                return true
             }
         }
-        true
     }
+    true
 }
+
 priv fn connect_and_watch(t: Topology, slot: u64, view: View, local: vasweft_service.reference.Identity, limits: ObserveLimits) -> bool needs { std.tasks.Tasks, std.sys.Net } {
     let session = vasweft_rpc.client.connect(view.peer.address, local, view.peer.name, limits.connect_ms) catch {
         vasweft_rpc.Error.WrongPeer => { let _ = report(t, slot, view.epoch, .WrongIdentity); return false },
         std.sys.IoError { .. } | std.tasks.Timeout { .. } | std.Malformed { .. } | vasweft.Error.Truncated | vasweft.Error.Oversize | vasweft.Error.Invalid | vasweft.Error.Closed | vasweft_rpc.Error.Configuration | vasweft_rpc.Error.Busy | vasweft_rpc.Error.Closed => { let _ = report(t, slot, view.epoch, .Unreachable); return false }
     }
-    defer vasweft_rpc.client.Session.close(move session)
-    watch_session(t, slot, view.epoch, session, limits)
+    vasweft_rpc.client.Session.with_running(move session) { running => watch_session(t, slot, view.epoch, running, limits) }
 }
 /// Deterministic, bounded backoff. This is observer policy, not a scheduler.
 /// The per-node incarnation and attempt ordinal desynchronize retrying peers.

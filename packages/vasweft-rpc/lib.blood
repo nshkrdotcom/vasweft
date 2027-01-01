@@ -119,10 +119,11 @@ priv fn connection(fd: std.os.Fd, limits: Limits) needs { std.sys.Net, std.tasks
     }
 }
 
-priv fn accept_loop(listener: std.os.Fd, limits: Limits) needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } {
+priv fn accept_loop(listener: std.os.Fd, gate: std.sync.Mutex<()>, limits: Limits) needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } {
     while !std.tasks.scope_cancelled() {
-        let accepted: Option<std.os.Fd> = try std.sys.Net.accept(listener)
-        let .Some(fd) = move accepted else { return }
+        let accepted: Option<Option<std.os.Fd>> = try vasweft.accept_serial(listener, gate)
+        let .Some(result) = move accepted else { return }
+        let .Some(fd) = move result else { return }
         defer std.sys.Net.close_quiet(move fd)
         let result: Option<()> = try connection(fd, limits)
         // Malformed, closed, timed out or interrupted sessions do not take
@@ -134,7 +135,9 @@ priv fn accept_loop(listener: std.os.Fd, limits: Limits) needs { std.sys.Net, st
 /// Accept until the owning scope is cancelled. Blood owns all scheduling.
 /// The caller owns the listener and Node and must keep both until this joins.
 priv fn workers(listener: std.os.Fd, limits: Limits) needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } {
-    std.tasks.for_n_unordered(limits.connections, limits.connections, |_i| { accept_loop(listener, limits) })
+    let gate = std.sync.Mutex.new(())
+    defer { let _ = std.sync.Mutex.into_inner(move gate) }
+    std.tasks.for_n_unordered(limits.connections, limits.connections, |_i| { accept_loop(listener, gate, limits) })
 }
 pub fn serve(listener: std.os.Fd, limits: Limits) needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } fails { Error } {
     if !valid_limits(limits) { fail .Configuration }

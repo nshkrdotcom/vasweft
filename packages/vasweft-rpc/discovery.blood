@@ -30,10 +30,7 @@ pub fn observe(peer: vasweft_rpc.client.Peer, local: vasweft_service.reference.I
         vasweft_rpc.Error.WrongPeer => { return Observation { peer: peer.clone(), health: .WrongIdentity } },
         std.sys.IoError { .. } | std.tasks.Timeout { .. } | std.Malformed { .. } | vasweft.Error.Truncated | vasweft.Error.Oversize | vasweft.Error.Invalid | vasweft.Error.Closed | vasweft_rpc.Error.Configuration | vasweft_rpc.Error.Busy | vasweft_rpc.Error.Closed => { return Observation { peer: peer.clone(), health: .Unreachable } }
     }
-    defer vasweft_rpc.client.Session.close(move session)
-    let health: Health = scope {
-        let pump = fork { session.run() }
-        defer std.tasks.Task.cancel(move pump)
+    let health: Health = vasweft_rpc.client.Session.with_running(move session) { session =>
         if session.catalog(budget_ms) is .Some(snapshot) {
             .Observed(Catalog { owner: session.remote.clone(), snapshot })
         } else { .NoCatalog }

@@ -87,6 +87,8 @@ priv fn native_overlap() -> bool needs { std.sys.Net, std.sys.Random, std.tasks.
 }
 
 priv fn run_overlap(n: vasweft_service.Node<vasweft_service.Direct>, entered: std.sync.Channel<u8>, first: std.sync.Channel<bool>, second: std.sync.Channel<bool>, listener: std.os.Fd, port: u16, local: vasweft_service.reference.Identity) -> bool needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, vasweft.Error, vasweft_rpc.Error, std.tasks.Timeout } {
+    let stopped = std.sync.Channel.new<bool>(1)
+    defer { stopped.close(); std.sync.Channel.release(move stopped) }
     provide { Gated(n, entered, first, second), vasweft_service.Catalog.Disabled } {
         scope {
             let server = fork {
@@ -94,17 +96,19 @@ priv fn run_overlap(n: vasweft_service.Node<vasweft_service.Direct>, entered: st
                 if (move accepted) is .Some(fd) {
                     defer std.sys.Net.close_quiet(move fd)
                     let _result: Option<()> = try vasweft_rpc.serve_connection(fd, vasweft_rpc.Limits { per_connection: 2, idle_ms: 10000, work_ms: 8000 })
+                    let _ = stopped.try_send(true)
                 }
             }
             defer std.tasks.Task.cancel(move server)
             let s = connect(std.sys.SocketAddr.localhost(port), local, "server", 2000, 2)?
-            defer Session.close(move s)
-            scope {
-                let pump = fork { s.run() }
-                defer std.tasks.Task.cancel(move pump)
+            let checked = Session.with_running(move s) { s =>
                 defer { let _ = first.try_send(true); let _ = second.try_send(true) }
-                exercise(s, entered, first, second)?
+                let checked: Option<bool> = try exercise(s, entered, first, second)
+                checked ?? false
             }
+            // The scoped helper must close the socket and release the server
+            // before its owner is cancelled at the end of the enclosing scope.
+            checked && stopped.recv_timeout(2000000000) is .Ok(true)
         }
     }
 }

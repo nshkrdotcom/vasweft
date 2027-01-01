@@ -156,6 +156,19 @@ pub fn Session.run(s: Session) needs { std.sys.Net, std.tasks.Tasks } {
     }
 }
 
+/// Consume a connected session and run its single pump alongside the body.
+/// Join the pump before closing the descriptor. The callback borrows the
+/// session and must finish or transfer its own tickets before returning.
+/// Express a callback failure as a result; it is not a remote rollback.
+pub fn Session.with_running<T: ?Discard>(move s: Session, body: Session -> T from { body }) -> T needs { std.sys.Net, std.tasks.Tasks } {
+    defer Session.close(move s)
+    scope {
+        let pump = fork { s.run() }
+        defer std.tasks.Task.cancel(move pump)
+        body(s)
+    }
+}
+
 /// A single independently admitted operation, with a privately owned reply.
 /// Abandoning a ticket is not remote cancellation or evidence of non-execution.
 /// Its correlation slot remains reserved until the reply arrives or the
@@ -255,10 +268,7 @@ pub fn invoke_named(peer: Peer, local: vasweft_service.reference.Identity, servi
     if !valid_budget(budget_ms) || !vasweft_service.reference.valid_name(service) || payload.len() > vasweft_service.MAX_PAYLOAD { return vasweft_service.rejected(.Invalid) }
     let connected: Option<Session> = try connect(peer.address, local, peer.name, budget_ms)
     let .Some(session) = move connected else { return vasweft_service.rejected(.Unavailable) }
-    defer Session.close(move session)
-    scope {
-        let pump = fork { session.run() }
-        defer std.tasks.Task.cancel(move pump)
+    Session.with_running(move session) { session =>
         let submitted: Option<Ticket> = try session.submit(resolve(session, service))
         let .Some(ticket) = move submitted else { return vasweft_service.rejected(.Unavailable) }
         let response = ticket.wait(budget_ms.to_u64() * 1000000)
@@ -291,10 +301,7 @@ pub fn invoke_exact(peer: Peer, local: vasweft_service.reference.Identity, endpo
     if peer.name != endpoint.node.name || !valid_budget(budget_ms) || payload.len() > vasweft_service.MAX_PAYLOAD { return vasweft_service.rejected(.Invalid) }
     let connected: Option<Session> = try connect(peer.address, local, peer.name, budget_ms)
     let .Some(session) = move connected else { return vasweft_service.rejected(.Unavailable) }
-    defer Session.close(move session)
-    scope {
-        let pump = fork { session.run() }
-        defer std.tasks.Task.cancel(move pump)
+    Session.with_running(move session) { session =>
         let bytes = std.bytes.Bytes.new()
         bytes.push_bytes(payload)
         session.invoke(endpoint, move bytes, budget_ms)
