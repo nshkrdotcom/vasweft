@@ -62,4 +62,4 @@ Expected: `ok bytes=3 sum=294 zeros=0`. `direct` performs a consuming named exch
 Built with [Blood](https://blood-lang.org). An unofficial community experiment,
 not affiliated with or endorsed by Anomaly. [Project artwork](assets/README.md).
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+Licensed under [MIT](LICENSE).
