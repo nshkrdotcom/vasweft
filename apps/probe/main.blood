@@ -4,12 +4,13 @@ priv struct Request {
     alive: str,
     target: str,
     destination: str,
-    text: str
+    text: str,
+    count: u64
 }
 
-/// Register a short-lived hidden node, discover a peer, and initiate one
-/// authenticated request. The local listener exists for EPMD registration only;
-/// this client never accepts incoming connections.
+/// Register a short-lived hidden node, discover a peer, and initiate a
+/// bounded sequence of requests on one authenticated connection. The local
+/// listener exists for EPMD registration only; no incoming connections.
 priv fn run(req: Request, cookie: std.Redacted<str>, port: u16) needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.os.Errno, shunt.Error, vasweft.Error } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
@@ -26,14 +27,18 @@ priv fn run(req: Request, cookie: std.Redacted<str>, port: u16) needs { std.sys.
     let remote = shunt.initiate(fd, local, "${req.target}@127.0.0.1", cookie)?
     std.sys.Stdio.write_out("peer authenticated: ${remote.name}\n")?
     let bytes: [u8] = req.text
-    shunt.probe.exchange(fd, local, req.destination, bytes)?
-    std.sys.Stdio.write_out("echo: ${req.text}\n")?
+    // One outstanding request, distinct PID per request, same payload by
+    // design: replay of the previous payload cannot satisfy the new request.
+    for i in 0..req.count {
+        shunt.probe.exchange(fd, local, req.destination, bytes, (i + 1).to_u32())?
+        std.sys.Stdio.write_out("echo: ${req.text}\n")?
+    }
 }
 
 pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, std.os.Errno, shunt.Error, vasweft.Error, std.tasks.Timeout } {
     let args = std.os.args()
     if args.len() != 3 && args.len() != 4 {
-        std.sys.Stdio.write_out("usage: probe ALIVE TARGET_ALIVE REGISTERED_NAME [TEXT] (loopback; SHUNT_COOKIE required)\n")?
+        std.sys.Stdio.write_out("usage: probe ALIVE TARGET_ALIVE REGISTERED_NAME [TEXT] (loopback; SHUNT_COOKIE required; optional SHUNT_PROBE_COUNT=1..32)\n")?
         return 2
     }
     let alive = args[0]
@@ -45,10 +50,11 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.St
     let cookie = std.Redacted.new(move secret)
     let port = std.num.parse_u64(std.sys.Env.var("ERL_EPMD_PORT") ?? "4369")?
     let budget = std.num.parse_u64(std.sys.Env.var("SHUNT_PROBE_MS") ?? "5000")?
-    if port == 0 || port > 65535 || budget < 50 || budget > 600000 { return 2 }
+    let count = std.num.parse_u64(std.sys.Env.var("SHUNT_PROBE_COUNT") ?? "1")?
+    if port == 0 || port > 65535 || budget < 50 || budget > 600000 || count == 0 || count > shunt.probe.MAX_REQUESTS { return 2 }
     provide { std.tasks.PoolTasks } {
         with_timeout(std.time.millis(budget.to_i64())) {
-            run(Request { alive: alive.clone(), target: target.clone(), destination: dest.clone(), text: text.clone() }, cookie, port.to_u16())?
+            run(Request { alive: alive.clone(), target: target.clone(), destination: dest.clone(), text: text.clone(), count: count }, cookie, port.to_u16())?
         }
     }
     0

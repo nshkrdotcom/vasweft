@@ -1,23 +1,28 @@
 namespace shunt.probe
 
-/// One-shot echo protocol: a single synthetic local PID, no mailbox/runtime.
-/// A reply is accepted only for this PID and the expected payload.
-pub fn request(local: shunt.Identity, dest: str, text: [u8]) -> std.bytes.Bytes fails { shunt.Error, vasweft.Error } {
+/// Maximum exchanges in the bounded demo connection.
+pub const MAX_REQUESTS: u64 = 32
+
+/// Bounded sequential echo protocol; no mailbox/runtime. The connection owner
+/// must allocate a fresh synthetic PID id for every exchange, never reuse it
+/// on that connection, and stop after any exchange failure. Serial stays zero.
+/// A reply is accepted only for that PID and the expected payload.
+pub fn request(local: shunt.Identity, dest: str, text: [u8], id: u32) -> std.bytes.Bytes fails { shunt.Error, vasweft.Error } {
     if text.len() > vasweft.MAX_FRAME - 2048 { fail vasweft.Error.Oversize }
-    if dest.len() == 0 { fail shunt.Error.Malformed }
+    if dest.len() == 0 || id == 0 || id.to_u64() > MAX_REQUESTS { fail shunt.Error.Malformed }
     let out = std.bytes.Bytes.new()
     out.push_byte(112)
     out.push_byte(131)
     shunt.etf.push_small_tuple(mut out, 4)
     shunt.etf.push_small_int(mut out, 6)
-    shunt.etf.push_pid(mut out, local, 1, 0)?
+    shunt.etf.push_pid(mut out, local, id, 0)?
     shunt.etf.push_atom(mut out, "")?
     shunt.etf.push_atom(mut out, dest)?
     out.push_byte(131)
     shunt.etf.push_small_tuple(mut out, 4)
     shunt.etf.push_atom(mut out, "shunt")?
     shunt.etf.push_atom(mut out, "echo")?
-    shunt.etf.push_pid(mut out, local, 1, 0)?
+    shunt.etf.push_pid(mut out, local, id, 0)?
     out.push_byte(109)
     out.push_u32_be(text.len().to_u32())
     out.push_bytes(text)
@@ -26,7 +31,7 @@ pub fn request(local: shunt.Identity, dest: str, text: [u8]) -> std.bytes.Bytes 
 
 /// Unrelated control traffic is ignored; a SEND to our PID must be the reply.
 /// Cookie field and atom tags may differ from our encoder's representation.
-pub fn check_reply(packet: [u8], local: shunt.Identity, text: [u8]) -> bool fails { shunt.Error, vasweft.Error } {
+pub fn check_reply(packet: [u8], local: shunt.Identity, text: [u8], id: u32) -> bool fails { shunt.Error, vasweft.Error } {
     let c = vasweft.Cursor {}
     if c.byte(packet)? != 112 || c.byte(packet)? != 131 { fail shunt.Error.Unsupported }
     let n = shunt.etf.tuple_arity(mut c, packet)?
@@ -35,7 +40,7 @@ pub fn check_reply(packet: [u8], local: shunt.Identity, text: [u8]) -> bool fail
     if n != 3 { fail shunt.Error.Malformed }
     let _ = shunt.etf.atom(mut c, packet)?
     let target = shunt.etf.pid(mut c, packet)?
-    if !shunt.etf.matches_pid(target, local, 1, 0)? { return false }
+    if !shunt.etf.matches_pid(target, local, id, 0)? { return false }
     if c.byte(packet)? != 131 || shunt.etf.tuple_arity(mut c, packet)? != 3 { fail shunt.Error.Malformed }
     if shunt.etf.atom(mut c, packet)? != std.bytes.of_str("shunt").view_of() { fail shunt.Error.Malformed }
     if shunt.etf.atom(mut c, packet)? != std.bytes.of_str("echo_reply").view_of() { fail shunt.Error.Malformed }
@@ -45,14 +50,57 @@ pub fn check_reply(packet: [u8], local: shunt.Identity, text: [u8]) -> bool fail
     true
 }
 
-/// Caller supplies the total exchange deadline, including irrelevant messages.
-pub fn exchange(fd: std.os.Fd, local: shunt.Identity, dest: str, text: [u8]) needs { std.sys.Net } fails { shunt.Error, vasweft.Error, std.sys.IoError } {
-    let body = request(local, dest, text)?
+/// Caller supplies a deadline covering the whole exchange, including irrelevant
+/// messages. Never retry an exchange or reuse its id on this socket after error.
+/// The demo app also bounds the entire connection lifetime with one deadline.
+pub fn exchange(fd: std.os.Fd, local: shunt.Identity, dest: str, text: [u8], id: u32) needs { std.sys.Net } fails { shunt.Error, vasweft.Error, std.sys.IoError } {
+    let body = request(local, dest, text, id)?
     vasweft.send_frame(fd, .Long, body.view_of())?
     while true {
         let packet = vasweft.recv_frame(fd, .Long)?
         if packet.len() == 0 {
             vasweft.send_frame(fd, .Long, [])?
-        } else if check_reply(packet.view_of(), local, text)? { return }
+        } else if check_reply(packet.view_of(), local, text, id)? { return }
     }
+}
+
+priv fn reply_fixture(local: shunt.Identity, id: u32) -> std.bytes.Bytes fails { shunt.Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(112)
+    out.push_byte(131)
+    shunt.etf.push_small_tuple(mut out, 3)
+    shunt.etf.push_small_int(mut out, 2)
+    shunt.etf.push_atom(mut out, "")?
+    shunt.etf.push_pid(mut out, local, id, 0)?
+    out.push_byte(131)
+    shunt.etf.push_small_tuple(mut out, 3)
+    shunt.etf.push_atom(mut out, "shunt")?
+    shunt.etf.push_atom(mut out, "echo_reply")?
+    out.push_byte(109)
+    out.push_u32_be(1)
+    out.push_byte(42)
+    out
+}
+
+test "same payload with different synthetic PIDs cannot satisfy the next exchange" {
+    let local = shunt.Identity { name: "native@127.0.0.1", creation: 7 }
+    let first = reply_fixture(local, 1)?
+    let second = reply_fixture(local, 2)?
+    assert check_reply(first.view_of(), local, [42u8], 1)?
+    assert !check_reply(first.view_of(), local, [42u8], 2)?
+    assert !check_reply(second.view_of(), local, [42u8], 1)?
+    assert check_reply(second.view_of(), local, [42u8], 2)?
+    let wrong: Option<bool> = try check_reply(second.view_of(), local, [43u8], 2)
+    assert wrong.is_none()
+}
+
+test "request ids are bounded and nonzero" {
+    let local = shunt.Identity { name: "native@127.0.0.1", creation: 7 }
+    let first = request(local, "echo", [42u8], 1)?
+    let second = request(local, "echo", [42u8], 2)?
+    assert first.view_of() != second.view_of()
+    let zero: Option<std.bytes.Bytes> = try request(local, "echo", [42u8], 0)
+    let too_many: Option<std.bytes.Bytes> = try request(local, "echo", [42u8], 33)
+    assert zero.is_none()
+    assert too_many.is_none()
 }

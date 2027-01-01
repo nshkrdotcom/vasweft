@@ -102,23 +102,28 @@ def main():
                 raise RuntimeError("OTP probe exited unsuccessfully")
         print("PASS: two concurrent stock OTP peers, hidden-node ping, echo, and nodedown")
         # Reverse direction: stock OTP is now the acceptor and service endpoint.
-        target_alive = "vasweft_service_" + secrets.token_hex(4)
-        native_alive = "vasweft_native_" + secrets.token_hex(4)
-        text = "outbound-vasweft-λ"
-        outbound_env = {**env, "SHUNT_OUTBOUND_NODE": f"{native_alive}@{host}",
-                        "SHUNT_OUTBOUND_TEXT": text, "SHUNT_PROBE_MS": "10000"}
-        service, service_lines = start(["elixir", "--name", f"{target_alive}@{host}",
-            "--cookie", cookie, str(ROOT / "tests/live_outbound.exs")], outbound_env, "otp-service", procs)
-        expect(service_lines, "VASWEFT_OUTBOUND_READY", 25)
-        client, client_lines = start([str(BIN / "probe"), native_alive, target_alive,
-            "vasweft_probe", text], outbound_env, "blood-client", procs)
-        expect(client_lines, f"echo: {text}", 15)
-        if client.wait(timeout=5) != 0:
-            raise RuntimeError("outbound Blood client failed")
-        expect(service_lines, "OTP outbound nodedown OK", 15)
-        if service.wait(timeout=5) != 0:
-            raise RuntimeError("OTP outbound service failed")
-        print("PASS: Blood-initiated EPMD lookup, hidden connection, registered echo, and nodedown")
+        # Preserve one-shot coverage as well as the new persistent batch path.
+        for count in (1, 3):
+            target_alive = "vasweft_service_" + secrets.token_hex(4)
+            native_alive = "vasweft_native_" + secrets.token_hex(4)
+            text = "outbound-vasweft-λ"
+            outbound_env = {**env, "SHUNT_OUTBOUND_NODE": f"{native_alive}@{host}",
+                            "SHUNT_OUTBOUND_TEXT": text, "SHUNT_PROBE_MS": "10000",
+                            "SHUNT_PROBE_COUNT": str(count)}
+            service, service_lines = start(["elixir", "--name", f"{target_alive}@{host}",
+                "--cookie", cookie, str(ROOT / "tests/live_outbound.exs")], outbound_env, "otp-service", procs)
+            expect(service_lines, "VASWEFT_OUTBOUND_READY", 25)
+            client, client_lines = start([str(BIN / "probe"), native_alive, target_alive,
+                "vasweft_probe", text], outbound_env, "blood-client", procs)
+            for _ in range(count):
+                expect(client_lines, f"echo: {text}", 15)
+            if client.wait(timeout=5) != 0:
+                raise RuntimeError("outbound Blood client failed")
+            expect(service_lines, f"OTP outbound {count} distinct PID(s) OK", 15)
+            expect(service_lines, "OTP outbound nodedown OK", 15)
+            if service.wait(timeout=5) != 0:
+                raise RuntimeError("OTP outbound service failed")
+            print(f"PASS: Blood-initiated EPMD lookup, hidden connection, {count} correlated echo(es), and nodedown")
         return 0
     finally:
         for proc in reversed(procs):

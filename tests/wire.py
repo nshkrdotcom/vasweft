@@ -57,8 +57,8 @@ def atom(s):
 def small(n): return b"a" + bytes([n])
 def binary(data): return b"m" + u32(len(data)) + data
 def tup(*items): return b"h" + bytes([len(items)]) + b"".join(items)
-def pid(n=42, node=REMOTE, creation=REMOTE_CREATION):
-    return b"X" + atom(node) + u32(n) + u32(0) + u32(creation)
+def pid(n=42, node=REMOTE, creation=REMOTE_CREATION, serial=0):
+    return b"X" + atom(node) + u32(n) + u32(serial) + u32(creation)
 
 
 def reg(name, payload, sender=None):
@@ -331,9 +331,15 @@ class Wire(unittest.TestCase):
         with self.handshake(): pass
 
     def test_blood_probe_to_blood_echo(self):
+        self.blood_probe_to_echo(1)
+
+    def test_blood_probe_batch_to_blood_echo(self):
+        self.blood_probe_to_echo(32)
+
+    def blood_probe_to_echo(self, count):
         env = {**os.environ, "SHUNT_COOKIE": self.cookie,
                "ERL_EPMD_PORT": str(self.epmd.getsockname()[1]),
-               "SHUNT_PROBE_MS": "3000"}
+               "SHUNT_PROBE_MS": "5000", "SHUNT_PROBE_COUNT": str(count)}
         client = subprocess.Popen([str(BIN / "probe"), "native_probe", "shunt_echo", "echo", "two-blood-nodes"],
                                   env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.addCleanup(stop, client)
@@ -349,7 +355,8 @@ class Wire(unittest.TestCase):
                 lookup.sendall(b"w\x00" + u16(self.port) + b"H\x00\x00\x06\x00\x06" + u16(10) + b"shunt_echo" + u16(0))
             out, err = client.communicate(timeout=5)
             self.assertEqual(client.returncode, 0, err)
-            self.assertIn(b"echo: two-blood-nodes", out)
+            self.assertEqual(out.splitlines().count(b"echo: two-blood-nodes"), count)
+            self.assertEqual(out.count(b"peer authenticated:"), 1)
             self.assertEqual(registered.recv(1), b"")
 
     def test_epmd_socket_closed_on_termination(self):
@@ -379,10 +386,10 @@ class Outbound(unittest.TestCase):
         self.epmd = self.listener()
         self.dist = self.listener()
 
-    def start_probe(self, budget=2500):
+    def start_probe(self, budget=2500, count=1):
         env = {**os.environ, "SHUNT_COOKIE": self.cookie,
                "ERL_EPMD_PORT": str(self.epmd.getsockname()[1]),
-               "SHUNT_PROBE_MS": str(budget)}
+               "SHUNT_PROBE_MS": str(budget), "SHUNT_PROBE_COUNT": str(count)}
         self.proc = subprocess.Popen([str(BIN / "probe"), "native_probe",
                                       "otp_peer", "echo", self.TEXT],
                                      env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -437,20 +444,115 @@ class Outbound(unittest.TestCase):
         ack = b"a" + cookie_digest("wrong" if bad_ack else self.cookie, their_challenge)
         sock.sendall(frame(ack, 2))
 
-    def request(self, sock):
-        sender = pid(1, self.LOCAL, CREATION)
+    def request(self, sock, request_id=1):
+        sender = pid(request_id, self.LOCAL, CREATION)
         self.assertEqual(recv_frame(sock, 4), reg("echo", tup(atom("shunt"), atom("echo"), sender, binary(self.TEXT.encode())), sender))
         return sender
 
-    def finish(self, success):
-        out, err = self.proc.communicate(timeout=6)
+    def finish(self, success, completed=None, timeout=6):
+        out, err = self.proc.communicate(timeout=timeout)
         if success:
             self.assertEqual(self.proc.returncode, 0, err)
-            self.assertIn(f"echo: {self.TEXT}".encode(), out)
         else:
             self.assertNotEqual(self.proc.returncode, 0, (out, err))
-            self.assertNotIn(b"echo:", out)
+        if completed is None:
+            completed = 1 if success else 0
+        self.assertEqual(out.splitlines().count(f"echo: {self.TEXT}".encode()), completed, out)
+        if completed:
+            self.assertEqual(out.count(b"peer authenticated:"), 1, out)
         self.assertEqual(self.registration.recv(1), b"")
+
+    def echo_reply(self, sender, text=None):
+        payload = self.TEXT.encode() if text is None else text
+        return frame(response(tup(atom("shunt"), atom("echo_reply"), binary(payload)), sender), 4)
+
+    def tick_barrier(self, sock, *irrelevant):
+        # TCP ordering: a premature next request (or close) instead of the
+        # tick response proves the current exchange accepted unrelated data.
+        sock.sendall(b"".join(irrelevant) + frame(b"", 4))
+        self.assertEqual(recv_frame(sock, 4), b"")
+
+    def test_batch_distinct_pids_ignore_duplicate_and_wrong_replies(self):
+        sock = self.accept_name(self.start_probe(count=3))
+        self.handshake(sock)
+        first = self.request(sock, 1)
+        self.tick_barrier(sock, self.echo_reply(pid(2, self.LOCAL, CREATION)))
+        sock.sendall(self.echo_reply(first))
+        second = self.request(sock, 2)
+        self.tick_barrier(sock, self.echo_reply(first), self.echo_reply(first),
+                          self.echo_reply(pid(2, self.LOCAL, CREATION - 1)),
+                          self.echo_reply(pid(2, self.LOCAL, CREATION, serial=1)),
+                          self.echo_reply(pid(2, b"other@127.0.0.1", CREATION)))
+        sock.sendall(self.echo_reply(second))
+        third = self.request(sock, 3)
+        self.tick_barrier(sock, self.echo_reply(second))
+        sock.sendall(self.echo_reply(third))
+        self.finish(True, completed=3)
+        self.assertEqual(sock.recv(1), b"")
+
+    def test_batch_matching_bad_reply_stops_before_third_request(self):
+        sock = self.accept_name(self.start_probe(count=3))
+        self.handshake(sock)
+        sock.sendall(self.echo_reply(self.request(sock, 1)))
+        second = self.request(sock, 2)
+        sock.sendall(self.echo_reply(second, b"wrong"))
+        self.finish(False, completed=1)
+        self.assertEqual(sock.recv(1), b"")
+
+    def test_batch_all_32_ids_on_one_socket(self):
+        sock = self.accept_name(self.start_probe(budget=5000, count=32))
+        self.handshake(sock)
+        for request_id in range(1, 33):
+            sender = self.request(sock, request_id)
+            sock.sendall(self.echo_reply(sender))
+        self.finish(True, completed=32)
+        self.assertEqual(sock.recv(1), b"")
+
+    def test_batch_matching_trailing_term_rejected(self):
+        sock = self.accept_name(self.start_probe(count=2))
+        self.handshake(sock)
+        sock.sendall(self.echo_reply(self.request(sock, 1)))
+        sender = self.request(sock, 2)
+        payload = tup(atom("shunt"), atom("echo_reply"), binary(self.TEXT.encode()))
+        sock.sendall(frame(response(payload + b"j", sender), 4))
+        self.finish(False, completed=1)
+        self.assertEqual(sock.recv(1), b"")
+
+    def test_batch_eof_stops_and_unregisters(self):
+        sock = self.accept_name(self.start_probe(count=3))
+        self.handshake(sock)
+        sock.sendall(self.echo_reply(self.request(sock, 1)))
+        self.request(sock, 2)
+        sock.close()
+        self.finish(False, completed=1)
+
+    def test_batch_total_deadline_not_reset_after_first_reply(self):
+        sock = self.accept_name(self.start_probe(budget=6000, count=2))
+        self.handshake(sock)
+        first = self.request(sock, 1)
+        # Spend more than half the overall budget on the first exchange.
+        # A fresh 6 s budget on request 2 would fail the 4.8 s wait below.
+        time.sleep(3.6)
+        sock.sendall(self.echo_reply(first))
+        self.request(sock, 2)
+        self.tick_barrier(sock, self.echo_reply(first))
+        self.finish(False, completed=1, timeout=4.8)
+        self.assertEqual(sock.recv(1), b"")
+
+    def test_batch_count_bounds_before_network(self):
+        for count in ("0", "33", "not-a-number"):
+            with self.subTest(count=count):
+                env = {**os.environ, "SHUNT_COOKIE": self.cookie,
+                       "ERL_EPMD_PORT": str(self.epmd.getsockname()[1]),
+                       "SHUNT_PROBE_COUNT": count, "SHUNT_PROBE_MS": "2500"}
+                proc = subprocess.run([str(BIN / "probe"), "native_probe",
+                                       "otp_peer", "echo", self.TEXT],
+                                      env=env, capture_output=True, timeout=3)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertNotIn(b"peer authenticated:", proc.stdout)
+                # Invalid input must not even connect to EPMD.
+                import select
+                self.assertFalse(select.select([self.epmd], [], [], 0)[0])
 
     def test_initiator_authenticates_and_exchanges(self):
         sock = self.accept_name(self.start_probe())

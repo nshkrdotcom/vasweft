@@ -42,7 +42,7 @@ pub layer Demo: shunt.dist.RegisteredHandler {
     }
 }
 
-test "probe exchange over simulated TCP preserves payload" {
+test "sequential probe exchanges over simulated TCP preserve payload and correlate PIDs" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, Demo } {
         std.sim.Env.seed(79)
         let local = shunt.Identity { name: "probe@127.0.0.1", creation: 42 }
@@ -50,14 +50,25 @@ test "probe exchange over simulated TCP preserves payload" {
         let (a, b) = std.sim.SimNet.pair()?
         defer std.sys.Net.close_quiet(move a)
         defer std.sys.Net.close_quiet(move b)
-        let req = shunt.probe.request(local, "echo", text)?
+        let req = shunt.probe.request(local, "echo", text, 1)?
         vasweft.send_frame(a, .Long, req.view_of())?
         let received = vasweft.recv_frame(b, .Long)?
         let .Some(reply) = shunt.dist.reply(received.view_of(), local)? else { assert false; return }
         vasweft.send_frame(b, .Long, reply.view_of())?
         let response = vasweft.recv_frame(a, .Long)?
-        assert shunt.probe.check_reply(response.view_of(), local, text)?
+        assert shunt.probe.check_reply(response.view_of(), local, text, 1)?
         let wrong = shunt.Identity { name: "probe@127.0.0.1", creation: 43 }
-        assert !shunt.probe.check_reply(response.view_of(), wrong, text)?
+        assert !shunt.probe.check_reply(response.view_of(), wrong, text, 1)?
+        let req2 = shunt.probe.request(local, "echo", text, 2)?
+        vasweft.send_frame(a, .Long, req2.view_of())?
+        let received2 = vasweft.recv_frame(b, .Long)?
+        let .Some(reply2) = shunt.dist.reply(received2.view_of(), local)? else { assert false; return }
+        // Queued stale reply and current reply on the same simulated socket.
+        vasweft.send_frame(b, .Long, reply.view_of())?
+        vasweft.send_frame(b, .Long, reply2.view_of())?
+        let stale = vasweft.recv_frame(a, .Long)?
+        assert !shunt.probe.check_reply(stale.view_of(), local, text, 2)?
+        let response2 = vasweft.recv_frame(a, .Long)?
+        assert shunt.probe.check_reply(response2.view_of(), local, text, 2)?
     }
 }
