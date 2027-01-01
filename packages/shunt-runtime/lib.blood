@@ -32,7 +32,7 @@ priv fn outcome_atom(outcome: vasweft_service.Outcome) -> str {
 pub layer Projection(work_ms: i64): shunt.dist.RegisteredHandler needs { vasweft_service.Remote, std.tasks.Tasks } {
     fn accepts(destination: [u8]) -> bool { destination == std.bytes.of_str("vasweft").view_of() }
     fn respond(_destination: [u8], sender: [u8], payload: [u8]) -> Option<std.bytes.Bytes> fails { shunt.Error, vasweft.Error } {
-        let c = vasweft.Cursor {}
+        let c = shunt.etf.Cursor {}
         let arity = shunt.etf.tuple_arity(mut c, payload)?
         if arity != 5 && arity != 6 { fail shunt.Error.Malformed }
         if shunt.etf.atom(mut c, payload)? != std.bytes.of_str("vasweft").view_of() { fail shunt.Error.Malformed }

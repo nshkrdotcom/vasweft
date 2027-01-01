@@ -16,7 +16,7 @@ pub shareable service RegisteredHandler {
 priv fn send_reply(sender: [u8], payload: [u8]) -> std.bytes.Bytes fails { shunt.Error, vasweft.Error } {
     // Fixed overhead: pass-through/version, tuple, opcode, empty atom, version.
     if sender.len() > vasweft.MAX_FRAME - 9 || payload.len() > vasweft.MAX_FRAME - 9 - sender.len() { fail vasweft.Error.Oversize }
-    let c = vasweft.Cursor {}
+    let c = shunt.etf.Cursor {}
     let _ = shunt.etf.term(mut c, payload)?
     if c.pos != payload.len() { fail shunt.Error.Malformed }
     let out = std.bytes.Bytes.new()
@@ -44,7 +44,7 @@ pub fn registered_request(local: shunt.Identity, destination: str, id: u32, payl
     shunt.etf.push_atom(mut out, destination)?
     out.push_byte(131)
     if payload.len() > vasweft.MAX_FRAME - out.len() { fail vasweft.Error.Oversize }
-    let c = vasweft.Cursor {}
+    let c = shunt.etf.Cursor {}
     let _ = shunt.etf.term(mut c, payload)?
     if c.pos != payload.len() { fail shunt.Error.Malformed }
     out.push_bytes(payload)
@@ -58,7 +58,7 @@ pub fn registered_request(local: shunt.Identity, destination: str, id: u32, payl
 pub fn correlated_reply(packet: [u8], local: shunt.Identity, id: u32) -> Option<std.bytes.Bytes> fails { shunt.Error, vasweft.Error } {
     if packet.len() > vasweft.MAX_FRAME { fail vasweft.Error.Oversize }
     if id == 0 { fail shunt.Error.Malformed }
-    let c = vasweft.Cursor {}
+    let c = shunt.etf.Cursor {}
     if c.byte(packet)? != 112 || c.byte(packet)? != 131 { fail shunt.Error.Unsupported }
     let n = shunt.etf.tuple_arity(mut c, packet)?
     if n == 0 { fail shunt.Error.Malformed }
@@ -99,7 +99,7 @@ pub fn await_reply(fd: std.os.Fd, local: shunt.Identity, id: u32) -> std.bytes.B
 pub fn reply(packet: [u8], peer: shunt.Identity) -> Option<std.bytes.Bytes> needs { RegisteredHandler } fails { shunt.Error, vasweft.Error } {
     if packet.len() > vasweft.MAX_FRAME { fail vasweft.Error.Oversize }
     if packet.len() == 0 { return .Some(std.bytes.Bytes.new()) }
-    let c = vasweft.Cursor {}
+    let c = shunt.etf.Cursor {}
     if c.byte(packet)? != 112 || c.byte(packet)? != 131 { fail shunt.Error.Unsupported }
     let arity = shunt.etf.tuple_arity(mut c, packet)?
     if arity == 0 { fail shunt.Error.Malformed }

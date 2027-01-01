@@ -27,11 +27,11 @@ priv fn check_flags(flags: u64) fails { Error } {
     if flags & 0x200000000 != 0 { fail .Unsupported }
 }
 
-priv fn read_identity(mut c: vasweft.Cursor, packet: [u8]) -> Identity fails { Error, vasweft.Error, std.Malformed } {
-    let creation = c.u32be(packet)?
-    let n = c.u16be(packet)?.to_u64()
+priv fn read_identity(mut c: std.bytes.Reader) -> Identity fails { Error, vasweft.Error, std.Malformed } {
+    let creation = (c.u32_be() ?? { fail vasweft.Error.Truncated })
+    let n = (c.u16_be() ?? { fail vasweft.Error.Truncated }).to_u64()
     if n == 0 || n > 255 { fail .Malformed }
-    let name = std.text.from_utf8_slice(c.take(packet, n)?)?
+    let name = std.text.from_utf8_slice((c.take(n) ?? { fail vasweft.Error.Truncated }))?
     // OTP v6 permits trailing name extension bytes; ignore them.
     let parts = name.split("@")
     if parts.len() != 2 || parts[0].len() == 0 || parts[1].len() == 0 { fail .Malformed }
@@ -39,10 +39,10 @@ priv fn read_identity(mut c: vasweft.Cursor, packet: [u8]) -> Identity fails { E
 }
 
 pub fn check_name(packet: [u8]) -> Identity fails { Error, vasweft.Error, std.Malformed } {
-    let c = vasweft.Cursor {}
-    if c.byte(packet)? != 78 { fail .Unsupported }
-    check_flags(c.u64be(packet)?)?
-    read_identity(mut c, packet)?
+    let c = std.bytes.Reader.new(packet)
+    if (c.u8() ?? { fail vasweft.Error.Truncated }) != 78 { fail .Unsupported }
+    check_flags((c.u64_be() ?? { fail vasweft.Error.Truncated }))?
+    read_identity(mut c)?
 }
 
 pub fn name_packet(local: Identity) -> std.bytes.Bytes fails { Error } {
@@ -62,11 +62,11 @@ pub struct Challenge {
 }
 
 pub fn check_challenge(packet: [u8], expected: str) -> Challenge fails { Error, vasweft.Error, std.Malformed } {
-    let c = vasweft.Cursor {}
-    if c.byte(packet)? != 78 { fail .Unsupported }
-    check_flags(c.u64be(packet)?)?
-    let value = c.u32be(packet)?
-    let peer = read_identity(mut c, packet)?
+    let c = std.bytes.Reader.new(packet)
+    if (c.u8() ?? { fail vasweft.Error.Truncated }) != 78 { fail .Unsupported }
+    check_flags((c.u64_be() ?? { fail vasweft.Error.Truncated }))?
+    let value = (c.u32_be() ?? { fail vasweft.Error.Truncated })
+    let peer = read_identity(mut c)?
     if peer.name != expected { fail .Rejected }
     Challenge { peer, value }
 }

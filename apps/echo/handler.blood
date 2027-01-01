@@ -9,7 +9,7 @@ pub layer Demo: shunt.dist.RegisteredHandler {
     fn respond(destination: [u8], sender: [u8], payload: [u8]) -> Option<std.bytes.Bytes> fails { shunt.Error, vasweft.Error } {
         if destination == std.bytes.of_str("vasweft_info").view_of() {
             // This protocol deliberately has no shunt tuple or embedded PID.
-            let c = vasweft.Cursor {}
+            let c = shunt.etf.Cursor {}
             if shunt.etf.atom(mut c, payload)? != std.bytes.of_str("describe").view_of() || c.pos != payload.len() { fail shunt.Error.Malformed }
             let out = std.bytes.Bytes.new()
             shunt.etf.push_small_tuple(mut out, 3)
@@ -18,7 +18,7 @@ pub layer Demo: shunt.dist.RegisteredHandler {
             shunt.etf.push_small_int(mut out, 1)
             return .Some(out)
         }
-        let c = vasweft.Cursor {}
+        let c = shunt.etf.Cursor {}
         let n = shunt.etf.tuple_arity(mut c, payload)?
         if n != 3 && n != 4 { fail shunt.Error.Malformed }
         if shunt.etf.atom(mut c, payload)? != std.bytes.of_str("shunt").view_of() { fail shunt.Error.Malformed }

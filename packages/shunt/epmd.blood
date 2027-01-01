@@ -18,13 +18,13 @@ pub fn lookup(fd: std.os.Fd, alive: str) -> u16 needs { std.sys.Net } fails { sh
     if status.view_of()[0] != 119 { fail shunt.Error.Malformed }
     if status.view_of()[1] != 0 { fail shunt.Error.Rejected }
     let header = vasweft.read_exact(fd, 10)?
-    let c = vasweft.Cursor {}
-    let port = c.u16be(header.view_of())?
-    let kind = c.byte(header.view_of())?
-    let protocol = c.byte(header.view_of())?
-    let high = c.u16be(header.view_of())?
-    let low = c.u16be(header.view_of())?
-    let n = c.u16be(header.view_of())?.to_u64()
+    let c = std.bytes.Reader.new(header.view_of())
+    let port = (c.u16_be() ?? { fail vasweft.Error.Truncated })
+    let kind = (c.u8() ?? { fail vasweft.Error.Truncated })
+    let protocol = (c.u8() ?? { fail vasweft.Error.Truncated })
+    let high = (c.u16_be() ?? { fail vasweft.Error.Truncated })
+    let low = (c.u16_be() ?? { fail vasweft.Error.Truncated })
+    let n = (c.u16_be() ?? { fail vasweft.Error.Truncated }).to_u64()
     if port == 0 || (kind != 72 && kind != 77) || protocol != 0 || low > 6 || high < 6 { fail shunt.Error.Unsupported }
     if n != alive.len() { fail shunt.Error.Malformed }
     let name = vasweft.read_exact(fd, n)?

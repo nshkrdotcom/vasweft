@@ -30,7 +30,7 @@ pub fn check_reply(packet: [u8], local: shunt.Identity, text: [u8], id: u32) -> 
 }
 
 priv fn check_echo_payload(packet: [u8], text: [u8]) fails { shunt.Error, vasweft.Error } {
-    let c = vasweft.Cursor {}
+    let c = shunt.etf.Cursor {}
     if shunt.etf.tuple_arity(mut c, packet)? != 3 { fail shunt.Error.Malformed }
     if shunt.etf.atom(mut c, packet)? != std.bytes.of_str("shunt").view_of() { fail shunt.Error.Malformed }
     if shunt.etf.atom(mut c, packet)? != std.bytes.of_str("echo_reply").view_of() { fail shunt.Error.Malformed }
@@ -63,7 +63,7 @@ pub fn describe(fd: std.os.Fd, local: shunt.Identity, dest: str, id: u32) needs 
 }
 
 priv fn check_description(packet: [u8]) fails { shunt.Error, vasweft.Error } {
-    let c = vasweft.Cursor {}
+    let c = shunt.etf.Cursor {}
     if shunt.etf.tuple_arity(mut c, packet)? != 3 { fail shunt.Error.Malformed }
     if shunt.etf.atom(mut c, packet)? != std.bytes.of_str("vasweft").view_of() { fail shunt.Error.Malformed }
     if shunt.etf.atom(mut c, packet)? != std.bytes.of_str("native").view_of() { fail shunt.Error.Malformed }

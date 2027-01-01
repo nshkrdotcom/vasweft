@@ -64,7 +64,7 @@ priv fn cancelled_caller(s: Session, ref: vasweft_identity.reference.Endpoint) -
         }
         let batch = Vec.new<Operation>()
         batch.push(one_byte(ref, 7))
-        let raw: Option<BatchResult> = try s.batch(batch, deadline(2000))
+        let raw: Option<Group> = try group(s, batch, deadline(2000))
         std.tasks.scope_cancelled() && request is .RejectedBeforeAdmission { cause: .Cancelled } &&
             named is .RejectedBeforeAdmission { cause: .Cancelled } && rejected && raw.is_none() &&
             s.catalog(deadline(2000)) is .Err(.Cancelled)

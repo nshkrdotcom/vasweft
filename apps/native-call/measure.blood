@@ -1,0 +1,71 @@
+namespace native_call.measure
+
+// Bounded workload, not a scheduler or an acceptance timing threshold.
+priv struct Sample { pub elapsed: u64, pub verified: bool }
+priv fn sample(start: u64, result: vasweft_service.Outcome, expected: std.bytes.Bytes) -> Sample {
+    let elapsed = std.perf.now_ns() - start
+    let verified = match result { .Confirmed { payload } => payload.view_of() == expected.view_of(), _ => false }
+    Sample { elapsed, verified }
+}
+
+pub fn run(args: Vec<str>, health: vasweft_rpc.client.HealthLimits, budget_ms: i64) -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, std.Malformed, vasweft.Error } {
+    let count: Option<u64> = try std.num.parse_u64(args[5])
+    let width: Option<u64> = try std.num.parse_u64(args[6])
+    let size: Option<u64> = try std.num.parse_u64(args[7])
+    let .Some(n) = count else { return 2 }
+    let .Some(w) = width else { return 2 }
+    let .Some(bytes) = size else { return 2 }
+    let kind = args[4]
+    if n == 0 || n > 1024 || w == 0 || w > 8 || w > n || bytes == 0 || bytes > 4096 || (kind != "direct" && kind != "session") || (kind == "direct" && w != 1) { return 2 }
+    let local = vasweft_identity.reference.identity_from_entropy(args[1], std.sys.Random.bytes(16)?.view_of()) ?? { fail vasweft.Error.Invalid }
+    let peer = vasweft_rpc.client.Peer { name: args[2].clone(), address: std.sys.SocketAddr.parse(args[3])? }
+    let payload = std.bytes.Bytes.new()
+    payload.resize(bytes, 42u8)
+    let start_setup = std.perf.now_ns()
+    let until = vasweft_rpc.client.deadline(budget_ms)
+    let setup = match move peer.connect(local, until, vasweft_rpc.message.MAX_IN_FLIGHT, health) { .Ok(c) => move c, .Err(_) => { return 3 } }
+    let .Ok(endpoint) = setup.resolve_endpoint("echo", until) else { return 3 }
+    let resolve_ns = std.perf.now_ns() - start_setup
+    let setup_ns = resolve_ns
+    let wall_ns = 0u64
+    let samples = if kind == "direct" {
+        let started = std.perf.now_ns()
+        let results = std.tasks.for_n_bounded(n, w, |_| {
+            let begin = std.perf.now_ns()
+            let limit = vasweft_rpc.client.deadline(budget_ms)
+            let result = match move peer.connect(local, limit, vasweft_rpc.message.MAX_IN_FLIGHT, health) {
+                .Ok(c) => c.invoke(endpoint, payload.view_of(), limit),
+                .Err(cause) => vasweft_service.rejected(cause)
+            }
+            sample(begin, result, payload)
+        })
+        wall_ns = std.perf.now_ns() - started
+        results
+    } else {
+        let start_session = std.perf.now_ns()
+        let connection = match move peer.connect(local, vasweft_rpc.client.deadline(budget_ms), vasweft_rpc.message.MAX_IN_FLIGHT, health) { .Ok(c) => move c, .Err(_) => { return 3 } }
+        let (results, elapsed, ready_ns) = vasweft_rpc.client.Connection.with_running(move connection) { session =>
+            let started = std.perf.now_ns()
+            let results = std.tasks.for_n_bounded(n, w, |_| {
+                let begin = std.perf.now_ns()
+                let result = session.invoke(endpoint, payload.clone(), vasweft_rpc.client.deadline(budget_ms))
+                sample(begin, result, payload)
+            })
+            (results, std.perf.now_ns() - started, started - start_session)
+        }
+        setup_ns = resolve_ns + ready_ns
+        wall_ns = elapsed
+        results
+    }
+    let latencies = Vec.new<u64>()
+    let verified = 0u64
+    for item in samples { latencies.push(item.elapsed); if item.verified { verified = verified + 1 } }
+    latencies.sort()
+    let p50 = latencies[(n * 50 + 99) / 100 - 1]
+    let p95 = latencies[(n * 95 + 99) / 100 - 1]
+    let max = latencies[n - 1]
+    let carriers = std.tasks.Tasks.carrier_limit()
+    let runnable = std.tasks.Tasks.width()
+    std.sys.Stdio.write_out("mode=$kind count=$n width=$w payload_bytes=$bytes verified=$verified setup_ns=$setup_ns total_ns=$wall_ns p50_ns=$p50 p95_ns=$p95 max_ns=$max carriers=$carriers runnable=$runnable\n")?
+    if verified == n { 0 } else { 1 }
+}

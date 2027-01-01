@@ -1628,6 +1628,29 @@ class RuntimeEnvelope(unittest.TestCase):
                 self.assertEqual(out, {"success": b"ok value\n", "wrong-resolution-id": b"rejected \n"}.get(scenario, b"unknown \n"))
                 self.assertFalse(select.select([listener], [], [], 0)[0], "unexpected replay connection")
 
+    def test_typed_group_correlates_distinct_names_and_arrivals(self):
+        listener = self.oracle_listener()
+        proc = subprocess.Popen([str(BIN / "native-call"), "arrivals", "caller", "oracle-node",
+                                 f"127.0.0.1:{listener.getsockname()[1]}", "echo", "first", "other", "second"],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(stop, proc)
+        with self.oracle_session(listener) as sock:
+            resolves = [recv_frame(sock, 4) for _ in range(2)]
+            self.assertEqual([r[:4] for r in resolves], [b"VW\x02\x03"] * 2)
+            self.assertEqual([r[44:] for r in resolves], [u16(4) + b"echo", u16(5) + b"other"])
+            self.oracle_reply(sock, resolves[1], generation=11)
+            self.oracle_reply(sock, resolves[0], generation=7)
+            calls = [recv_frame(sock, 4) for _ in range(2)]
+            self.assertEqual([r[:4] for r in calls], [b"VW\x02\x04"] * 2)
+            self.assertEqual([r[28:36] + r[44:] for r in calls],
+                             [u64(7) + u16(4) + b"echofirst", u64(11) + u16(5) + b"othersecond"])
+            self.oracle_reply(sock, calls[1], generation=11, payload=b"second")
+            self.oracle_reply(sock, calls[0], generation=7, payload=b"first")
+            assert_socket_closed(self, sock)
+        out, err = proc.communicate(timeout=5)
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertEqual(out, b"1 ok second\n0 ok first\n")
+
     def test_v2_rejects_old_hello_and_invalid_duration(self):
         _, port = self.runtime_host("stateless-service", "version", "127.0.0.1:0")
         with connect(port) as old:
