@@ -3,7 +3,15 @@ namespace runtime_demo
 // A local experiment, not a new wire protocol. Each counter incarnation owns
 // its state. The supervisor owns the bounded mailbox and the name reservation.
 @derive(Copy)
-priv enum Message { Add { amount: u64 }, Crash, Stop }
+priv struct Message { token: Option<u32>, command: Command }
+@derive(Copy)
+priv enum Command { Add { amount: u64 }, Read, Stop, Crash }
+
+priv fn cast(command: Command) -> Message { Message { token: .None, command } }
+@derive(Copy)
+priv struct Reply { generation: u64, token: u32, total: u64 }
+@derive(Copy)
+priv enum CallError { Stale, Full, Closed, TimedOut, Cancelled, WrongReply }
 @derive(Copy, std.Eq)
 priv enum Delivery { Accepted, Stale, Full, Closed }
 @derive(Copy)
@@ -14,14 +22,15 @@ priv enum Error { Unexpected }
 priv linear struct Mailbox {
     priv name: str,
     priv generation: u64,
-    priv channel: std.sync.Channel<Message>
+    priv channel: std.sync.Channel<Message>,
+    priv replies: std.sync.Channel<Reply>
 }
 
 priv fn start(mut registry: vasweft.endpoint.Registry, name: str, capacity: u64) -> Mailbox fails { vasweft.endpoint.Error, Error } {
     // Channel.new(0) is unbounded; this demonstration forbids it.
     if capacity == 0 { fail .Unexpected }
     let generation = registry.claim(name)?
-    Mailbox { name: name.clone(), generation, channel: std.sync.Channel.new<Message>(capacity) }
+    Mailbox { name: name.clone(), generation, channel: std.sync.Channel.new<Message>(capacity), replies: std.sync.Channel.new<Reply>(1) }
 }
 
 priv fn dispatch(registry: vasweft.endpoint.Registry, mailbox: Mailbox, generation: u64, msg: Message) -> Delivery {
@@ -33,25 +42,38 @@ priv fn dispatch(registry: vasweft.endpoint.Registry, mailbox: Mailbox, generati
     }
 }
 
-priv fn counter(channel: std.sync.Channel<Message>) -> Exit {
+// Close both directions on worker exit, including explicit failure. Closing
+// a channel preserves buffered items, so the owning supervisor still retires
+// and discards the failed incarnation after joining it.
+priv fn counter(channel: std.sync.Channel<Message>, replies: std.sync.Channel<Reply>, generation: u64) -> Exit {
+    defer { channel.close(); replies.close() }
     let total = 0u64
     loop {
+        if std.tasks.scope_cancelled() { return .Closed { total } }
         let msg: Option<Message> = try channel.recv()
         let .Some(message) = msg else { return .Closed { total } }
-        match message {
+        if std.tasks.scope_cancelled() { return .Closed { total } }
+        if message.token.is_some() && replies.is_closed() { return .Closed { total } }
+        match message.command {
             .Add { amount } => {
                 if amount > std.u64.MAX - total { return .Failed { total } }
                 total += amount
             },
+            .Read => {},
             .Crash => return .Failed { total },
-            .Stop => return .Stopped { total }
+            .Stop => {}
         }
+        // Never block a worker behind an abandoned or incorrect caller.
+        if message.token is .Some(token) {
+            if replies.try_send(Reply { generation, token, total }).is_err() { return .Failed { total } }
+        }
+        match message.command { .Stop => return .Stopped { total }, _ => {} }
     }
 }
 
-priv fn run_worker(channel: std.sync.Channel<Message>) -> Exit needs { std.tasks.Tasks } {
+priv fn run_worker(channel: std.sync.Channel<Message>, replies: std.sync.Channel<Reply>, generation: u64) -> Exit needs { std.tasks.Tasks } {
     scope {
-        let child = fork { counter(channel) }
+        let child = fork { counter(channel, replies, generation) }
         std.tasks.Task.join_ok(move child)
     }
 }
@@ -60,9 +82,11 @@ priv fn run_worker(channel: std.sync.Channel<Message>) -> Exit needs { std.tasks
 // it into a replacement. This is a deliberately bounded, at-most-one-restart
 // demonstration; failure policy is application-owned, not in the registry.
 priv fn retire(mut registry: vasweft.endpoint.Registry, move mailbox: Mailbox) -> bool {
-    let Mailbox { name, generation, channel } = move mailbox
+    let Mailbox { name, generation, channel, replies } = move mailbox
     channel.close()
     std.sync.Channel.release(move channel)
+    replies.close()
+    std.sync.Channel.release(move replies)
     registry.release(name, generation)
 }
 
@@ -72,11 +96,11 @@ priv fn restart_counter(mut registry: vasweft.endpoint.Registry) -> u64 needs { 
         defer { let _ = retire(mut registry, move first) }
         let generation = first.generation
         // Queue before the worker starts: saturation and FIFO are deterministic.
-        if dispatch(registry, first, generation, .Add { amount: 2 }) != .Accepted { fail .Unexpected }
-        if dispatch(registry, first, generation, .Crash) != .Accepted { fail .Unexpected }
-        if dispatch(registry, first, generation, .Add { amount: 99 }) != .Accepted { fail .Unexpected }
-        if dispatch(registry, first, generation, .Stop) != .Full { fail .Unexpected }
-        let .Failed { total: lost } = run_worker(first.channel) else { fail .Unexpected }
+        if dispatch(registry, first, generation, cast(.Add { amount: 2 })) != .Accepted { fail .Unexpected }
+        if dispatch(registry, first, generation, cast(.Crash)) != .Accepted { fail .Unexpected }
+        if dispatch(registry, first, generation, cast(.Add { amount: 99 })) != .Accepted { fail .Unexpected }
+        if dispatch(registry, first, generation, cast(.Stop)) != .Full { fail .Unexpected }
+        let .Failed { total: lost } = run_worker(first.channel, first.replies, first.generation) else { fail .Unexpected }
         if lost != 2 || first.channel.len() != 1 { fail .Unexpected }
         generation
     }
@@ -86,11 +110,11 @@ priv fn restart_counter(mut registry: vasweft.endpoint.Registry) -> u64 needs { 
         defer { let _ = retire(mut registry, move second) }
         let fresh = second.generation
         if fresh == stale { fail .Unexpected }
-        if dispatch(registry, second, stale, .Add { amount: 99 }) != .Stale { fail .Unexpected }
+        if dispatch(registry, second, stale, cast(.Add { amount: 99 })) != .Stale { fail .Unexpected }
         if registry.release("counter", stale) { fail .Unexpected }
-        if dispatch(registry, second, fresh, .Add { amount: 5 }) != .Accepted { fail .Unexpected }
-        if dispatch(registry, second, fresh, .Stop) != .Accepted { fail .Unexpected }
-        let .Stopped { total } = run_worker(second.channel) else { fail .Unexpected }
+        if dispatch(registry, second, fresh, cast(.Add { amount: 5 })) != .Accepted { fail .Unexpected }
+        if dispatch(registry, second, fresh, cast(.Stop)) != .Accepted { fail .Unexpected }
+        let .Stopped { total } = run_worker(second.channel, second.replies, second.generation) else { fail .Unexpected }
         total
     }
     if registry.resolve("counter").is_some() { fail .Unexpected }
@@ -100,14 +124,14 @@ priv fn restart_counter(mut registry: vasweft.endpoint.Registry) -> u64 needs { 
 // The sibling stays in the same owning scope across the counter restart.
 // It receives more work afterwards, not a replacement or replay. Expected
 // worker failure is a value; it does not fail the structured task scope.
-priv fn supervise(mut registry: vasweft.endpoint.Registry, sibling: Mailbox, channel: std.sync.Channel<Message>) -> (u64, u64) needs { std.tasks.Tasks } fails { Error } {
+priv fn supervise(mut registry: vasweft.endpoint.Registry, sibling: Mailbox, channel: std.sync.Channel<Message>, replies: std.sync.Channel<Reply>) -> (u64, u64) needs { std.tasks.Tasks } fails { Error } {
     let other = sibling.generation
     scope {
-        let child = fork { counter(channel) }
+        let child = fork { counter(channel, replies, other) }
         let restarted: Option<u64> = try restart_counter(mut registry)
         let continued = restarted.is_some() && registry.resolve("sibling") == .Some(other) &&
-            dispatch(registry, sibling, other, .Add { amount: 4 }) == .Accepted &&
-            dispatch(registry, sibling, other, .Stop) == .Accepted
+            dispatch(registry, sibling, other, cast(.Add { amount: 4 })) == .Accepted &&
+            dispatch(registry, sibling, other, cast(.Stop)) == .Accepted
         // Close before joining even on failure: no stranded receiver.
         channel.close()
         let outcome = std.tasks.Task.join_ok(move child)
@@ -123,14 +147,116 @@ priv fn run() -> (u64, u64) needs { std.tasks.Tasks } fails { vasweft.endpoint.E
     let result = {
         let sibling = start(mut registry, "sibling", 3)?
         defer { let _ = retire(mut registry, move sibling) }
-        if dispatch(registry, sibling, sibling.generation, .Add { amount: 7 }) != .Accepted { fail .Unexpected }
-        supervise(mut registry, sibling, sibling.channel)?
+        if dispatch(registry, sibling, sibling.generation, cast(.Add { amount: 7 })) != .Accepted { fail .Unexpected }
+        supervise(mut registry, sibling, sibling.channel, sibling.replies)?
     }
     if registry.resolve("sibling").is_some() { fail .Unexpected }
     result
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, vasweft.endpoint.Error, Error, std.tasks.Timeout } {
+// This local caller owns the sequence for exactly one mailbox generation.
+// Admission rejection before begin is harmless; any failure after reservation
+// abandons the exchange, closes both directions and requires retirement.
+priv fn exchange(registry: vasweft.endpoint.Registry, mailbox: Mailbox, mut batch: vasweft.sequence.Batch, generation: u64, command: Command, budget_ns: u64) -> u64 fails { CallError, vasweft.sequence.Error } {
+    if generation != mailbox.generation || registry.resolve(mailbox.name) != .Some(generation) { fail .Stale }
+    if std.tasks.scope_cancelled() { fail .Cancelled }
+    if mailbox.channel.is_closed() || mailbox.replies.is_closed() { fail .Closed }
+    let token = batch.begin()?
+    let completed = false
+    defer {
+        if !completed { mailbox.channel.close(); mailbox.replies.close() }
+    }
+    match dispatch(registry, mailbox, generation, Message { token: .Some(token), command }) {
+        .Accepted => {}, .Stale => fail .Stale, .Full => fail .Full, .Closed => fail .Closed
+    }
+    let reply = match mailbox.replies.recv_timeout(budget_ns) {
+        .Ok(value) => value,
+        .Err(.Timeout) => fail .TimedOut,
+        .Err(.Closed) => {
+            if std.tasks.scope_cancelled() { fail .Cancelled }
+            fail .Closed
+        }
+    }
+    if std.tasks.scope_cancelled() { fail .Cancelled }
+    if reply.generation != generation || reply.token != token { fail .WrongReply }
+    batch.complete(token)?
+    completed = true
+    reply.total
+}
+
+@derive(Copy)
+priv struct Input { sibling: bool, amount: u64 }
+
+// Inputs are validated by the CLI before either worker starts. Each caller
+// has a finite per-endpoint sequence, including its final stop request.
+priv fn drive(inputs: Vec<Input>) -> Vec<u64> needs { std.tasks.Tasks } fails { Error, vasweft.endpoint.Error, vasweft.sequence.Error } {
+    if inputs.len() == 0 || inputs.len() > 32 { fail .Unexpected }
+    let registry = vasweft.endpoint.registry(2)?
+    let a = start(mut registry, "counter", 1)?
+    defer { let _ = retire(mut registry, move a) }
+    let b = start(mut registry, "sibling", 1)?
+    defer { let _ = retire(mut registry, move b) }
+    drive_workers(registry, a, b, a.channel, a.replies, b.channel, b.replies, inputs)?
+}
+
+priv fn drive_workers(registry: vasweft.endpoint.Registry, a: Mailbox, b: Mailbox, ac: std.sync.Channel<Message>, ar: std.sync.Channel<Reply>, bc: std.sync.Channel<Message>, br: std.sync.Channel<Reply>, inputs: Vec<Input>) -> Vec<u64> needs { std.tasks.Tasks } fails { Error, vasweft.sequence.Error } {
+    let ag = a.generation
+    let bg = b.generation
+    let na = 1u64
+    let nb = 1u64
+    for item in inputs { if item.sibling { nb += 1 } else { na += 1 } }
+    let sa = vasweft.sequence.batch(na, 33)?
+    let sb = vasweft.sequence.batch(nb, 33)?
+    let results = Vec.new<u64>()
+    scope {
+        let ca = fork { counter(ac, ar, ag) }
+        let cb = fork { counter(bc, br, bg) }
+        // Close both inputs and outputs before scope exit even on an error.
+        // Linear task handles are consumed on every path after the exchange.
+        let ok: Option<()> = try {
+            for item in inputs {
+                let total = if item.sibling {
+                    exchange(registry, b, mut sb, b.generation, .Add { amount: item.amount }, 1000000000)?
+                } else {
+                    exchange(registry, a, mut sa, a.generation, .Add { amount: item.amount }, 1000000000)?
+                }
+                results.push(total)
+            }
+            let _ = exchange(registry, a, mut sa, a.generation, .Stop, 1000000000)?
+            let _ = exchange(registry, b, mut sb, b.generation, .Stop, 1000000000)?
+        }
+        a.channel.close(); a.replies.close(); b.channel.close(); b.replies.close()
+        let ea = std.tasks.Task.join_ok(move ca)
+        let eb = std.tasks.Task.join_ok(move cb)
+        if ok.is_none() || !sa.done() || !sb.done() { fail .Unexpected }
+        let .Stopped { total: _ } = ea else { fail .Unexpected }
+        let .Stopped { total: _ } = eb else { fail .Unexpected }
+    }
+    results
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, vasweft.endpoint.Error, Error, std.tasks.Timeout, vasweft.sequence.Error } {
+    let args = std.os.args()
+    if args.len() != 0 {
+        if args.len() < 3 || args.len() > 65 || args.len() % 2 != 1 || args[0] != "request" { return 2 }
+        let inputs = Vec.new<Input>()
+        let i = 1u64
+        while i < args.len() {
+            let name = args[i]
+            if name != "counter" && name != "sibling" { return 2 }
+            let amount: Option<u64> = try std.num.parse_u64(args[i + 1])
+            let .Some(value) = amount else { return 2 }
+            inputs.push(Input { sibling: name == "sibling", amount: value })
+            i += 2
+        }
+        let results = provide { std.tasks.PoolTasks } { with_timeout(std.time.millis(5000)) { drive(inputs)? } }
+        for j in 0..results.len() {
+            let name = args[1 + j * 2]
+            let total = results[j]
+            std.sys.Stdio.write_out("$name: $total\n")?
+        }
+        return 0
+    }
     let (restarted, sibling) = provide { std.tasks.PoolTasks } { with_timeout(std.time.millis(5000)) { run()? } }
     std.sys.Stdio.write_out("restarted counter: $restarted; sibling: $sibling\n")?
     0
@@ -149,16 +275,16 @@ test "local mailbox refuses foreign stale and closed deliveries" {
     defer { let _ = retire(mut registry, move a) }
     let b = start(mut registry, "b", 1)?
     defer { let _ = retire(mut registry, move b) }
-    assert dispatch(registry, a, b.generation, .Stop) == .Stale
+    assert dispatch(registry, a, b.generation, cast(.Stop)) == .Stale
     assert a.channel.len() == 0
-    assert dispatch(registry, a, a.generation, .Add { amount: 3 }) == .Accepted
-    assert dispatch(registry, a, a.generation, .Stop) == .Full
+    assert dispatch(registry, a, a.generation, cast(.Add { amount: 3 })) == .Accepted
+    assert dispatch(registry, a, a.generation, cast(.Stop)) == .Full
     a.channel.close()
-    assert dispatch(registry, a, a.generation, .Stop) == .Closed
-    let .Closed { total } = counter(a.channel) else { assert false; return }
+    assert dispatch(registry, a, a.generation, cast(.Stop)) == .Closed
+    let .Closed { total } = counter(a.channel, a.replies, a.generation) else { assert false; return }
     assert total == 3
     assert registry.release("b", b.generation)
-    assert dispatch(registry, b, b.generation, .Stop) == .Stale
+    assert dispatch(registry, b, b.generation, cast(.Stop)) == .Stale
     assert b.channel.len() == 0
 }
 
@@ -175,8 +301,179 @@ test "local mailbox cannot be unbounded and counter overflow fails only that wor
     assert bad && registry.resolve("unbounded").is_none()
     let a = start(mut registry, "a", 2)?
     defer { let _ = retire(mut registry, move a) }
-    assert dispatch(registry, a, a.generation, .Add { amount: std.u64.MAX }) == .Accepted
-    assert dispatch(registry, a, a.generation, .Add { amount: 1 }) == .Accepted
-    let .Failed { total } = counter(a.channel) else { assert false; return }
+    assert dispatch(registry, a, a.generation, cast(.Add { amount: std.u64.MAX })) == .Accepted
+    assert dispatch(registry, a, a.generation, cast(.Add { amount: 1 })) == .Accepted
+    let .Failed { total } = counter(a.channel, a.replies, a.generation) else { assert false; return }
     assert total == std.u64.MAX
+}
+
+// No real sockets or prebuilt binaries are required for these tests.
+@tag("runtime_call")
+test "local calls route to two named workers and return correlated totals" {
+    provide { std.tasks.PoolTasks } {
+        let inputs = Vec.new<Input>()
+        inputs.push(Input { sibling: false, amount: 2 })
+        inputs.push(Input { sibling: true, amount: 7 })
+        inputs.push(Input { sibling: false, amount: 3 })
+        inputs.push(Input { sibling: true, amount: 4 })
+        let totals = with_timeout(std.time.millis(5000)) { drive(inputs)? }
+        assert totals.len() == 4 && totals[0] == 2 && totals[1] == 7 && totals[2] == 5 && totals[3] == 11
+    }
+}
+
+@tag("runtime_call")
+test "local calls reject stale names without consuming a token and close on full admission" {
+    let registry = vasweft.endpoint.registry(1)?
+    let a = start(mut registry, "a", 1)?
+    defer { let _ = retire(mut registry, move a) }
+    let batch = vasweft.sequence.batch(1, 1)?
+    let stale = try { let _ = exchange(registry, a, mut batch, a.generation + 1, .Read, 1000000)?; false } catch {
+        CallError.Stale => true, _ => ?
+    }
+    assert stale && a.channel.len() == 0 && !a.channel.is_closed()
+    assert dispatch(registry, a, a.generation, cast(.Add { amount: 3 })) == .Accepted
+    let full = try { let _ = exchange(registry, a, mut batch, a.generation, .Read, 1000000)?; false } catch {
+        CallError.Full => true, _ => ?
+    }
+    assert full && a.channel.len() == 1 && a.channel.is_closed() && a.replies.is_closed() && !batch.done()
+    let closed = try { let _ = exchange(registry, a, mut batch, a.generation, .Read, 1000000)?; false } catch {
+        CallError.Closed => true, _ => ?
+    }
+    assert closed
+}
+
+@tag("runtime_call")
+test "local calls reject a wrong reply token or generation and abandon the owner" {
+    let registry = vasweft.endpoint.registry(1)?
+    for variant in 0..2u64 {
+        let a = start(mut registry, "a", 1)?
+        defer { let _ = retire(mut registry, move a) }
+        let batch = vasweft.sequence.batch(1, 1)?
+        let generation = if variant == 0 { a.generation + 1 } else { a.generation }
+        let token = if variant == 0 { 1u32 } else { 2u32 }
+        assert a.replies.try_send(Reply { generation, token, total: 99 }).is_ok()
+        let wrong = try { let _ = exchange(registry, a, mut batch, a.generation, .Read, 1000000)?; false } catch {
+            CallError.WrongReply => true, _ => ?
+        }
+        assert wrong && a.channel.is_closed() && a.replies.is_closed() && !batch.done()
+    }
+}
+
+@tag("runtime_call")
+test "local reply deadline abandons a queued request without replay" {
+    provide { std.tasks.PoolTasks } {
+        let registry = vasweft.endpoint.registry(1)?
+        let a = start(mut registry, "a", 1)?
+        defer { let _ = retire(mut registry, move a) }
+        let batch = vasweft.sequence.batch(1, 1)?
+        let expired = try { let _ = exchange(registry, a, mut batch, a.generation, .Add { amount: 99 }, 10000000)?; false } catch {
+            CallError.TimedOut => true, _ => ?
+        }
+        assert expired && a.channel.is_closed() && a.replies.is_closed() && !batch.done()
+        let .Closed { total } = counter(a.channel, a.replies, a.generation) else { assert false; return }
+        assert total == 0
+    }
+}
+
+priv fn cancelled_call(registry: vasweft.endpoint.Registry, a: Mailbox, channel: std.sync.Channel<Message>) -> bool needs { std.tasks.Tasks } fails { vasweft.sequence.Error } {
+    let batch = vasweft.sequence.batch(1, 1)?
+    scope {
+        let token = std.tasks.scope_token()
+        // Cancellation follows actual admission, not a timing guess.
+        let child = fork {
+            let admitted: Option<Message> = try channel.recv()
+            if admitted.is_some() { token.cancel() }
+            admitted.is_some()
+        }
+        let cancelled: Option<bool> = try {
+            try { let _ = exchange(registry, a, mut batch, a.generation, .Read, 1000000000)?; false } catch {
+                CallError.Cancelled => true, _ => ?
+            }
+        }
+        let fenced = channel.is_closed() && a.replies.is_closed()
+        channel.close()
+        let admitted = std.tasks.Task.join_ok(move child)
+        admitted && cancelled == .Some(true) && fenced && !batch.done()
+    }
+}
+
+@tag("runtime_call")
+test "local cancelled reply wait closes both directions" {
+    provide { std.tasks.PoolTasks } {
+        with_timeout(std.time.millis(5000)) {
+            let registry = vasweft.endpoint.registry(1)?
+            let a = start(mut registry, "a", 1)?
+            defer { let _ = retire(mut registry, move a) }
+            assert cancelled_call(registry, a, a.channel)?
+            assert a.channel.is_closed() && a.replies.is_closed()
+        }
+    }
+}
+
+@tag("runtime_call")
+test "local worker never blocks on a full reply queue" {
+    let registry = vasweft.endpoint.registry(1)?
+    let a = start(mut registry, "a", 1)?
+    defer { let _ = retire(mut registry, move a) }
+    assert a.replies.try_send(Reply { generation: a.generation, token: 1, total: 0 }).is_ok()
+    assert dispatch(registry, a, a.generation, Message { token: .Some(2), command: .Add { amount: 3 } }) == .Accepted
+    let .Failed { total } = counter(a.channel, a.replies, a.generation) else { assert false; return }
+    assert total == 3 && a.channel.is_closed() && a.replies.is_closed() && a.replies.len() == 1
+}
+
+priv fn crash_call(registry: vasweft.endpoint.Registry, a: Mailbox, channel: std.sync.Channel<Message>, replies: std.sync.Channel<Reply>) -> bool needs { std.tasks.Tasks } fails { vasweft.sequence.Error } {
+    let generation = a.generation
+    let batch = vasweft.sequence.batch(2, 2)?
+    scope {
+        let child = fork { counter(channel, replies, generation) }
+        let before: Option<u64> = try exchange(registry, a, mut batch, generation, .Add { amount: 8 }, 1000000000)
+        let failed: Option<bool> = try {
+            try { let _ = exchange(registry, a, mut batch, generation, .Crash, 1000000000)?; false } catch {
+                CallError.Closed => true, _ => ?
+            }
+        }
+        channel.close(); replies.close()
+        let outcome = std.tasks.Task.join_ok(move child)
+        let .Failed { total } = outcome else { return false }
+        before == .Some(8) && failed == .Some(true) && total == 8 && !batch.done()
+    }
+}
+
+priv fn fresh_call(registry: vasweft.endpoint.Registry, a: Mailbox, channel: std.sync.Channel<Message>, replies: std.sync.Channel<Reply>, stale: u64) -> bool needs { std.tasks.Tasks } fails { vasweft.sequence.Error } {
+    let generation = a.generation
+    let batch = vasweft.sequence.batch(2, 2)?
+    let rejected: Option<bool> = try {
+        try { let _ = exchange(registry, a, mut batch, stale, .Read, 1000000000)?; false } catch {
+            CallError.Stale => true, _ => ?
+        }
+    }
+    scope {
+        let child = fork { counter(channel, replies, generation) }
+        let before: Option<u64> = try exchange(registry, a, mut batch, generation, .Read, 1000000000)
+        let after: Option<u64> = try exchange(registry, a, mut batch, generation, .Stop, 1000000000)
+        channel.close(); replies.close()
+        let outcome = std.tasks.Task.join_ok(move child)
+        let .Stopped { total } = outcome else { return false }
+        rejected == .Some(true) && before == .Some(0) && after == .Some(0) && total == 0 && batch.done()
+    }
+}
+
+@tag("runtime_call")
+test "local failed call closes before replacement and stale callers cannot reach it" {
+    provide { std.tasks.PoolTasks } {
+        with_timeout(std.time.millis(5000)) {
+            let registry = vasweft.endpoint.registry(1)?
+            let stale = {
+                let first = start(mut registry, "a", 1)?
+                defer { let _ = retire(mut registry, move first) }
+                assert crash_call(registry, first, first.channel, first.replies)?
+                first.generation
+            }
+            assert registry.resolve("a").is_none()
+            let next = start(mut registry, "a", 1)?
+            defer { let _ = retire(mut registry, move next) }
+            assert next.generation != stale
+            assert fresh_call(registry, next, next.channel, next.replies, stale)?
+        }
+    }
 }

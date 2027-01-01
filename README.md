@@ -36,8 +36,8 @@ bounded framing, byte cursors, a sequential request lifecycle, a bounded local
 endpoint registry and the native wire protocol. The probe also uses the core
 lifecycle directly; the echo listener uses the endpoint registry for peer-name
 reservations. Shunt remains responsible for PID and ETF correlation. The local
-`runtime-demo` uses the registry with Blood tasks and channels, without a
-network connection. Downward arrows show the main package dependencies; apps
+`runtime-demo` uses the registry and request lifecycle with Blood tasks and
+bounded request/reply channels, without a network connection. Downward arrows show the main package dependencies; apps
 also use Blood std directly. The top bidirectional arrows show wire
 interoperability. This depicts the current experiment, not a proposed full
 actor runtime.
@@ -96,7 +96,11 @@ both 20-case native and both 38-case Shunt fixtures, both 88-case independent
 wire runs, six builds (including the local supervision demo), zero lint
 and live OTP/native acceptance. Turn 027 moves the process orchestration
 for both socket fixtures into Blood tests; the wire fixtures, independent
-Python oracle and stock OTP tests remain unchanged.
+Python oracle and stock OTP tests remain unchanged. Turn 027 passed 46 Blood
+tests, both 20-case native and both 38-case Shunt integration runs, both
+88-case independent wire runs, six builds, zero lint and live OTP/native
+acceptance. The next experiment adds local caller-driven requests; run the
+expanded tests, including the new call tests on the native engine.
 Run the expanded suites after changes.
 See the limitations below before experimenting.
 
@@ -118,7 +122,8 @@ If Blood is not in PATH:
 BLOOD="$HOME/.blood/bin/blood" ./scripts/build.sh
 ```
 
-The build script runs `blood check`, `blood test`, `blood lint`, checks and
+The build script runs `blood check`, `blood test`, the tagged local call
+tests on `--engine native`, `blood lint`, checks and
 lints the standalone process-fixture package, and builds `build/echo`,
 `build/peer`, `build/probe`, `build/runtime-demo` and the test-only
 `build/native-fixture` and `build/shunt-fixture`. Neither fixture has a dependency
@@ -232,11 +237,46 @@ either side of the restart, and finishes with 11. Failure is an explicit exit
 value, not an unhandled trap; the demo does not replay old queued work. A
 five-second cooperative total timeout bounds the scripted run.
 
+The same local workers now accept caller-driven requests:
+
+```sh
+./build/runtime-demo request counter 2 sibling 7 counter 3 sibling 4
+# counter: 2
+# sibling: 7
+# counter: 5
+# sibling: 11
+```
+
+The command accepts 1–32 `NAME AMOUNT` pairs, with names `counter` and
+`sibling` and unsigned 64-bit amounts. It validates all input before starting
+workers; each invocation starts fresh local state. A single supervisor owns
+both names and channels. Each worker has a one-slot input queue and one-slot
+reply queue in this mode. The caller uses the core sequence for exactly one
+outstanding request per endpoint, including a final acknowledged stop. The
+worker executes each dequeued command at most once, replies without
+blocking, and includes the registry-local generation and request token. The
+caller advances the sequence only for a matching reply. The CLI prints totals
+only after both workers stop and join. The scripted restart demonstration
+remains available with no arguments.
+
+The call path uses a one-second reply budget and a five-second cooperative
+outer deadline. Stale and already-closed endpoints are rejected before
+reserving a token. Admission failure after reservation, an incorrect reply,
+a timed-out or cancelled admitted call, or a worker exit without a reply
+abandons the exchange and closes both channels. The supervisor joins before
+retirement; old queued work is not replayed into a replacement. Cancellation
+is not rollback: a worker may already have changed its local state before the
+caller loses its reply. No automatic retry, durable completion record, or
+exactly-once remote delivery is claimed. A full reply queue terminates that
+worker rather than blocking it. Tests cover the failure paths, stale callers
+across replacement, and both deterministic and native execution.
+
 The mailbox/worker policy is application code, not a generalized actor API.
 There is no transport, remote mailbox, durable state, crash recovery after
-process loss, dynamic restart tree, or delivery guarantee. This is the first
-local composition experiment beyond the wire protocols. The build script also
-runs the compiled demo and checks its exact output.
+process loss, dynamic restart tree, or delivery guarantee. This is a local
+composition experiment beyond the wire protocols, with a finite CLI input
+batch rather than a long-running addressable server. The build script checks
+both compiled demo modes and invalid input.
 
 ## Four networking experiments
 
@@ -417,7 +457,7 @@ apps/echo/handler.blood    demo echo/ping and info application layer
 apps/echo/main.blood       listener, EPMD lifetime, four scoped session workers
 apps/peer/main.blood       bounded native TCP client and server batch
 apps/probe/main.blood      bounded sequential Erlang-distribution client
-apps/runtime-demo/main.blood  scripted local bounded-mailbox supervision
+apps/runtime-demo/main.blood  local supervision and bounded correlated calls
 ```
 
 The shared Vasweft package includes checked framing, byte access, sequential
@@ -448,7 +488,7 @@ No Erlang types or dependency in `packages/vasweft`.
 - ETF is a structural scanner with raw payload preservation, not a complete typed term model or canonicalizing encoder. UTF-8 atoms are length-bounded but not fully semantically validated. Unsupported fun/compressed/record/cache terms are rejected on the echo path. Mandatory flags are advertised to attempt modern OTP negotiation despite this subset; full compatibility is not claimed.
 - The outbound client accepts a matching `SEND` reply for the current synthetic PID and expected application payload (exact binary for echo, fixed description tuple for describe). At most 32 sequential requests per connection; no pipelining, mailbox, arbitrary remote calls, or remote process creation. Wrong-PID and unrelated control traffic is ignored; a malformed or wrong-payload reply to the current PID aborts the batch. The deadline cannot be extended by ticks, unrelated messages, or a successful earlier exchange. PID correlation is not cryptographic authentication of an application response.
 - The demo handles named echo/ping and `vasweft_info`; unknown destination/control operations are ignored. Modern control PIDs for handled names must identify the authenticated node and creation; the echo-specific embedded reply PID must exactly match the sender. Handlers run synchronously on a session worker and are not separately deadline-bounded; long/blocking application code can occupy that slot. The service contract does not bound arbitrary handler allocations or confer an independent security sandbox. No actual Erlang processes, links, monitors, aliases, remote spawn, fragments, atom caches, or Erlang supervision are provided. Node-down detection in the live test is performed by stock OTP when the socket closes.
-- The local runtime demo is a scripted, in-process, bounded experiment with explicit worker exit values and one restart. It does not recover from traps, OS process loss or arbitrary user-code failure, and does not promise remote delivery or persistence. Blood ownership checking is pre-alpha.
+- The local runtime demo is an in-process, bounded experiment with a scripted one-restart mode and a finite caller-driven named request mode. It does not recover from traps, OS process loss or arbitrary user-code failure, and does not promise remote delivery or persistence. Blood ownership checking is pre-alpha.
 - MD5 is used only because Erlang distribution requires it; it is not a modern security protocol. `std.Redacted` avoids accidental logging; no memory-zeroization promise.
 
 ## References
