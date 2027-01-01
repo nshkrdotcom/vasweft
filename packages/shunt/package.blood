@@ -1,0 +1,6 @@
+Package {
+    name: "shunt",
+    version: "0.1.0",
+    caps: [.Net, .Random],
+    deps: [Dep { name: "vasweft", caps: [.Net] }]
+}

@@ -1,0 +1,137 @@
+# Vasweft 🩸
+
+> A native Blood experiment in distributed runtime composition and Erlang interoperability.
+
+**Early pre-alpha.** Blood has no backward compatibility before 1.0, its
+ownership checker has known gaps, and its crypto and TLS implementations are
+unaudited. Vasweft is experimental, loopback-only, and not for production.
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Blood](https://img.shields.io/badge/written_in-Blood-ff1739?style=flat-square)](https://blood-lang.org)
+
+Vasweft explores how reusable, protocol-independent building blocks can serve
+both native Blood programs and existing Erlang/Elixir systems. Its first
+experiment is a hidden Erlang distribution endpoint (Shunt) and a native Blood
+peer, sharing bounded framing, byte cursors, and the Blood standard library's
+real and simulated networking.
+
+The longer-term research direction is composable distributed runtimes, with
+BEAM compatibility as one possible projection rather than the core architecture.
+This is not a BEAM implementation, a complete Erlang node, or an actor framework.
+
+## Current status
+
+The initial import was validated with Blood 0.0.29 and stock Erlang/OTP 29 on
+Ubuntu 26.04 (WSL2): 12 Blood tests, 16 independent socket tests, zero lint
+findings, and live ping/echo and node-down detection with two simultaneous OTP
+peers. The native Blood protocol and deterministic network partition/heal and
+replay tests also pass. See the limitations below before experimenting.
+
+## Build and test
+
+Requirements: Blood **0.0.29**, Clang 16+, Linux x86-64 (tested); Python 3 for external acceptance scripts. For the live OTP test also install `epmd` and `elixir` (OTP 29 target).
+
+```sh
+./scripts/build.sh
+python3 tests/wire.py
+python3 tests/live.py             # opt-in, needs stock OTP and Elixir
+```
+
+If Blood is not in PATH:
+
+```sh
+BLOOD="$HOME/.blood/bin/blood" ./scripts/build.sh
+```
+
+The build script runs `blood check`, `blood test`, `blood lint`, and builds `build/echo` and `build/peer`. The wire suite uses independent Python sockets and hashlib; it is **not** a substitute for the live OTP test. `tests/live.py` returns 77 if OTP or Elixir is missing.
+
+## Three experiments
+
+### A. Erlang distribution endpoint
+
+The executable registers with a local EPMD as an unpublished node, accepts protocol-v6 TCP handshakes, checks the cookie challenge, receives `REG_SEND` to `echo`, and replies with `SEND`. It never interprets BEAM code.
+
+Run the automated test first. It creates an isolated EPMD on an ephemeral port and kills only the child processes it starts. It tests two distinct stock OTP peers connected at once, hidden-node ping, nested ETF echo and node-down detection for both.
+
+Manual test in two terminals, using a disposable cookie and loopback only:
+
+```sh
+# Terminal 1 (in workspace root)
+epmd -daemon
+SHUNT_COOKIE=vasweft_local_dev ./build/echo shunt_echo 127.0.0.1
+```
+
+```sh
+# Terminal 2
+SHUNT_TARGET=shunt_echo@127.0.0.1 \
+  elixir --name probe@127.0.0.1 --cookie vasweft_local_dev tests/live.exs
+```
+
+Or run `iex --name probe@127.0.0.1 --cookie vasweft_local_dev` and evaluate:
+
+```elixir
+node = :"shunt_echo@127.0.0.1"
+:net_kernel.hidden_connect_node(node)
+send({:echo, node}, {:shunt, :echo, self(), %{hello: [1, 2, 3]}})
+receive do
+  msg -> IO.inspect(msg)
+after
+  5000 -> IO.puts("timeout")
+end
+```
+
+Expected: `{:shunt, :echo_reply, %{hello: [1, 2, 3]}}`. The live OTP harness confirms the equivalent nested-payload echo, hidden-node ping and node-down detection. No `rpc`, `GenServer.call`, remote spawn or code loading is supported.
+
+### B. Native Blood peer protocol
+
+```sh
+# Terminal 1
+./build/peer listen 9901
+# Terminal 2
+./build/peer ping 9901 "hello Vasweft"
+```
+
+Expected and verified: `pong: hello Vasweft`. This path contains no Erlang wire semantics. The native protocol is intentionally trivial: 4-byte BE length, one-byte opcode (`1` request, `2` reply), then uninterpreted bytes. The listening peer serves one request and exits.
+
+### C. Same code, simulated transport
+
+`blood test` executes Vasweft's actual framing and native responder through the standard library's `std.sim.SimHost`. Tests cover split/coalesced frames, a partition with no delivery followed by healing and a fresh connection, and strict replay of a nonempty jitter tape. No separate simulation networking stack is maintained.
+
+## Code map
+
+```text
+apps/echo  -> packages/shunt -> packages/vasweft -> Blood std.sys.Net
+apps/peer  -----------------> packages/vasweft -> Blood std.sys.Net
+                                                   | Live / SimHost
+packages/vasweft/lib.blood    checked cursor, length framing, native protocol
+packages/shunt/lib.blood   EPMD registration, identity, acceptor handshake
+packages/shunt/etf.blood   bounded structural ETF scanner, reply encoders
+packages/shunt/dist.blood  pass-through control messages and echo dispatch
+apps/echo/main.blood       listener, EPMD lifetime, four scoped session workers
+apps/peer/main.blood       one-shot native TCP client and server
+```
+
+The only common abstraction added is checked framing and byte access; native socket polymorphism comes from Blood itself. No Erlang types or dependency in `packages/vasweft`.
+
+## Limits / safety
+
+- Local IPv4 loopback only; no TLS. Do not connect to production clusters, expose a port, or reuse a real Erlang cookie.
+- Four fixed session workers, one owned socket each, no application-level admission queue. Further connections wait in the OS listen backlog. No active outgoing Erlang connection or EPMD lookup.
+- Each accepted socket has two handshake-stage deadlines (name, then challenge/reply), both `SHUNT_HANDSHAKE_MS` (default 5000). The complete connected-frame read has `SHUNT_RECEIVE_MS` (default 120000); writes use the handshake budget. Both settings accept 50-600000 ms. These are task cancellation deadlines, not a full OTP tick scheduler or hard real-time guarantees. EPMD startup still has no deadline.
+- A node name can be reserved by only one pending or active session. Duplicate connections are closed without replacing the earlier session. Reservations are released on failure, EOF, or timeout. A fresh attempt may need to retry until closure has been observed. No full OTP simultaneous-connect/alive negotiation. A local unauthenticated peer can temporarily reserve a name or occupy a slot.
+- 1 MiB frame limit, 64-level ETF nesting and bounded aggregate arity. No application-level outbound queue. Limits are not a production security audit.
+- ETF is a structural scanner with raw payload preservation, not a complete typed term model or canonicalizing encoder. UTF-8 atoms are length-bounded but not fully semantically validated. Unsupported fun/compressed/record/cache terms are rejected on the echo path. Mandatory flags are advertised to attempt modern OTP negotiation despite this subset; full compatibility is not claimed.
+- Only named echo and ping requests; unknown destination/control operations are ignored. Modern control PIDs must identify the authenticated node and creation; the embedded reply PID must exactly match the sender. No actual Erlang processes, links, monitors, aliases, remote spawn, fragments, atom caches, or supervision are provided. Node-down detection in the live test is performed by stock OTP when the socket closes.
+- MD5 is used only because Erlang distribution requires it; it is not a modern security protocol. `std.Redacted` avoids accidental logging; no memory-zeroization promise.
+
+## References
+
+- [Blood](https://blood-lang.org) and its [source](https://github.com/anomalyco/blood)
+- [Erlang distribution protocol](https://www.erlang.org/doc/apps/erts/erl_dist_protocol.html)
+- [External Term Format](https://www.erlang.org/doc/apps/erts/erl_ext_dist.html)
+
+## Project status
+
+Built with [Blood](https://blood-lang.org). Vasweft is an unofficial community
+project, not affiliated with Anomaly or the Erlang/OTP project. Licensed under
+[MIT](LICENSE).

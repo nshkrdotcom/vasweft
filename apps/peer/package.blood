@@ -1,0 +1,7 @@
+Package {
+    name: "peer",
+    version: "0.1.0",
+    entry: "peer.main",
+    caps: [.Net, .Env, .Stdio],
+    deps: [Dep { name: "vasweft", caps: [.Net] }]
+}

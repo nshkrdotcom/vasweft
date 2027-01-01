@@ -1,0 +1,34 @@
+namespace peer
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, vasweft.Error } {
+    let args = std.os.args()
+    if args.len() < 2 || args.len() > 3 {
+        std.sys.Stdio.write_out("usage: peer listen PORT | peer ping PORT [TEXT]\n")?
+        return 2
+    }
+    let mode = args[0]
+    let port = std.num.parse_u64(args[1])?
+    if port == 0 || port > 65535 { return 2 }
+    let addr = std.sys.SocketAddr.localhost(port.to_u16())
+    if mode == "listen" {
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Stdio.write_out("ready on loopback:$port\n")?
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        vasweft.serve_native(fd)?
+    } else if mode == "ping" {
+        let fd = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        let message = if args.len() == 3 { args[2] } else { "hello" }
+        let request = std.bytes.Bytes.new()
+        request.push_byte(1)
+        request.push_str(message)
+        vasweft.send_frame(fd, .Long, request.view_of())?
+        let reply = vasweft.recv_frame(fd, .Long)?
+        let expected = vasweft.native_reply(request.view_of())?
+        if reply.view_of() != expected.view_of() { return 1 }
+        std.sys.Stdio.write_out("pong: $message\n")?
+    } else { return 2 }
+    0
+}

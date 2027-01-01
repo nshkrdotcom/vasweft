@@ -1,0 +1,189 @@
+namespace shunt.etf
+
+// Bounded, allocation-free structural scanner, not a general Erlang term VM.
+// All term slices omit the version byte. Echo preserves their original wire encoding.
+pub const MAX_DEPTH: u64 = 64
+pub const MAX_ITEMS: u64 = 65536
+
+pub fn atom(mut c: vasweft.Cursor, data: [u8]) -> [u8] from { data } fails { shunt.Error, vasweft.Error } {
+    let tag = c.byte(data)?
+    let n = match tag {
+        119 | 115 => c.byte(data)?.to_u64(),
+        118 | 100 => c.u16be(data)?.to_u64(),
+        _ => fail shunt.Error.Malformed
+    }
+    if n > 1020 { fail shunt.Error.Malformed }
+    c.take(data, n)?
+}
+
+pub fn tuple_arity(mut c: vasweft.Cursor, data: [u8]) -> u64 fails { shunt.Error, vasweft.Error } {
+    let tag = c.byte(data)?
+    let n = match tag {
+        104 => c.byte(data)?.to_u64(),
+        105 => c.u32be(data)?.to_u64(),
+        _ => fail shunt.Error.Malformed
+    }
+    if n > MAX_ITEMS { fail shunt.Error.Malformed }
+    n
+}
+
+pub fn pid(mut c: vasweft.Cursor, data: [u8]) -> [u8] from { data } fails { shunt.Error, vasweft.Error } {
+    let start = c.pos
+    let tag = c.byte(data)?
+    if tag != 103 && tag != 88 { fail shunt.Error.Malformed }
+    let _ = atom(mut c, data)?
+    let _ = c.take(data, if tag == 88 { 12 } else { 9 })?
+    data[start..c.pos]
+}
+
+/// The echo service only accepts modern control PIDs belonging to its connected peer.
+pub fn peer_pid(encoded: [u8], peer: shunt.Identity) -> bool fails { shunt.Error, vasweft.Error } {
+    let c = vasweft.Cursor {}
+    if c.byte(encoded)? != 88 { return false }
+    let node = atom(mut c, encoded)?
+    let _id = c.u32be(encoded)?
+    let _serial = c.u32be(encoded)?
+    let creation = c.u32be(encoded)?
+    let name: [u8] = peer.name
+    node == name && creation == peer.creation && c.pos == encoded.len()
+}
+
+priv fn many(mut c: vasweft.Cursor, data: [u8], count: u64, depth: u64) fails { shunt.Error, vasweft.Error } {
+    if count > MAX_ITEMS { fail shunt.Error.Malformed }
+    for _i in 0..count { skip(mut c, data, depth)? }
+}
+
+pub fn skip(mut c: vasweft.Cursor, data: [u8], depth: u64) fails { shunt.Error, vasweft.Error } {
+    if depth >= MAX_DEPTH { fail shunt.Error.Malformed }
+    let start = c.pos
+    let tag = c.byte(data)?
+    match tag {
+        97 => { let _ = c.take(data, 1)? },
+        98 => { let _ = c.take(data, 4)? },
+        70 => { let _ = c.take(data, 8)? },
+        106 => {},
+        100 | 115 | 118 | 119 => {
+            c.pos = start
+            let _ = atom(mut c, data)?
+        },
+        107 => {
+            let n = c.u16be(data)?.to_u64()
+            let _ = c.take(data, n)?
+        },
+        109 => {
+            let n = c.u32be(data)?.to_u64()
+            let _ = c.take(data, n)?
+        },
+        77 => {
+            let n = c.u32be(data)?.to_u64()
+            let bits = c.byte(data)?
+            if n == 0 || bits == 0 || bits > 8 { fail shunt.Error.Malformed }
+            let _ = c.take(data, n)?
+        },
+        110 | 111 => {
+            let n = if tag == 110 { c.byte(data)?.to_u64() } else { c.u32be(data)?.to_u64() }
+            if c.byte(data)? > 1 { fail shunt.Error.Malformed }
+            let _ = c.take(data, n)?
+        },
+        104 | 105 => {
+            c.pos = start
+            let n = tuple_arity(mut c, data)?
+            many(mut c, data, n, depth + 1)?
+        },
+        108 => {
+            let n = c.u32be(data)?.to_u64()
+            many(mut c, data, n, depth + 1)?
+            skip(mut c, data, depth + 1)?
+        },
+        116 => {
+            let n = c.u32be(data)?.to_u64()
+            if n > MAX_ITEMS / 2 { fail shunt.Error.Malformed }
+            many(mut c, data, n * 2, depth + 1)?
+        },
+        103 | 88 => {
+            c.pos = start
+            let _ = pid(mut c, data)?
+        },
+        101 => {
+            let _ = atom(mut c, data)?
+            let _ = c.take(data, 5)?
+        },
+        114 | 90 => {
+            let n = c.u16be(data)?.to_u64()
+            if n == 0 || n > 5 { fail shunt.Error.Malformed }
+            let _ = atom(mut c, data)?
+            let creation: u64 = if tag == 90 { 4 } else { 1 }
+            let _ = c.take(data, creation + n * 4)?
+        },
+        102 | 89 | 120 => {
+            let _ = atom(mut c, data)?
+            let n: u64 = if tag == 102 { 5 } else if tag == 89 { 8 } else { 12 }
+            let _ = c.take(data, n)?
+        },
+        // Function terms, compressed terms, cache references and records are not supported.
+        _ => fail shunt.Error.Unsupported
+    }
+}
+
+pub fn term(mut c: vasweft.Cursor, data: [u8]) -> [u8] from { data } fails { shunt.Error, vasweft.Error } {
+    let start = c.pos
+    skip(mut c, data, 0)?
+    data[start..c.pos]
+}
+
+pub fn push_atom(mut b: std.bytes.Bytes, name: str) fails { shunt.Error } {
+    if name.len() > 255 { fail shunt.Error.Malformed }
+    b.push_byte(119)
+    b.push_byte(name.len().to_u8())
+    b.push_str(name)
+}
+
+pub fn push_small_tuple(mut b: std.bytes.Bytes, n: u8) {
+    b.push_byte(104)
+    b.push_byte(n)
+}
+
+pub fn push_small_int(mut b: std.bytes.Bytes, n: u8) {
+    b.push_byte(97)
+    b.push_byte(n)
+}
+
+test "structural scan of ETF tuple and nested list" {
+    let data: Vec<u8> = [104, 3, 119, 4, 112, 105, 110, 103, 97, 42, 108, 0, 0, 0, 1, 109, 0, 0, 0, 1, 65, 106]
+    let c = vasweft.Cursor {}
+    assert term(mut c, data.view_of())? == data.view_of()
+    assert c.pos == data.len()
+}
+
+test "reject unsupported and truncated ETF" {
+    let c = vasweft.Cursor {}
+    let bad: Option<()> = try skip(mut c, [109u8, 255, 255, 255, 255], 0)
+    assert bad.is_none()
+    c.pos = 0
+    let unsupported: Option<()> = try skip(mut c, [80u8], 0)
+    assert unsupported.is_none()
+}
+
+test "all strict prefixes of a nested binary term fail" {
+    let data: Vec<u8> = [104, 2, 119, 1, 97, 109, 0, 0, 0, 3, 1, 2, 3]
+    for n in 0..data.len() {
+        let c = vasweft.Cursor {}
+        let got: Option<()> = try skip(mut c, data.view_of()[0..n], 0)
+        assert got.is_none()
+    }
+    let c = vasweft.Cursor {}
+    skip(mut c, data.view_of(), 0)?
+    assert c.pos == data.len()
+}
+
+test "depth limit rejects deeply nested tuple input" {
+    let b = std.bytes.Bytes.new()
+    for _i in 0..MAX_DEPTH {
+        b.push_byte(104)
+        b.push_byte(1)
+    }
+    b.push_byte(106)
+    let c = vasweft.Cursor {}
+    let got: Option<()> = try skip(mut c, b.view_of(), 0)
+    assert got.is_none()
+}

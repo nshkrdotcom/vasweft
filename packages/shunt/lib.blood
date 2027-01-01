@@ -1,0 +1,132 @@
+namespace shunt
+
+@derive(Copy)
+pub enum Error { Malformed, Unsupported, Authentication, Rejected }
+
+// OTP 26+ mandatory negotiation flags; do not opt into cache, fragments,
+// aliases, remote spawn or monitors. This is a subset node, not ERTS.
+pub const REQUIRED: u64 = 0x403070f94
+pub const FLAGS: u64 = REQUIRED | 0x04000000
+
+pub struct Identity {
+    pub name: str,
+    pub creation: u32
+}
+
+pub fn digest(cookie: std.Redacted<str>, challenge: u32) -> [u8; 16] {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(cookie.expose())
+    buf.push_u64(challenge.to_u64())
+    std.crypto.md5(buf.view_of())
+}
+
+pub fn check_name(packet: [u8]) -> Identity fails { Error, vasweft.Error, std.Malformed } {
+    let c = vasweft.Cursor {}
+    if c.byte(packet)? != 78 { fail .Unsupported }
+    let flags = c.u64be(packet)?
+    // OTP 25 digest implies the OTP 25 set; explicit mandatory bits also work.
+    let expanded = if flags & 0x04000000 != 0 { flags | 0x01070f94 } else { flags }
+    if expanded & REQUIRED != REQUIRED { fail .Rejected }
+    if flags & 0x200000000 != 0 { fail .Unsupported }
+    let creation = c.u32be(packet)?
+    let n = c.u16be(packet)?.to_u64()
+    if n == 0 || n > 255 { fail .Malformed }
+    let name = std.text.from_utf8_slice(c.take(packet, n)?)?
+    // OTP v6 permits trailing name extension bytes; ignore them.
+    let parts = name.split("@")
+    if parts.len() != 2 || parts[0].len() == 0 || parts[1].len() == 0 { fail .Malformed }
+    Identity { name, creation }
+}
+
+pub fn challenge_packet(local: Identity, challenge: u32) -> std.bytes.Bytes fails { Error } {
+    if local.name.len() == 0 || local.name.len() > 255 { fail .Malformed }
+    let p = std.bytes.Bytes.new()
+    p.push_byte(78)
+    p.push_u64_be(FLAGS)
+    p.push_u32_be(challenge)
+    p.push_u32_be(local.creation)
+    p.push_u16_be(local.name.len().to_u16())
+    p.push_str(local.name)
+    p
+}
+
+pub fn acknowledge(cookie: std.Redacted<str>, challenge: u32, reply: [u8]) -> std.bytes.Bytes fails { Error } {
+    if reply.len() != 21 || reply[0] != 114 { fail .Malformed }
+    let expected = digest(cookie, challenge)
+    if !std.crypto.ct_eq(expected, reply[5..21]) { fail .Authentication }
+    let p = std.bytes.Bytes.new()
+    p.push_byte(97)
+    p.push_bytes(digest(cookie, std.bytes.load_u32_be(reply, 1)))
+    p
+}
+
+/// Parse the first handshake message before admitting this peer name.
+pub fn receive_name(fd: std.os.Fd) -> Identity needs { std.sys.Net } fails { Error, vasweft.Error, std.sys.IoError, std.Malformed } {
+    let name = vasweft.recv_frame(fd, .Short)?
+    check_name(name.view_of())?
+}
+
+/// Complete the acceptor-only v6 handshake after the caller reserves the name.
+pub fn finish_handshake(fd: std.os.Fd, local: Identity, cookie: std.Redacted<str>) needs { std.sys.Net, std.sys.Random } fails { Error, vasweft.Error, std.sys.IoError, std.os.Errno } {
+    let random = std.sys.Random.bytes(4)?
+    let challenge = std.bytes.load_u32_be(random.view_of(), 0)
+    vasweft.send_frame(fd, .Short, [115u8, 111, 107])?
+    let ch = challenge_packet(local, challenge)?
+    vasweft.send_frame(fd, .Short, ch.view_of())?
+    let reply = vasweft.recv_frame(fd, .Short)?
+    let ack = acknowledge(cookie, challenge, reply.view_of())?
+    vasweft.send_frame(fd, .Short, ack.view_of())?
+}
+
+pub fn registration(alive: str, port: u16) -> std.bytes.Bytes fails { Error } {
+    if alive.len() == 0 || alive.len() > 255 || alive.contains("@") { fail .Malformed }
+    let b = std.bytes.Bytes.new()
+    b.push_byte(120)
+    b.push_u16_be(port)
+    b.push_byte(72)
+    b.push_byte(0)
+    b.push_u16_be(6)
+    b.push_u16_be(6)
+    b.push_u16_be(alive.len().to_u16())
+    b.push_str(alive)
+    b.push_u16_be(0)
+    b
+}
+
+/// The caller owns the EPMD socket and must keep it open for the node lifetime.
+pub fn register(fd: std.os.Fd, alive: str, port: u16) -> u32 needs { std.sys.Net } fails { Error, vasweft.Error, std.sys.IoError } {
+    let req = registration(alive, port)?
+    vasweft.send_frame(fd, .Short, req.view_of())?
+    let header = vasweft.read_exact(fd, 2)?
+    let h = header.view_of()
+    if h[1] != 0 { fail .Rejected }
+    match h[0] {
+        118 => {
+            let body = vasweft.read_exact(fd, 4)?
+            std.bytes.load_u32_be(body.view_of(), 0)
+        },
+        121 => {
+            let body = vasweft.read_exact(fd, 2)?
+            std.bytes.load_u16_be(body.view_of(), 0).to_u32()
+        },
+        _ => fail .Malformed
+    }
+}
+
+test "EPMD registration bytes" {
+    let req = registration("echo", 9000)?
+    assert req.view_of() == [120u8, 35, 40, 72, 0, 0, 6, 0, 6, 0, 4, 101, 99, 104, 111, 0, 0]
+}
+
+test "fixed handshake and wrong cookie" {
+    let cookie = std.Redacted.new("cookie")
+    let p = std.bytes.Bytes.new()
+    p.push_byte(114)
+    p.push_u32_be(123)
+    p.push_bytes(digest(cookie, 456))
+    let ack = acknowledge(cookie, 456, p.view_of())?
+    assert ack.view_of()[0] == 97
+    assert ack.view_of()[1..17] == digest(cookie, 123)
+    let bad: Result<std.bytes.Bytes, Error> = try acknowledge(std.Redacted.new("wrong"), 456, p.view_of())
+    assert bad.is_err()
+}

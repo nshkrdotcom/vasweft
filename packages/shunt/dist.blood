@@ -1,0 +1,58 @@
+namespace shunt.dist
+
+/// Parse a pass-through packet containing REG_SEND; return None for unsupported destinations.
+/// Echo requires the reply PID in the body to equal the authenticated control sender.
+pub fn reply(packet: [u8], peer: shunt.Identity) -> Option<std.bytes.Bytes> fails { shunt.Error, vasweft.Error } {
+    if packet.len() == 0 { return .Some(std.bytes.Bytes.new()) }
+    let c = vasweft.Cursor {}
+    if c.byte(packet)? != 112 || c.byte(packet)? != 131 { fail shunt.Error.Unsupported }
+    let arity = shunt.etf.tuple_arity(mut c, packet)?
+    if arity == 0 { fail shunt.Error.Malformed }
+    // Only REG_SEND (6) is served. Other control messages are not acted upon.
+    if c.byte(packet)? != 97 || c.byte(packet)? != 6 { return .None }
+    if arity != 4 { fail shunt.Error.Malformed }
+    let sender = shunt.etf.pid(mut c, packet)?
+    let _ = shunt.etf.atom(mut c, packet)?
+    let dest = shunt.etf.atom(mut c, packet)?
+    if dest != std.bytes.of_str("echo").view_of() { return .None }
+    if !shunt.etf.peer_pid(sender, peer)? { fail shunt.Error.Rejected }
+    if c.byte(packet)? != 131 { fail shunt.Error.Malformed }
+    let n = shunt.etf.tuple_arity(mut c, packet)?
+    if n != 3 && n != 4 { fail shunt.Error.Malformed }
+    if shunt.etf.atom(mut c, packet)? != std.bytes.of_str("shunt").view_of() { fail shunt.Error.Malformed }
+    let verb = shunt.etf.atom(mut c, packet)?
+    let embedded = shunt.etf.pid(mut c, packet)?
+    if embedded != sender { fail shunt.Error.Malformed }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(112)
+    out.push_byte(131)
+    shunt.etf.push_small_tuple(mut out, 3)
+    shunt.etf.push_small_int(mut out, 2)
+    shunt.etf.push_atom(mut out, "")?
+    out.push_bytes(sender)
+    out.push_byte(131)
+    if n == 3 && verb == std.bytes.of_str("ping").view_of() {
+        shunt.etf.push_small_tuple(mut out, 2)
+        shunt.etf.push_atom(mut out, "shunt")?
+        shunt.etf.push_atom(mut out, "pong")?
+    } else if n == 4 && verb == std.bytes.of_str("echo").view_of() {
+        let payload = shunt.etf.term(mut c, packet)?
+        shunt.etf.push_small_tuple(mut out, 3)
+        shunt.etf.push_atom(mut out, "shunt")?
+        shunt.etf.push_atom(mut out, "echo_reply")?
+        out.push_bytes(payload)
+    } else { fail shunt.Error.Malformed }
+    if c.pos != packet.len() { fail shunt.Error.Malformed }
+    .Some(out)
+}
+
+/// One session owns its socket. Apply deadlines to the complete frame, not
+/// individual reads, so a slowly trickling frame cannot renew its own budget.
+pub fn serve(fd: std.os.Fd, peer: shunt.Identity, receive_ms: i64, send_ms: i64) needs { std.sys.Net, std.tasks.Tasks } fails { shunt.Error, vasweft.Error, std.sys.IoError, std.tasks.Timeout } {
+    while true {
+        let data = with_timeout(std.time.millis(receive_ms)) { vasweft.recv_frame(fd, .Long)? }
+        if reply(data.view_of(), peer)? is .Some(r) {
+            with_timeout(std.time.millis(send_ms)) { vasweft.send_frame(fd, .Long, r.view_of())? }
+        }
+    }
+}

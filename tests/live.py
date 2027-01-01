@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Opt-in real OTP/Elixir acceptance. Does not start or kill an existing EPMD.
+Requires installed epmd and Elixir (target OTP 29). Builds are separate.
+"""
+import os
+from pathlib import Path
+import queue
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+BIN = Path(os.environ.get("VASWEFT_BIN_DIR", ROOT / "build"))
+
+
+def wait_for_epmd(port, process):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise RuntimeError("private EPMD exited")
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.1):
+                return
+        except OSError:
+            time.sleep(0.05)
+    raise TimeoutError("private EPMD did not start")
+
+
+def start(args, env, label, processes):
+    proc = subprocess.Popen(args, cwd=ROOT, env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, bufsize=1)
+    processes.append(proc)
+    lines = queue.Queue()
+    def drain():
+        try:
+            for line in proc.stdout:
+                print(f"[{label}] {line.rstrip()}", flush=True)
+                lines.put(line.rstrip())
+        finally:
+            lines.put(None)
+    threading.Thread(target=drain, daemon=True).start()
+    return proc, lines
+
+
+def expect(lines, marker, timeout):
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"waiting for {marker}")
+        try:
+            line = lines.get(timeout=remaining)
+        except queue.Empty as exc:
+            raise TimeoutError(f"waiting for {marker}") from exc
+        if line is None:
+            raise RuntimeError(f"process closed before {marker}")
+        if marker in line:
+            return
+
+
+def main():
+    for name in ("epmd", "elixir"):
+        if not shutil.which(name):
+            print(f"SKIP: {name} missing; run on the OTP 29 machine", file=sys.stderr)
+            return 77
+    if not (BIN / "echo").is_file():
+        print("Run scripts/build.sh first", file=sys.stderr)
+        return 2
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    cookie = secrets.token_hex(24)
+    alive = "vasweft_" + secrets.token_hex(4)
+    host = "127.0.0.1"
+    env = {**os.environ, "ERL_EPMD_PORT": str(port), "ERL_EPMD_ADDRESS": host,
+           "SHUNT_COOKIE": cookie, "SHUNT_TARGET": f"{alive}@{host}",
+           "SHUNT_EXPECT_DOWN": "1", "SHUNT_HANDSHAKE_MS": "5000",
+           "SHUNT_RECEIVE_MS": "120000"}
+    procs = []
+    try:
+        epmd, _ = start(["epmd", "-port", str(port), "-address", host], env, "epmd", procs)
+        wait_for_epmd(port, epmd)
+        echo, lines = start([str(BIN / "echo"), alive, host], env, "blood", procs)
+        expect(lines, "listening:", 5)
+        probes = []
+        for i in range(2):
+            probe, lines = start(["elixir", "--name", f"probe_{secrets.token_hex(3)}@{host}",
+                                  "--cookie", cookie, str(ROOT / "tests/live.exs")], env, f"otp{i+1}", procs)
+            expect(lines, "VASWEFT_WAITING_FOR_DOWN", 25)
+            probes.append((probe, lines))
+        if any(probe.poll() is not None for probe, _ in probes):
+            raise RuntimeError("a probe exited before the second completed")
+        echo.terminate()
+        echo.wait(timeout=5)
+        for probe, lines in probes:
+            expect(lines, "OTP nodedown OK", 15)
+            if probe.wait(timeout=5) != 0:
+                raise RuntimeError("OTP probe exited unsuccessfully")
+        print("PASS: two concurrent stock OTP peers, hidden-node ping, echo, and nodedown")
+        return 0
+    finally:
+        for proc in reversed(procs):
+            if proc.poll() is None:
+                proc.terminate()
+                try: proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

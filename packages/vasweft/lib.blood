@@ -1,0 +1,212 @@
+namespace vasweft
+
+/// Wire errors describe malformed or incomplete input, never a transport policy.
+@derive(Copy)
+pub enum Error {
+    Truncated,
+    Oversize,
+    Invalid,
+    Closed
+}
+
+pub const MAX_FRAME: u64 = 1048576
+@derive(Copy)
+pub enum Width { Short, Long }
+
+/// Checked byte cursor. Bounds are checked before standard endian loads.
+@derive(Copy)
+pub struct Cursor { pub pos: u64 = 0 }
+
+pub fn Cursor.take(mut c: Cursor, data: [u8], n: u64) -> [u8] from { data } fails { Error } {
+    if c.pos > data.len() || n > data.len() - c.pos { fail .Truncated }
+    let start = c.pos
+    c.pos += n
+    data[start..c.pos]
+}
+
+pub fn Cursor.byte(mut c: Cursor, data: [u8]) -> u8 fails { Error } {
+    let b = c.take(data, 1)?
+    b[0]
+}
+
+pub fn Cursor.u16be(mut c: Cursor, data: [u8]) -> u16 fails { Error } {
+    let b = c.take(data, 2)?
+    std.bytes.load_u16_be(b, 0)
+}
+
+pub fn Cursor.u32be(mut c: Cursor, data: [u8]) -> u32 fails { Error } {
+    let b = c.take(data, 4)?
+    std.bytes.load_u32_be(b, 0)
+}
+
+pub fn Cursor.u64be(mut c: Cursor, data: [u8]) -> u64 fails { Error } {
+    let b = c.take(data, 8)?
+    std.bytes.load_u64_be(b, 0)
+}
+
+pub fn frame(width: Width, payload: [u8]) -> std.bytes.Bytes fails { Error } {
+    if payload.len() > MAX_FRAME { fail .Oversize }
+    let out = std.bytes.Bytes.new()
+    match width {
+        .Short => {
+            if payload.len() > 65535 { fail .Oversize }
+            out.push_u16_be(payload.len().to_u16())
+        },
+        .Long => out.push_u32_be(payload.len().to_u32())
+    }
+    out.push_bytes(payload)
+    out
+}
+
+/// Does not overread: a coalesced next frame stays in the socket. EOF is explicit.
+pub fn read_exact(fd: std.os.Fd, size: u64) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError, Error } {
+    if size > MAX_FRAME { fail .Oversize }
+    let out = std.bytes.Bytes.with_capacity(size)
+    while out.len() < size {
+        let n = std.sys.Net.recv_upto(fd, mut out, size - out.len())?
+        if n == 0 { fail .Closed }
+    }
+    out
+}
+
+pub fn recv_frame(fd: std.os.Fd, width: Width) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError, Error } {
+    let n = match width {
+        .Short => std.bytes.load_u16_be(read_exact(fd, 2)?.view_of(), 0).to_u64(),
+        .Long => std.bytes.load_u32_be(read_exact(fd, 4)?.view_of(), 0).to_u64()
+    }
+    read_exact(fd, n)?
+}
+
+pub fn send_frame(fd: std.os.Fd, width: Width, payload: [u8]) needs { std.sys.Net } fails { std.sys.IoError, Error } {
+    let bytes = frame(width, payload)?
+    std.sys.Net.send(fd, bytes.view_of())?
+}
+
+/// A deliberately tiny second protocol, independent of Erlang.
+pub fn native_reply(data: [u8]) -> std.bytes.Bytes fails { Error } {
+    if data.len() == 0 || data[0] != 1 { fail .Invalid }
+    let b = std.bytes.Bytes.new()
+    b.push_byte(2)
+    b.push_bytes(data[1..data.len()])
+    b
+}
+
+pub fn serve_native(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError, Error } {
+    let request = recv_frame(fd, .Long)?
+    let reply = native_reply(request.view_of())?
+    send_frame(fd, .Long, reply.view_of())?
+}
+
+test "frame big endian and cursor" {
+    let f = frame(.Short, [9u8, 8])?
+    assert f.view_of() == [0u8, 2, 9, 8]
+    let c = Cursor {}
+    assert c.u16be(f.view_of())? == 2
+    assert c.byte(f.view_of())? == 9
+    assert c.byte(f.view_of())? == 8
+    let r: Result<u8, Error> = try c.byte(f.view_of())
+    assert r.is_err()
+}
+
+test "native protocol over simulated TCP" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
+        std.sim.Env.seed(77)
+        let (a, b) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move a)
+        defer std.sys.Net.close_quiet(move b)
+        send_frame(a, .Long, [1u8, 42])?
+        serve_native(b)?
+        let reply = recv_frame(a, .Long)?
+        assert reply.view_of() == [2u8, 42]
+    }
+}
+
+test "simulated split and coalesced frames" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
+        std.sim.Env.seed(11)
+        let (a, b) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move a)
+        defer std.sys.Net.close_quiet(move b)
+        std.sys.Net.send(a, [0u8, 0])?
+        std.sys.Net.send(a, [0u8, 2, 1, 9, 0, 0, 0, 1, 5])?
+        let first = recv_frame(b, .Long)?
+        let second = recv_frame(b, .Long)?
+        assert first.view_of() == [1u8, 9]
+        assert second.view_of() == [5u8]
+    }
+}
+
+test "simulated partition and fresh session after heal" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
+        std.sim.Env.seed(2026)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let addr = std.sys.SocketAddr.localhost(port)
+        let a = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move a)
+        let b = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move b)
+        send_frame(a, .Long, [1u8, 7])?
+        serve_native(b)?
+        let r = recv_frame(a, .Long)?
+        assert r.view_of() == [2u8, 7]
+        let endpoint = std.sim.Endpoint.loopback(port)
+        std.sim.Env.partition_both(std.sim.Endpoint.any(), endpoint)
+        send_frame(a, .Long, [1u8, 8])?
+        std.sim.Env.advance(std.time.millis(50))
+        assert std.sys.Net.readable(b)? == 0
+        std.sim.Env.heal_both(std.sim.Endpoint.any(), endpoint)
+        let c = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c)
+        let d = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move d)
+        send_frame(c, .Long, [1u8, 9])?
+        serve_native(d)?
+        let reply = recv_frame(c, .Long)?
+        assert reply.view_of() == [2u8, 9]
+    }
+}
+
+test "oversize frame header rejected before body allocation" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
+        std.sim.Env.seed(9)
+        let (a, b) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move a)
+        defer std.sys.Net.close_quiet(move b)
+        std.sys.Net.send(a, [0u8, 16, 0, 1])?
+        let r: Option<std.bytes.Bytes> = try recv_frame(b, .Long)
+        assert r.is_none()
+    }
+}
+
+priv fn sim_transcript() -> Vec<u8> needs { std.sys.Net, std.sim.ClockCtrl, std.sim.NetCtrl } fails { std.sys.IoError, Error } {
+    let (a, b) = std.sim.SimNet.pair()?
+    defer std.sys.Net.close_quiet(move a)
+    defer std.sys.Net.close_quiet(move b)
+    std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 1000000, max_jitter_ns: 250000 })
+    send_frame(a, .Long, [1u8, 19, 23])?
+    std.sim.Env.advance(std.time.millis(2))
+    serve_native(b)?
+    std.sim.Env.advance(std.time.millis(2))
+    let reply = recv_frame(a, .Long)?
+    reply.into_vec()
+}
+
+test "simulated native protocol strict tape replay" {
+    let trace: Vec<u8> = []
+    let tape: Vec<u64> = []
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
+        std.sim.Env.seed(29)
+        trace = sim_transcript()?
+        tape = std.sim.Env.draws()
+    }
+    assert trace.view_of() == [2u8, 19, 23]
+    assert tape.len() > 0
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
+        std.sim.Env.replay_strict(tape)
+        let replay = sim_transcript()?
+        assert replay == trace
+        assert std.sim.Env.check_exact() is .None
+    }
+}
