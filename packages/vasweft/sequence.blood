@@ -1,0 +1,93 @@
+namespace vasweft.sequence
+
+/// Local lifecycle violations, independent of wire or transport errors.
+@derive(Copy)
+pub enum Error { InvalidCount, Outstanding, Exhausted, NoOutstanding, WrongToken }
+
+/// Connection-local, bounded, one-outstanding-request lifecycle. Tokens are
+/// monotonically increasing within this owner; they are not global identities.
+/// The owner must abandon the sequence and connection on exchange failure.
+/// No transport, time, retry, mailbox, or remote identity semantics live here.
+pub struct Batch {
+    priv limit: u32,
+    priv completed: u32 = 0,
+    priv pending: bool = false
+}
+
+/// The caller supplies its protocol's independent maximum.
+pub fn batch(count: u64, maximum: u32) -> Batch fails { Error } {
+    if count == 0 || count > maximum.to_u64() { fail .InvalidCount }
+    Batch { limit: count.to_u32() }
+}
+
+pub fn Batch.done(b: Batch) -> bool {
+    b.completed == b.limit
+}
+
+/// Reserve the next token before any I/O. A second outstanding request or
+/// an attempt past the limit is a local contract violation.
+pub fn Batch.begin(mut b: Batch) -> u32 fails { Error } {
+    if b.pending { fail .Outstanding }
+    if b.done() { fail .Exhausted }
+    b.pending = true
+    b.completed + 1
+}
+
+/// Mark completion only after the adapter validates the actual reply.
+/// A rejected token leaves the pending request unchanged.
+pub fn Batch.complete(mut b: Batch, token: u32) fails { Error } {
+    if !b.pending { fail .NoOutstanding }
+    if token != b.completed + 1 { fail .WrongToken }
+    b.completed = token
+    b.pending = false
+}
+
+test "sequence rejects invalid counts and handles the full bound" {
+    let zero: Option<Batch> = try batch(0, 32)
+    let excess: Option<Batch> = try batch(33, 32)
+    let no_capacity: Option<Batch> = try batch(1, 0)
+    let wide: Option<Batch> = try batch(4294967296u64, 4294967295u32)
+    assert zero.is_none() && excess.is_none() && no_capacity.is_none() && wide.is_none()
+    let b = batch(32, 32)?
+    for i in 0..32u64 {
+        assert !b.done()
+        let token = b.begin()?
+        assert token == (i + 1).to_u32()
+        b.complete(token)?
+    }
+    assert b.done()
+    let after: Option<u32> = try b.begin()
+    assert after.is_none()
+}
+
+test "sequence rejects overlapping requests and stale or future completions" {
+    let b = batch(2, 2)?
+    let before: Option<()> = try b.complete(1)
+    assert before.is_none()
+    assert b.begin()? == 1
+    let overlap: Option<u32> = try b.begin()
+    let future: Option<()> = try b.complete(2)
+    let zero: Option<()> = try b.complete(0)
+    assert overlap.is_none() && future.is_none() && zero.is_none()
+    b.complete(1)?
+    let duplicate: Option<()> = try b.complete(1)
+    assert duplicate.is_none()
+    assert b.begin()? == 2
+    let stale: Option<()> = try b.complete(1)
+    assert stale.is_none() && !b.done()
+    b.complete(2)?
+    assert b.done()
+}
+
+test "sequence limit is supplied by the owner and not a wire constant" {
+    let a = batch(1, 7)?
+    let b = batch(2, 9)?
+    assert a.begin()? == 1
+    assert b.begin()? == 1
+    a.complete(1)?
+    assert a.done() && !b.done()
+    b.complete(1)?
+    assert b.begin()? == 2
+    b.complete(2)?
+    assert b.done()
+}

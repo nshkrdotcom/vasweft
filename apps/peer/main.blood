@@ -10,19 +10,22 @@ priv fn run_listener(port: u16, count: u64) needs { std.sys.Net, std.sys.Stdio }
     vasweft.serve_native_batch(fd, count)?
 }
 
-priv fn run_client(port: u16, message: str, count: u64) needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError, vasweft.Error } {
+priv fn run_client(port: u16, message: str, count: u64) needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError, vasweft.Error, vasweft.sequence.Error } {
+    let batch = vasweft.sequence.batch(count, vasweft.MAX_NATIVE_REQUESTS.to_u32())?
     let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
     defer std.sys.Net.close_quiet(move fd)
     let request = std.bytes.Bytes.new()
     request.push_byte(1)
     request.push_str(message)
-    for _i in 0..count {
+    while !batch.done() {
+        let token = batch.begin()?
         vasweft.exchange_native(fd, request.view_of())?
+        batch.complete(token)?
         std.sys.Stdio.write_out("pong: $message\n")?
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, vasweft.Error, std.tasks.Timeout } {
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, vasweft.Error, vasweft.sequence.Error, std.tasks.Timeout } {
     let args = std.os.args()
     if args.len() < 2 || args.len() > 3 {
         std.sys.Stdio.write_out("usage: peer listen PORT (0 for ephemeral) | peer ping PORT [TEXT] (optional VASWEFT_PEER_COUNT=1..32, VASWEFT_PEER_MS=50..600000)\n")?

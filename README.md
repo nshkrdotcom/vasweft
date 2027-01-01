@@ -17,7 +17,8 @@ not affiliated with or endorsed by Anomaly. [Project artwork](assets/README.md).
 Vasweft explores how reusable, protocol-independent building blocks can serve
 both native Blood programs and existing Erlang/Elixir systems. Its first
 experiment is a hidden Erlang distribution endpoint (Shunt) and a native Blood
-peer, sharing bounded framing, byte cursors, and the Blood standard library's
+peer, sharing bounded framing, byte cursors, a sequential request lifecycle,
+and the Blood standard library's
 real and simulated networking.
 
 The longer-term research direction is composable distributed runtimes, with
@@ -31,8 +32,10 @@ This is not a BEAM implementation, a complete Erlang node, or an actor framework
 The native `peer` app uses the core directly. The `echo` and `probe` apps use
 Shunt to interoperate with stock Erlang/Elixir nodes. Shunt owns EPMD discovery,
 cookie authentication, ETF and distribution routing; Vasweft owns shared
-bounded framing, byte cursors and the native wire protocol. Both paths use the
-Blood standard library. Downward arrows show package dependencies; the top
+bounded framing, byte cursors, a sequential request lifecycle and the native
+wire protocol. The probe also uses the core lifecycle directly; Shunt remains
+responsible for PID and ETF correlation. Both paths use the Blood standard
+library. Downward arrows show package dependencies; the top
 bidirectional arrows show wire interoperability. This depicts the current
 experiment, not a proposed full actor runtime.
 
@@ -80,9 +83,11 @@ independent wire suite twice, with full live acceptance. Turn 022 passed the
 unit tests, zero lint findings, four builds, and live OTP/native acceptance.
 Turn 023 passed both 21-case Blood Shunt fixture runs, both 20-case native
 fixture runs, both 88-case independent wire runs, 37 unit tests, zero lint,
-five builds and live OTP/native acceptance. Turn 024 expands the Shunt fixture
-to 38 cases, including connected routing, PID correlation and ETF work bounds;
-run both fixture suites as well as the independent Python and live OTP suites.
+five builds and live OTP/native acceptance. Turn 024 passed the expanded
+38-case Shunt fixture twice, both 20-case native fixture runs, both 88-case
+independent wire runs, 37 unit tests, zero lint, five builds and live OTP/native
+acceptance. Turn 025 introduces a shared connection-local request lifecycle;
+validate all existing suites and the new lifecycle unit tests before publishing.
 Run the expanded suites after changes.
 See the limitations below before experimenting.
 
@@ -126,6 +131,25 @@ sockets and a fixture-specific cookie. Python launchers only supervise child
 processes and check exit status and output. The separate wire suite uses
 independent Python sockets and hashlib; neither Blood fixture is a substitute
 for the live OTP test. `tests/live.py` returns 77 if OTP or Elixir is missing.
+
+## Shared request lifecycle
+
+`vasweft.sequence.Batch` is a small, affine (intended to be move-only) state
+machine used by the native `peer` client and the Shunt `probe` client. Its
+owner supplies a positive count and a maximum, reserves exactly one token
+with `begin`, and calls `complete(token)` only after the protocol-specific
+reply validation succeeds. Overlapping, stale, duplicate and future local
+completions are rejected without advancing the batch. The token sequence
+starts at 1 for each owner; tokens are not global or transferable identities.
+
+The native wire format is unchanged and contains no token: it relies on
+ordered exchanges and exact payload validation, not wire-level replay
+protection. Shunt maps the token to its synthetic PID ID and independently
+validates the full PID and payload. Both clients retain their total deadline,
+close their connection on exchange failure, and never retry automatically.
+This component has no network capability, mailbox, task, or clock API. It is
+a first reusable runtime contract, not an actor system or concurrent request
+multiplexer.
 
 ## Four experiments
 

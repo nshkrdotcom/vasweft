@@ -12,7 +12,7 @@ priv struct Request {
 /// Register a short-lived hidden node, discover a peer, and initiate a
 /// bounded sequence of requests on one authenticated connection. The local
 /// listener exists for EPMD registration only; no incoming connections.
-priv fn run(req: Request, cookie: std.Redacted<str>, port: u16) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.os.Errno, shunt.Error, vasweft.Error } {
+priv fn run(req: Request, cookie: std.Redacted<str>, port: u16) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.os.Errno, shunt.Error, vasweft.Error, vasweft.sequence.Error } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     let local_port = std.sys.Net.local_port(listener)?
@@ -37,7 +37,8 @@ priv fn remote_port(port: u16, target: str) -> u16 needs { std.sys.Net } fails {
     shunt.epmd.lookup(lookup, target)?
 }
 
-priv fn run_registered(req: Request, local: shunt.Identity, cookie: std.Redacted<str>, port: u16) needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.os.Errno, shunt.Error, vasweft.Error } {
+priv fn run_registered(req: Request, local: shunt.Identity, cookie: std.Redacted<str>, port: u16) needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.os.Errno, shunt.Error, vasweft.Error, vasweft.sequence.Error } {
+    let batch = vasweft.sequence.batch(req.count, shunt.probe.MAX_REQUESTS.to_u32())?
     if std.tasks.scope_cancelled() { fail shunt.Error.Rejected }
     let peer_port = remote_port(port, req.target)?
     if std.tasks.scope_cancelled() { fail shunt.Error.Rejected }
@@ -50,21 +51,25 @@ priv fn run_registered(req: Request, local: shunt.Identity, cookie: std.Redacted
     let bytes: [u8] = req.text
     // One outstanding request, distinct PID per request, same payload by
     // design: replay of the previous payload cannot satisfy the new request.
-    for i in 0..req.count {
+    while !batch.done() {
+        let token = batch.begin()?
         if std.tasks.scope_cancelled() { fail shunt.Error.Rejected }
         if req.describe {
-            shunt.probe.describe(fd, local, req.destination, (i + 1).to_u32())?
-            if std.tasks.scope_cancelled() { fail shunt.Error.Rejected }
+            shunt.probe.describe(fd, local, req.destination, token)?
+        } else {
+            shunt.probe.exchange(fd, local, req.destination, bytes, token)?
+        }
+        if std.tasks.scope_cancelled() { fail shunt.Error.Rejected }
+        batch.complete(token)?
+        if req.describe {
             std.sys.Stdio.write_out("describe: vasweft native 1\n")?
         } else {
-            shunt.probe.exchange(fd, local, req.destination, bytes, (i + 1).to_u32())?
-            if std.tasks.scope_cancelled() { fail shunt.Error.Rejected }
             std.sys.Stdio.write_out("echo: ${req.text}\n")?
         }
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, std.os.Errno, shunt.Error, vasweft.Error, std.tasks.Timeout } {
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, std.os.Errno, shunt.Error, vasweft.Error, vasweft.sequence.Error, std.tasks.Timeout } {
     let args = std.os.args()
     if args.len() != 3 && args.len() != 4 {
         std.sys.Stdio.write_out("usage: probe ALIVE TARGET_ALIVE REGISTERED_NAME [TEXT] (loopback; SHUNT_COOKIE required; optional SHUNT_PROBE_COUNT=1..32, SHUNT_PROBE_MODE=echo|describe)\n")?
