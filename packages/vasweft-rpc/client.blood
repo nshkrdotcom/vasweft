@@ -16,15 +16,25 @@ priv linear struct State {
     closed: bool = false,
     pending: Vec<Pending>
 }
-pub struct Session {
+/// Owns a completed handshake, but no reader/writer tasks or request queue.
+/// Consume it into a single running scope, or close it without starting work.
+@sealed pub linear struct Connection {
     priv fd: std.os.Fd,
-    pub remote: vasweft_identity.reference.Identity,
+    priv remote: vasweft_identity.reference.Identity,
+    priv capacity: u64
+}
+
+/// Borrowed by callers inside Connection.with_running. The only owner is the
+/// scoped connection runner; applications cannot independently start a pump.
+@sealed pub struct Session {
+    priv fd: std.os.Fd,
+    priv remote: vasweft_identity.reference.Identity,
     priv state: std.sync.Mutex<State>,
     priv outgoing: std.sync.Channel<Vec<std.bytes.Bytes>>,
     priv capacity: u64
 }
 
-pub fn connect(address: std.sys.SocketAddr, local: vasweft_identity.reference.Identity, expected: str, budget_ms: i64, capacity: u64 = vasweft_rpc.message.MAX_IN_FLIGHT) -> Session needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, vasweft.Error, std.Malformed, vasweft_rpc.Error, std.tasks.Timeout } {
+pub fn connect(address: std.sys.SocketAddr, local: vasweft_identity.reference.Identity, expected: str, budget_ms: i64, capacity: u64 = vasweft_rpc.message.MAX_IN_FLIGHT) -> Connection needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, vasweft.Error, std.Malformed, vasweft_rpc.Error, std.tasks.Timeout } {
     if !valid_budget(budget_ms) || !vasweft_identity.reference.valid_name(expected) || capacity == 0 || capacity > vasweft_rpc.message.MAX_IN_FLIGHT { fail vasweft_rpc.Error.Configuration }
     let dial = std.os.Timespec { sec: budget_ms / 1000, nsec: (budget_ms % 1000) * 1000000 }
     let fd = std.sys.Net.connect(address, .Some(dial))?
@@ -37,8 +47,16 @@ pub fn connect(address: std.sys.SocketAddr, local: vasweft_identity.reference.Id
         if remote.name != expected { fail vasweft_rpc.Error.WrongPeer }
         remote
     }
-    Session { fd, remote, state: std.sync.Mutex.new(State { pending: Vec.new<Pending>() }), outgoing: std.sync.Channel.new<Vec<std.bytes.Bytes>>(capacity), capacity }
+    Connection { fd, remote, capacity }
 }
+/// Abandon a completed handshake without allocating request state or a pump.
+pub fn Connection.close(move c: Connection) needs { std.sys.Net } {
+    let Connection { fd, remote: _, capacity: _ } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Exact identity learned during the handshake, returned as a value copy.
+pub fn Session.peer_identity(s: Session) -> vasweft_identity.reference.Identity { s.remote.clone() }
 
 priv fn unknown(id: u64) -> vasweft_rpc.message.Response {
     vasweft_rpc.message.Response { id, status: .Unknown, generation: 0, payload: std.bytes.Bytes.new() }
@@ -50,7 +68,7 @@ priv fn finish(move entry: Pending, move response: vasweft_rpc.message.Response)
 }
 /// Close admission and complete every unresolved request. The connection owner
 /// joins the pump before consuming the session; no new work can enter afterward.
-pub fn Session.stop(s: Session) {
+priv fn Session.stop(s: Session) {
     s.state.with { mut state =>
         state.closed = true
         s.outgoing.close()
@@ -62,7 +80,7 @@ pub fn Session.stop(s: Session) {
         }
     }
 }
-pub fn Session.close(move s: Session) needs { std.sys.Net } {
+priv fn Session.close(move s: Session) needs { std.sys.Net } {
     s.stop()
     let Session { fd, remote: _, state, outgoing, capacity: _ } = move s
     let State { next: _, closed: _, pending } = std.sync.Mutex.into_inner(move state)
@@ -148,7 +166,7 @@ priv fn write_requests(fd: std.os.Fd, outgoing: std.sync.Channel<Vec<std.bytes.B
 }
 /// Run exactly once in the owning scope, alongside callers. Failure of either
 /// transport direction cancels the other and resolves pending calls as Unknown.
-pub fn Session.run(s: Session) needs { std.sys.Net, std.tasks.Tasks } {
+priv fn Session.run(s: Session) needs { std.sys.Net, std.tasks.Tasks } {
     defer s.stop()
     let _ = race {
         { let _result: Option<()> = try read_responses(s.fd, s.state) },
@@ -156,11 +174,13 @@ pub fn Session.run(s: Session) needs { std.sys.Net, std.tasks.Tasks } {
     }
 }
 
-/// Consume a connected session and run its single pump alongside the body.
+/// Consume a connected owner and run its single pump alongside the body.
 /// Join the pump before closing the descriptor. The callback borrows the
 /// session and must finish or transfer its own tickets before returning.
 /// Express a callback failure as a result; it is not a remote rollback.
-pub fn Session.with_running<T: ?Discard>(move s: Session, body: Session -> T from { body }) -> T needs { std.sys.Net, std.tasks.Tasks } {
+pub fn Connection.with_running<T: ?Discard>(move c: Connection, body: Session -> T from { body }) -> T needs { std.sys.Net, std.tasks.Tasks } {
+    let Connection { fd, remote, capacity } = move c
+    let s = Session { fd, remote, state: std.sync.Mutex.new(State { pending: Vec.new<Pending>() }), outgoing: std.sync.Channel.new<Vec<std.bytes.Bytes>>(capacity), capacity }
     defer Session.close(move s)
     scope {
         let pump = fork { s.run() }
@@ -266,9 +286,9 @@ pub struct Peer { pub name: str, pub address: std.sys.SocketAddr }
 /// The budget applies to each phase. No automatic retry is performed.
 pub fn invoke_named(peer: Peer, local: vasweft_identity.reference.Identity, service: str, payload: [u8], budget_ms: i64) -> vasweft_service.Outcome needs { std.sys.Net, std.tasks.Tasks } {
     if !valid_budget(budget_ms) || !vasweft_identity.reference.valid_name(service) || payload.len() > vasweft_service.MAX_PAYLOAD { return vasweft_service.rejected(.Invalid) }
-    let connected: Option<Session> = try connect(peer.address, local, peer.name, budget_ms)
+    let connected: Option<Connection> = try connect(peer.address, local, peer.name, budget_ms)
     let .Some(session) = move connected else { return vasweft_service.rejected(.Unavailable) }
-    Session.with_running(move session) { session =>
+    Connection.with_running(move session) { session =>
         let submitted: Option<Ticket> = try session.submit(resolve(session, service))
         let .Some(ticket) = move submitted else { return vasweft_service.rejected(.Unavailable) }
         let response = ticket.wait(budget_ms.to_u64() * 1000000)
@@ -299,9 +319,9 @@ pub fn Session.catalog(s: Session, budget_ms: i64) -> Option<vasweft_identity.en
 /// incarnation at this address is rejected before any application submission.
 pub fn invoke_exact(peer: Peer, local: vasweft_identity.reference.Identity, endpoint: vasweft_identity.reference.Endpoint, payload: [u8], budget_ms: i64) -> vasweft_service.Outcome needs { std.sys.Net, std.tasks.Tasks } {
     if peer.name != endpoint.node.name || !valid_budget(budget_ms) || payload.len() > vasweft_service.MAX_PAYLOAD { return vasweft_service.rejected(.Invalid) }
-    let connected: Option<Session> = try connect(peer.address, local, peer.name, budget_ms)
+    let connected: Option<Connection> = try connect(peer.address, local, peer.name, budget_ms)
     let .Some(session) = move connected else { return vasweft_service.rejected(.Unavailable) }
-    Session.with_running(move session) { session =>
+    Connection.with_running(move session) { session =>
         let bytes = std.bytes.Bytes.new()
         bytes.push_bytes(payload)
         session.invoke(endpoint, move bytes, budget_ms)

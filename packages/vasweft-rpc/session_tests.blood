@@ -3,7 +3,7 @@ namespace vasweft_rpc.client
 // Exercise the production reader, writer, admission and correlation over an
 // actual loopback connection. Gates establish overlap, not relative sleeps.
 priv layer Gated(n: vasweft_service.Node<vasweft_service.Direct>, entered: std.sync.Channel<u8>, first: std.sync.Channel<bool>, second: std.sync.Channel<bool>): vasweft_service.Remote {
-    fn identity() -> vasweft_identity.reference.Identity { n.identity.clone() }
+    fn identity() -> vasweft_identity.reference.Identity { n.identity() }
     fn resolve(name: str) -> Option<vasweft_identity.reference.Endpoint> { n.resolve(name) }
     fn invoke(endpoint: vasweft_identity.reference.Endpoint, payload: [u8]) -> vasweft_service.Outcome {
         n.invoke(endpoint, payload, { _binding, _name, _generation, data =>
@@ -68,21 +68,30 @@ priv fn exercise(s: Session, entered: std.sync.Channel<u8>, first: std.sync.Chan
     started && full && cleared.is_some() && other && alive
 }
 
-priv fn native_overlap() -> bool needs { std.sys.Net, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, std.Malformed, vasweft.Error, vasweft_service.Error, vasweft_rpc.Error, vasweft_identity.endpoint.Error, std.tasks.Timeout } {
+// Transfer only the independently owned completion, not the session. It
+// must resolve Unknown when the running scope ends with this call admitted.
+priv fn pending_at_exit(s: Session, ref: vasweft_identity.reference.Endpoint, entered: std.sync.Channel<u8>) -> Option<Ticket> {
+    let submitted: Option<Ticket> = try s.submit(one_byte(ref, 1))
+    let .Some(ticket) = move submitted else { return .None }
+    if !(entered.recv_timeout(2000000000) is .Ok(1u8)) { ticket.abandon(); return .None }
+    .Some(move ticket)
+}
+
+priv fn native_overlap() -> bool needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, std.Malformed, vasweft.Error, vasweft_service.Error, vasweft_rpc.Error, vasweft_identity.endpoint.Error, std.tasks.Timeout } {
     let entered = std.sync.Channel.new<u8>(2)
     defer { entered.close(); std.sync.Channel.release(move entered) }
     let first = std.sync.Channel.new<bool>(1)
     defer { first.close(); std.sync.Channel.release(move first) }
     let second = std.sync.Channel.new<bool>(1)
     defer { second.close(); std.sync.Channel.release(move second) }
-    let n = vasweft_service.node<vasweft_service.Direct>("server", 1, vasweft_service.Limits { executions: 2, watchers: 0 })?
+    let n = vasweft_service.node<vasweft_service.Direct>(vasweft_identity.reference.Identity { name: "server", incarnation: vasweft_identity.reference.Incarnation { high: 1, low: 1 } }, 1, vasweft_service.Limits { executions: 2, watchers: 0 })?
     defer vasweft_service.Node.close(move n)
     let lease = n.register("work", vasweft_service.Direct {})?
     defer vasweft_service.EndpointLease.retire(move lease)
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener)?
-    let local = vasweft_identity.reference.Identity { name: "caller", incarnation: vasweft_service.fresh_incarnation()? }
+    let local = vasweft_identity.reference.Identity { name: "caller", incarnation: vasweft_identity.reference.Incarnation { high: 1, low: 2 } }
     run_overlap(n, entered, first, second, listener, port, local)?
 }
 
@@ -92,23 +101,32 @@ priv fn run_overlap(n: vasweft_service.Node<vasweft_service.Direct>, entered: st
     provide { Gated(n, entered, first, second), vasweft_service.Catalog.Disabled } {
         scope {
             let server = fork {
-                let accepted: Option<std.os.Fd> = try std.sys.Net.accept(listener)
-                if (move accepted) is .Some(fd) {
-                    defer std.sys.Net.close_quiet(move fd)
-                    let _result: Option<()> = try vasweft_rpc.serve_connection(fd, vasweft_rpc.Limits { per_connection: 2, idle_ms: 10000, work_ms: 8000 })
-                    let _ = stopped.try_send(true)
+                for _ in 0..2 {
+                    let accepted: Option<std.os.Fd> = try std.sys.Net.accept(listener)
+                    if (move accepted) is .Some(fd) {
+                        defer std.sys.Net.close_quiet(move fd)
+                        let _result: Option<()> = try vasweft_rpc.serve_connection(fd, vasweft_rpc.Limits { per_connection: 2, idle_ms: 10000, work_ms: 8000 })
+                        let _ = stopped.try_send(true)
+                    }
                 }
             }
             defer std.tasks.Task.cancel(move server)
-            let s = connect(std.sys.SocketAddr.localhost(port), local, "server", 2000, 2)?
-            let checked = Session.with_running(move s) { s =>
-                defer { let _ = first.try_send(true); let _ = second.try_send(true) }
+            // A handshaken connection can be closed without creating a pump.
+            let unused = connect(std.sys.SocketAddr.localhost(port), local, "server", 2000, 2)?
+            Connection.close(move unused)
+            if !(stopped.recv_timeout(2000000000) is .Ok(true)) { return false }
+            let .Some(ref) = n.resolve("work") else { return false }
+            let c = connect(std.sys.SocketAddr.localhost(port), local, "server", 2000, 2)?
+            let transferred: Option<Ticket> = Connection.with_running(move c) { s =>
                 let checked: Option<bool> = try exercise(s, entered, first, second)
-                checked ?? false
+                if !(checked ?? false) { return .None }
+                pending_at_exit(s, ref, entered)
             }
-            // The scoped helper must close the socket and release the server
-            // before its owner is cancelled at the end of the enclosing scope.
-            checked && stopped.recv_timeout(2000000000) is .Ok(true)
+            let .Some(ticket) = move transferred else { return false }
+            // The admitted caller outlives the connection owner only as an
+            // independent completion. Shutdown must deliver uncertainty.
+            let response = ticket.wait(2000000000)
+            response.status == .Unknown && stopped.recv_timeout(2000000000) is .Ok(true)
         }
     }
 }
@@ -116,7 +134,7 @@ priv fn run_overlap(n: vasweft_service.Node<vasweft_service.Direct>, entered: st
 @tag("rpc_contract")
 @timeout(ms: 15000)
 test "native session overlaps admitted work and reclaims abandoned correlation" {
-    provide { std.sys.Net.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
         assert native_overlap()?
     }
 }

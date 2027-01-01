@@ -24,8 +24,8 @@ fn increment(resource: Resource) -> Reading {
 fn read(resource: Resource) -> u64 {
     match resource { .Fixed(n) => n, .Meter(meter) => meter.with_mutex { mut total => total } }
 }
-fn run() -> bool needs { std.sys.Random } fails { vasweft_service.Error, vasweft_identity.endpoint.Error, std.os.Errno } {
-    let owner = vasweft_service.node<Resource>("instruments", 2, vasweft_service.Limits { executions: 2, watchers: 0 })?
+fn run() -> bool fails { vasweft_service.Error, vasweft_identity.endpoint.Error } {
+    let owner = vasweft_service.node<Resource>(vasweft_identity.reference.Identity { name: "instruments", incarnation: vasweft_identity.reference.Incarnation { high: 1, low: 1 } }, 2, vasweft_service.Limits { executions: 2, watchers: 0 })?
     defer vasweft_service.Node.close(move owner)
     let fixed = Resource.Fixed(42)
     defer vasweft_service.Binding.release(move fixed)
@@ -50,7 +50,7 @@ fn run() -> bool needs { std.sys.Random } fails { vasweft_service.Error, vasweft
             owner.admit(reference, read) is .Ok(0) && owner.admit(stable, read) is .Ok(42)
     })?
 }
-pub fn main() -> u8 needs { std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, vasweft_service.Error, vasweft_identity.endpoint.Error, std.os.Errno } {
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, vasweft_service.Error, vasweft_identity.endpoint.Error } {
     if !run()? { return 1 }
     std.sys.Stdio.write_out("independent bindings: typed admission; scoped retirement; sibling retained\n")?
     0

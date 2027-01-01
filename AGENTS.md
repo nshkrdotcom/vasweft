@@ -8,8 +8,8 @@ standard source and dependency implementations before writing abstractions.
 - Keep `vasweft_identity` capability-free, including exact reference values
   and the canonical codec. Keep `vasweft_execution` independent
   of networking, serialization, actors and application messages.
-- `vasweft_service` owns random owner incarnation generation, exact-reference typed admission, generic bindings,
-  remote outcomes and optional catalog observation, independently of Net. `vasweft_rpc` owns
+- `vasweft_service` owns application-selected immutable owner identity, exact-reference typed admission, generic bindings,
+  remote outcomes and optional catalog observation, independently of Net and Random. Callers choose non-reused incarnations; native applications draw fresh entropy. `vasweft_rpc` owns
   native wire mapping and TCP sessions. Never require byte mailboxes for typed
   local execution. Use application-owned bindings and `Remote` layers. Select
   `Catalog` independently; disabled observation rejects requests and zero
@@ -32,7 +32,7 @@ standard source and dependency implementations before writing abstractions.
 Keep application work and network I/O outside registry locks. Retain exact
 bindings under synchronization, release owned handles, bound admissions and
 join task scopes. Cancellation releases admitted ownership, but is not rollback.
-Abandoned tickets retain correlation until reply or session closure. Select
+Abandoned tickets retain correlation until reply or session closure. A linear handshaken Connection is consumed into one scoped Session pump or closed unused; never expose competing public pump starts. Select
 replacement policy independently; explicit cancellation does not restart.
 Separate pre-admission rejection, completion and uncertainty;
 never retry potentially completed mutations automatically. No promise of native

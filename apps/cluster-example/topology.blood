@@ -17,13 +17,13 @@ priv fn show(event: vasweft_topology.Event) needs { std.sys.Stdio } fails { std.
 /// The user owns termination; overflow returns an explicit fresh baseline.
 pub fn watch(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.os.Errno, std.sys.IoError, vasweft_topology.Error } {
     let .Some(peers) = cluster_example.discovery.peers(args, 2) else { return 2 }
-    if peers.is_empty() || !vasweft_identity.reference.valid_name(args[1]) { return 2 }
+    if peers.is_empty() { return 2 }
     let t = vasweft_topology.topology<std.sys.SocketAddr>(peers.len())?
     defer vasweft_topology.Topology.close(move t)
     let (sub, _) = t.subscribe()
     defer vasweft_topology.Subscription.close(move sub)
     for peer in peers { t.configure(peer)? }
-    let local = vasweft_identity.reference.Identity { name: args[1].clone(), incarnation: vasweft_service.fresh_incarnation()? }
+    let local = vasweft_identity.reference.identity_from_entropy(args[1], std.sys.Random.bytes(16)?.view_of()) ?? { return 2 }
     scope {
         let observer = fork { vasweft_topology_rpc.run(t, local)? }
         defer std.tasks.Task.cancel(move observer)

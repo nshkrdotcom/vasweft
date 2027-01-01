@@ -11,8 +11,8 @@ Package {
     name: "stateless_service", version: "0.1.0", entry: "stateless_service.main",
     toolchain: "0.0.29", caps: [.Net, .Random, .Scheduler, .Stdio, .Env],
     deps: [
-        Dep { name: "vasweft_rpc", source: .Git { url: "REPOSITORY_URL", rev: "PUBLISHED_COMMIT", path: "packages/vasweft-rpc" }, caps: [.Net, .Random, .Scheduler] },
-        Dep { name: "vasweft_service", source: .Git { url: "REPOSITORY_URL", rev: "PUBLISHED_COMMIT", path: "packages/vasweft-service" }, caps: [.Random, .Scheduler] },
+        Dep { name: "vasweft_rpc", source: .Git { url: "REPOSITORY_URL", rev: "PUBLISHED_COMMIT", path: "packages/vasweft-rpc" }, caps: [.Net, .Scheduler] },
+        Dep { name: "vasweft_service", source: .Git { url: "REPOSITORY_URL", rev: "PUBLISHED_COMMIT", path: "packages/vasweft-service" }, caps: [.Scheduler] },
         Dep { name: "vasweft_identity", source: .Git { url: "REPOSITORY_URL", rev: "PUBLISHED_COMMIT", path: "packages/vasweft-identity" }, caps: [] },
         Dep { name: "vasweft", source: .Git { url: "REPOSITORY_URL", rev: "PUBLISHED_COMMIT", path: "packages/vasweft" }, caps: [.Net] }
     ]

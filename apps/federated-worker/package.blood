@@ -1,4 +1,4 @@
 Package {
     name: "federated_worker", version: "0.1.0", entry: "federated_worker.main", caps: [.Net, .Random, .Scheduler, .Stdio, .Env],
-    deps: [Dep { name: "worker_projection", caps: [.Random, .Scheduler] }, Dep { name: "vasweft_rpc", caps: [.Net, .Random, .Scheduler] }, Dep { name: "vasweft_service", caps: [.Random, .Scheduler] }, Dep { name: "vasweft_identity", caps: [] }, Dep { name: "vasweft", caps: [.Net] }, Dep { name: "shunt", caps: [.Net, .Random] }, Dep { name: "shunt_runtime", caps: [.Net, .Random, .Scheduler] }]
+    deps: [Dep { name: "worker_projection", caps: [.Scheduler] }, Dep { name: "vasweft_rpc", caps: [.Net, .Scheduler] }, Dep { name: "vasweft_service", caps: [.Scheduler] }, Dep { name: "vasweft_identity", caps: [] }, Dep { name: "vasweft", caps: [.Net] }, Dep { name: "shunt", caps: [.Net, .Random] }, Dep { name: "shunt_runtime", caps: [.Net, .Random, .Scheduler] }]
 }

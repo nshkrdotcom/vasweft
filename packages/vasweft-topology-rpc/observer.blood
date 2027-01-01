@@ -27,14 +27,14 @@ priv fn watch_session(t: vasweft_topology.Topology<std.sys.SocketAddr>, slot: u6
         let _ = report(t, slot, epoch, .NoCatalog)
         return false
     }
-    if !report(t, slot, epoch, .Observed(vasweft_topology.Catalog { owner: session.remote.clone(), snapshot: initial.clone() })) { return false }
+    if !report(t, slot, epoch, .Observed(vasweft_topology.Catalog { owner: session.peer_identity(), snapshot: initial.clone() })) { return false }
     let revision = initial.revision
     while !std.tasks.scope_cancelled() {
         let .Some(probe) = t.issue(slot, epoch) else { return true }
         match session.watch(revision, limits.watch_ms, limits.budget_ms) {
             .Changed(snapshot) => {
                 revision = snapshot.revision
-                t.apply(probe, .Observed(vasweft_topology.Catalog { owner: session.remote.clone(), snapshot }))
+                t.apply(probe, .Observed(vasweft_topology.Catalog { owner: session.peer_identity(), snapshot }))
             },
             .Unchanged(_) => {},
             .Busy => {
@@ -57,7 +57,7 @@ priv fn connect_and_watch(t: vasweft_topology.Topology<std.sys.SocketAddr>, slot
         .Ok(s) => move s,
         .Err(health) => { let _ = report(t, slot, view.epoch, health); return false }
     }
-    vasweft_rpc.client.Session.with_running(move session) { running => watch_session(t, slot, view.epoch, running, limits) }
+    vasweft_rpc.client.Connection.with_running(move session) { running => watch_session(t, slot, view.epoch, running, limits) }
 }
 /// Deterministic, bounded backoff. This is observer policy, not a scheduler.
 /// The per-node incarnation and attempt ordinal desynchronize retrying peers.

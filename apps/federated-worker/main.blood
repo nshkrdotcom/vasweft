@@ -21,7 +21,8 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.
     let .Some(config) = federated_worker.federation.config(args[2], args[3]) else { return 2 }
     let address = std.sys.SocketAddr.parse(args[1])?
     if address.ip().text() != "127.0.0.1" { return 2 }
-    let n = vasweft_service.node<worker_projection.Binding>(args[0], 1, vasweft_service.Limits { watchers: 0 })?
+    let identity = vasweft_identity.reference.identity_from_entropy(args[0], std.sys.Random.bytes(16)?.view_of()) ?? { fail vasweft_service.Error.Configuration }
+    let n = vasweft_service.node<worker_projection.Binding>(identity, 1, vasweft_service.Limits { watchers: 0 })?
     defer vasweft_service.Node.close(move n)
     let listener = std.sys.Net.listen(address, std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)

@@ -47,26 +47,26 @@ priv fn notify(move changed: Option<std.sync.Shared<std.sync.WaitFlag>>) {
 }
 /// Catalog and optional execution bindings are one atomic owner-local state.
 /// Watches have their own permits and one-shot revision notifications.
-pub struct Node<B> {
-    pub identity: vasweft_identity.reference.Identity,
+@sealed pub struct Node<B> {
+    priv identity: vasweft_identity.reference.Identity,
     priv names: std.sync.Shared<std.sync.Mutex<RegistryState<B>>>,
     priv permits: std.sync.Semaphore,
     priv watchers: std.sync.Semaphore,
     priv limits: Limits
 }
-/// Random generation is an owner policy; reference values are capability-free.
-pub fn fresh_incarnation() -> vasweft_identity.reference.Incarnation needs { std.sys.Random } fails { std.os.Errno } {
-    let bytes = std.sys.Random.bytes(16)?
-    vasweft_identity.reference.Incarnation { high: std.bytes.load_u64_be(bytes.view_of(), 0), low: std.bytes.load_u64_be(bytes.view_of(), 8) }
-}
-
-pub fn node<B: ?Discard + std.Portable + std.Storable + Binding>(name: str, capacity: u64, limits: Limits = Limits {}) -> Node<B> needs { std.sys.Random } fails { Error, vasweft_identity.endpoint.Error, std.os.Errno } {
-    if !vasweft_identity.reference.valid_name(name) || !valid_limits(limits) || capacity > vasweft_service.MAX_SERVICES { fail .Configuration }
-    let identity = vasweft_identity.reference.Identity { name: name.clone(), incarnation: vasweft_service.fresh_incarnation()? }
+/// Construct an owner with application-selected incarnation identity. The
+/// caller MUST NOT reuse an identity across distinct owner lifetimes whose
+/// references could coexist. Use fresh entropy for independently running peers;
+/// a local application may instead select a non-reused deterministic identity.
+pub fn node<B: ?Discard + std.Portable + std.Storable + Binding>(identity: vasweft_identity.reference.Identity, capacity: u64, limits: Limits = Limits {}) -> Node<B> fails { Error, vasweft_identity.endpoint.Error } {
+    if !vasweft_identity.reference.valid_name(identity.name) || !valid_limits(limits) || capacity > vasweft_service.MAX_SERVICES { fail .Configuration }
     let registry = vasweft_identity.endpoint.registry(capacity)?
     let changed: Option<std.sync.Shared<std.sync.WaitFlag>> = if limits.watchers == 0 { .None } else { .Some(std.sync.Shared.new(std.sync.WaitFlag.new())) }
-    Node<B> { identity, names: std.sync.Shared.new_mutex(RegistryState<B> { registry, bindings: Vec.new<Bound<B>>(), changed }), permits: std.sync.Semaphore.new(limits.executions), watchers: std.sync.Semaphore.new(limits.watchers), limits }
+    Node<B> { identity: identity.clone(), names: std.sync.Shared.new_mutex(RegistryState<B> { registry, bindings: Vec.new<Bound<B>>(), changed }), permits: std.sync.Semaphore.new(limits.executions), watchers: std.sync.Semaphore.new(limits.watchers), limits }
 }
+/// Return a value copy of the fixed owner identity. There is no setter.
+pub fn Node.identity<B: ?Discard + std.Portable + std.Storable + Binding>(n: Node<B>) -> vasweft_identity.reference.Identity { n.identity.clone() }
+
 /// Linear owner-issued registration token. A remote reference is not a lease.
 /// Owners must consume the lease, normally with a scoped deferred retirement.
 @sealed pub linear struct EndpointLease<B> {

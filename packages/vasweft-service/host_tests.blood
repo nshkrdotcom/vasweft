@@ -1,5 +1,9 @@
 namespace vasweft_service
 
+priv fn test_identity(name: str, serial: u64 = 1) -> vasweft_identity.reference.Identity {
+    vasweft_identity.reference.Identity { name: name.clone(), incarnation: vasweft_identity.reference.Incarnation { high: 1, low: serial } }
+}
+
 priv fn contract_echo(_binding: Direct, _name: str, _generation: u64, payload: [u8]) -> Outcome {
         let bytes = std.bytes.Bytes.new()
         bytes.push_bytes(payload)
@@ -10,7 +14,7 @@ priv fn contract_echo(_binding: Direct, _name: str, _generation: u64, payload: [
 test "owner leases and alternate projections share exact admission fencing" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, std.tasks.Tasks.Deterministic } {
         std.sim.Env.seed(72)
-        let n = node<Direct>("one", 2)?
+        let n = node<Direct>(test_identity("one"), 2)?
         defer Node.close(move n)
         let lease = n.register("work", Direct {})?
         let ref = lease.reference()
@@ -35,7 +39,7 @@ test "owner leases and alternate projections share exact admission fencing" {
 test "revision watches distinguish unchanged empty and changed catalogs" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
         std.sim.Env.seed(73)
-        let n = node<Direct>("watch", 2)?
+        let n = node<Direct>(test_identity("watch"), 2)?
         defer Node.close(move n)
         assert n.watch(0, 1) is .Unchanged(0)
         assert n.watch(1, 1) is .Invalid
@@ -74,14 +78,14 @@ priv fn probe(marker: str, releases: std.sync.Channel<str>) -> ProbeBinding {
 }
 priv fn marker(binding: ProbeBinding) -> str { binding.resource.with_mutex { mut r => r.marker.clone() } }
 
-priv fn admitted_retirement() -> bool needs { std.sys.Random, std.tasks.Tasks } fails { Error, vasweft_identity.endpoint.Error, std.os.Errno } {
+priv fn admitted_retirement() -> bool needs { std.tasks.Tasks } fails { Error, vasweft_identity.endpoint.Error } {
     let releases = std.sync.Channel.new<str>(2)
     defer { releases.close(); std.sync.Channel.release(move releases) }
     let entered = std.sync.Channel.new<bool>(1)
     defer { entered.close(); std.sync.Channel.release(move entered) }
     let gate = std.sync.Channel.new<bool>(1)
     defer { gate.close(); std.sync.Channel.release(move gate) }
-    let n = node<ProbeBinding>("binding-test", 1, Limits { executions: 2 })?
+    let n = node<ProbeBinding>(test_identity("binding-test"), 1, Limits { executions: 2 })?
     defer Node.close(move n)
     let initial = probe("old", releases)
     let registered: Option<EndpointLease<ProbeBinding>> = try n.register("work", initial)
@@ -125,19 +129,19 @@ test "retirement fences new admission while the old resource remains owned" {
 }
 @tag("local_execution")
 test "native typed admission retains exact retired resources" {
-    provide { std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks } {
         assert admitted_retirement()?
     }
 }
 
-priv fn cancelled_admission() -> bool needs { std.sys.Random, std.tasks.Tasks } fails { Error, vasweft_identity.endpoint.Error, std.os.Errno } {
+priv fn cancelled_admission() -> bool needs { std.tasks.Tasks } fails { Error, vasweft_identity.endpoint.Error } {
     let released = std.sync.Channel.new<str>(2)
     defer { released.close(); std.sync.Channel.release(move released) }
     let entered = std.sync.Channel.new<bool>(1)
     defer { entered.close(); std.sync.Channel.release(move entered) }
     let gate = std.sync.Channel.new<bool>(1)
     defer { gate.close(); std.sync.Channel.release(move gate) }
-    let n = node<ProbeBinding>("cancel-test", 2, Limits { executions: 1, watchers: 0 })?
+    let n = node<ProbeBinding>(test_identity("cancel-test"), 2, Limits { executions: 1, watchers: 0 })?
     defer Node.close(move n)
     let initial = probe("cancelled", released)
     let registered: Option<EndpointLease<ProbeBinding>> = try n.register("first", initial)
@@ -179,7 +183,26 @@ test "cancelled admission joins and releases its retired binding and permit" {
 }
 @tag("local_execution")
 test "native cancellation does not consume sibling admission capacity" {
-    provide { std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks } {
         assert cancelled_admission()?
     }
+}
+
+
+test "caller-selected owner identity fences identical names and generations" {
+    let first = node<Direct>(test_identity("owner", 1), 1, Limits { watchers: 0 })?
+    defer Node.close(move first)
+    let old = first.register("work", Direct {})?
+    defer EndpointLease.retire(move old)
+    let next = node<Direct>(test_identity("owner", 2), 1, Limits { watchers: 0 })?
+    defer Node.close(move next)
+    let replacement = next.register("work", Direct {})?
+    defer EndpointLease.retire(move replacement)
+    let a = old.reference()
+    let b = replacement.reference()
+    assert a.name == b.name && a.generation == b.generation && a.node != b.node
+    assert first.identity() == a.node && next.identity() == b.node
+    assert next.admit(a, |_binding| 7u64) is .Err(.Stale)
+    assert first.admit(b, |_binding| 7u64) is .Err(.Stale)
+    assert next.admit(b, |_binding| 7u64) is .Ok(7u64)
 }

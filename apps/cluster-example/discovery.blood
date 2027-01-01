@@ -44,8 +44,7 @@ pub fn inspect(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Random, std.sy
     let .Some(configured) = peers(args, first) else { return 2 }
     let configured: Option<vasweft_topology_rpc.Directory> = try vasweft_topology_rpc.directory(configured)
     let .Some(directory) = configured else { return 2 }
-    if !vasweft_identity.reference.valid_name(args[1]) { return 2 }
-    let local = vasweft_identity.reference.Identity { name: args[1].clone(), incarnation: vasweft_service.fresh_incarnation()? }
+    let local = vasweft_identity.reference.identity_from_entropy(args[1], std.sys.Random.bytes(16)?.view_of()) ?? { return 2 }
     let observations = directory.refresh(local, 3000)
     if args[0] == "discover" {
         for observation in observations {

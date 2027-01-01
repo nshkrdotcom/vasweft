@@ -28,10 +28,10 @@ networking, supervision or persistence is required for every application.
 | `vasweft_identity` | None | Named owner-local registry, generations, revisions, exact reference values and canonical encoding |
 | `vasweft_execution` | Scheduler | Bounded replacement policy over joined typed incarnations |
 | `vasweft` | Net | Bounded framing, byte cursor and sequential native protocol |
-| `vasweft_service` | Random, Scheduler | Owner incarnation generation, typed binding ownership, admission, remote outcomes and optional catalog observation; no Net |
-| `vasweft_rpc` | Net, Random, Scheduler | Native wire envelopes, TCP connection ownership, concurrent sessions and correlation |
+| `vasweft_service` | Scheduler | Application-selected owner identity, typed binding ownership, admission, remote outcomes and optional catalog observation; no Net or Random |
+| `vasweft_rpc` | Net, Scheduler | Native wire envelopes, TCP connection ownership, concurrent sessions and correlation |
 | `vasweft_topology` | Scheduler | Typed locators, stamped observations, selection, event journal and scoped observation; no Net, Random or RPC |
-| `vasweft_topology_rpc` | Net, Random, Scheduler | Optional TCP observation adapter, explicit refresh and continuous watches |
+| `vasweft_topology_rpc` | Net, Scheduler | Optional TCP observation adapter, explicit refresh and continuous watches |
 | `shunt` | Net, Random | EPMD, cookie authentication, ETF and supported Erlang distribution |
 | `shunt_runtime` | Net, Random, Scheduler | Optional Shunt projection of the same remote service |
 | `pulse` (vendored upstream) | Scheduler | Optional typed actors, bounded delivery and dedicated/pooled execution |
@@ -206,7 +206,14 @@ the registration on scope exit. Return callback failures as values; use
 `register` and `EndpointLease.retire` for explicit failure propagation or
 custom lifetime ownership. The reference types and canonical codec are in
 `vasweft_identity.reference`; equality compares all exact identity fields.
-Only owner incarnation generation uses the service's Random effect.
+`node` takes an application-selected `Identity`; its identity cannot be
+changed after construction. The caller must not reuse an incarnation for the
+same owner name across distinct lifetimes whose references could coexist.
+Networked reference applications draw 16 fresh bytes from `std.sys.Random`
+and use the pure `vasweft_identity.reference.identity_from_entropy` helper.
+A local application may choose a distinct deterministic identity instead.
+The helper validates the name and byte length, not the quality or uniqueness
+of the entropy. Service admission itself requires no Random effect.
 Admission does not itself promise acceptance by a worker. A heterogeneous host uses its own linear enum of
 binding choices. `Remote` is a shareable effect service consumed by TCP and Shunt;
 it does not select an execution engine. `Catalog` is a separate effect selected
@@ -230,12 +237,16 @@ before converting to signed nanoseconds. Default
 limits: 16 connection owners, 8 workers per connection, 32 global execution
 permits, 32 pending requests, 8 watchers when selected, 30 s idle and 10 s work/write budgets.
 The caller owns listeners and leases and joins their scopes. For ordinary client
-composition, `vasweft_rpc.client.Session.with_running(move session) { running => ... }`
-consumes a connected session, runs its pump alongside the callback, cancels and
-joins the pump, and closes the socket before returning. The callback borrows
-`running`; it must consume or transfer every ticket it owns and return failures
-as values. For custom task ownership and failure propagation, the explicit
-`Session.run` / `Session.close` pair remains available. Both native RPC and
+composition, `connect` returns a linear `Connection`, which owns the
+handshaken socket but no pending-request state. Consume it using
+`vasweft_rpc.client.Connection.with_running(move connection) { running => ... }`,
+which creates a single pump, cancels and joins it, and closes the socket before
+returning. The callback borrows the sealed `Session`; `peer_identity()` returns
+a value copy. Pump start, stop and session disposal are private. An unused
+connection can be consumed by `Connection.close`. The callback must consume or
+transfer its independently owned tickets and return failures as values. A
+pending transferred ticket resolves to Unknown when the connection ends, unless
+a reply has already arrived. Both native RPC and
 Shunt serialize only the blocking accept on each listener; accepted connections
 retain concurrent independent owners.
 
@@ -402,7 +413,14 @@ IPv4 loopback-only.
 
 `blood test` executes Vasweft's actual framing and native responder through the standard library's `std.sim.SimHost`. Tests cover split/coalesced frames, a partition with no delivery followed by healing and a fresh connection, and strict replay of a nonempty jitter tape across two native exchanges. New native
 simulator cases cover coalesced batches and full-reply validation. A further simulated TCP test exercises two Shunt requests on one socket and
-rejects a stale creation identifier and a reply to the previous synthetic PID. No separate simulation networking stack is maintained. Concurrent production RPC session simulation remains unqualified: the Turn 038 production SimHost reproducer reached execution after a layer borrow correction but failed an assertion. The controlled same-session overlap contract uses real native TCP.
+rejects a stale creation identifier and a reply to the previous synthetic PID. No separate simulation networking stack is maintained. Concurrent production RPC session simulation remains unqualified. The
+Turn 044 production overlap probe with SimHost propagates a simulated I/O
+failure. The pinned SimNet implementation returns WouldBlock even for a blocking
+listener/read with nothing ready; this differs from the blocking Live layer.
+The primitive behavior is independently reproduced with the native test engine
+(the VM refuses that primitive probe). No simulated success, alternate runtime,
+or production polling workaround is claimed. The controlled same-session
+contract uses real native TCP.
 
 ## Limits / safety
 

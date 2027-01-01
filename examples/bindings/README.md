@@ -1,7 +1,7 @@
 # Independent typed bindings
 
 This consumer uses only `vasweft_identity` and `vasweft_service`. It selects
-no actors, network transport, serialization operations or topology. One
+no actors, network transport, randomness, serialization operations or topology. The example selects an explicit identity for its single local lifetime; independent remote owners must use fresh non-reused incarnations. One
 application-defined linear enum binds a constant and a mutable shared
 resource. Calls have typed results. The example demonstrates rejection of a
 duplicate registration without running its callback, scoped retirement,
@@ -29,10 +29,10 @@ same accessible repository URL and full published source revision:
 ```blood
 Package {
     name: "bindings", version: "0.1.0", entry: "bindings.main",
-    toolchain: "0.0.29", caps: [.Random, .Scheduler, .Stdio],
+    toolchain: "0.0.29", caps: [.Scheduler, .Stdio],
     deps: [
         Dep { name: "vasweft_identity", source: .Git { url: "REPOSITORY_URL", rev: "PUBLISHED_COMMIT", path: "packages/vasweft-identity" }, caps: [] },
-        Dep { name: "vasweft_service", source: .Git { url: "REPOSITORY_URL", rev: "PUBLISHED_COMMIT", path: "packages/vasweft-service" }, caps: [.Random, .Scheduler] }
+        Dep { name: "vasweft_service", source: .Git { url: "REPOSITORY_URL", rev: "PUBLISHED_COMMIT", path: "packages/vasweft-service" }, caps: [.Scheduler] }
     ]
 }
 ```
