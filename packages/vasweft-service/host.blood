@@ -130,26 +130,51 @@ pub fn Node.close<B: ?Discard + std.Portable + std.Storable + Binding>(move n: N
     std.sync.Shared.release_mutex_with(move names, |move state| { close_registry(move state) })
 }
 
+/// Shared admission for exact and owner-local named selection. A missing
+/// current name is distinct from an obsolete exact reference. Select and
+/// retain the binding under the same lock; never follow a replacement after
+/// admitting a binding. Cancellation observed before selection rejects work.
+priv fn admit_target<B: ?Discard + std.Portable + std.Storable + Binding, T: ?Discard>(n: Node<B>, name: str, expected: Option<u64>, use_binding: (B, vasweft_identity.reference.Endpoint) -> T from { use_binding }) -> std.Result<T, Rejection> {
+    if !vasweft_identity.reference.valid_name(name) || expected == .Some(0u64) { return .Err(.Invalid) }
+    if std.tasks.scope_cancelled() { return .Err(.Unavailable) }
+    if !n.permits.try_acquire_one() { return .Err(.Busy) }
+    defer n.permits.release(1)
+    let selected: std.Result<(u64, B), Rejection> = n.names.with_mutex { mut state =>
+        if std.tasks.scope_cancelled() { return .Err(.Unavailable) }
+        let .Some(generation) = state.registry.resolve(name) else { return .Err(if expected.is_some() { Rejection.Stale } else { Rejection.Missing }) }
+        if expected.is_some() && expected != .Some(generation) { return .Err(.Stale) }
+        for i in 0..state.bindings.len_linear() {
+            let b = state.bindings[i]
+            if b.generation == generation { return .Ok((generation, Binding.retain(b.value))) }
+        }
+        .Err(.Unavailable)
+    }
+    match move selected {
+        .Ok(value) => {
+            let (generation, binding) = move value
+            defer Binding.release(move binding)
+            let endpoint = vasweft_identity.reference.Endpoint { node: n.identity.clone(), name: name.clone(), generation }
+            .Ok(use_binding(binding, endpoint))
+        },
+        .Err(cause) => .Err(cause)
+    }
+}
+
 /// Scoped exact-reference admission, independent of payload and result type.
 /// The permit and retained binding live until the callback returns (including
 /// cancellation cleanup). Retirement fences future admission, not this borrow.
 /// A successful admission is not a promise that a worker accepted a message.
 pub fn Node.admit<B: ?Discard + std.Portable + std.Storable + Binding, T: ?Discard>(n: Node<B>, endpoint: vasweft_identity.reference.Endpoint, use_binding: B -> T from { use_binding }) -> std.Result<T, Rejection> {
     if endpoint.node != n.identity { return .Err(.Stale) }
-    if !vasweft_identity.reference.valid_name(endpoint.name) { return .Err(.Invalid) }
-    if !n.permits.try_acquire_one() { return .Err(.Busy) }
-    defer n.permits.release(1)
-    let target: Option<B> = n.names.with_mutex { mut state =>
-        if state.registry.resolve(endpoint.name) != .Some(endpoint.generation) { return .None }
-        for i in 0..state.bindings.len_linear() {
-            let b = state.bindings[i]
-            if b.generation == endpoint.generation { return .Some(Binding.retain(b.value)) }
-        }
-        .None
-    }
-    let .Some(binding) = move target else { return .Err(.Stale) }
-    defer Binding.release(move binding)
-    .Ok(use_binding(binding))
+    admit_target(n, endpoint.name, .Some(endpoint.generation), |binding, _selected| { use_binding(binding) })
+}
+
+/// Select a current local name and retain its exact binding atomically. The
+/// callback receives the actual selected reference; a later replacement does
+/// not redirect this admission. Use admit for previously resolved references.
+/// This is not a retry of an exact remote operation.
+pub fn Node.admit_named<B: ?Discard + std.Portable + std.Storable + Binding, T: ?Discard>(n: Node<B>, name: str, use_binding: (B, vasweft_identity.reference.Endpoint) -> T from { use_binding }) -> std.Result<T, Rejection> {
+    admit_target(n, name, .None, use_binding)
 }
 
 /// Optional byte-service policy. It is not the admission or execution model.

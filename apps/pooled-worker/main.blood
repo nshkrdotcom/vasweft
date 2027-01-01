@@ -15,7 +15,7 @@ priv fn read(r: pulse.Ref<typed_worker.Command>, expected: str) -> bool {
 priv fn exercise() -> bool needs { std.tasks.Tasks } {
     let done = std.sync.Channel.new<typed_worker.Termination>(1)
     defer { done.close(); std.sync.Channel.release(move done) }
-    pulse.pool(2, 8, { mut state: typed_worker.State, move command: typed_worker.Command => typed_worker.handle(mut state, move command, done) }) { pool =>
+    pulse.pool(2, 8, { mut state: typed_worker.State, move command: typed_worker.Command => typed_worker.handle_reporting(mut state, move command, done) }) { pool =>
         let first = pool.start(typed_worker.fresh())
         defer first.release()
         let second = pool.start(typed_worker.fresh())

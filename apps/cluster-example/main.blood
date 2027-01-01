@@ -1,43 +1,68 @@
 namespace cluster_example
 
 /// Discovery is a choice of this composition, not part of invoking a worker.
-priv layer Catalog(n: vasweft_service.Node<worker_projection.Binding>): vasweft_service.Catalog {
+priv layer Catalog(n: vasweft_service.Node<cluster_example.services.Binding>): vasweft_service.Catalog {
     fn snapshot() -> Option<vasweft_identity.endpoint.Snapshot> { .Some(n.catalog()) }
     fn watch(since: u64, wait_ms: u32) -> std.Result<vasweft_service.CatalogChange, vasweft_service.Rejection> { n.watch(since, wait_ms) }
 }
 
-priv fn run_ledger(n: vasweft_service.Node<worker_projection.Binding>, ready: std.sync.Channel<bool>, managed: bool) needs { std.tasks.Tasks } {
-    if !managed { let _ = worker_projection.ledger_incarnation(n, ready, true); return }
+/// The cluster selects a dedicated incarnation and observes terminal intent.
+/// Only this composition selects replacement; the byte adapter does not spawn.
+@derive(Copy)
+priv enum LedgerExit { Ended(typed_worker.Termination), RegistrationFailed, Cancelled }
+priv fn ledger_incarnation(n: vasweft_service.Node<cluster_example.services.Binding>, ready: std.sync.Channel<bool>, announce: bool) -> LedgerExit needs { std.tasks.Tasks } {
+    let done = std.sync.Channel.new<typed_worker.Termination>(1)
+    defer { done.close(); std.sync.Channel.release(move done) }
+    pulse.spawn(typed_worker.fresh(), 32, { mut state, move command => typed_worker.handle_reporting(mut state, move command, done) }) { worker =>
+        let binding = cluster_example.services.worker_binding(worker_projection.worker_binding(worker))
+        defer vasweft_service.Binding.release(move binding)
+        let result: Option<LedgerExit> = try n.with_registration("ledger", binding, |_reference| {
+            if announce { let _ = ready.try_send(true) }
+            let reason: Option<typed_worker.Termination> = try done.recv()
+            worker.stop()
+            if std.tasks.scope_cancelled() { return LedgerExit.Cancelled }
+            match reason { .Some(why) => LedgerExit.Ended(why), .None => LedgerExit.Cancelled }
+        })
+        let .Some(exit) = result else {
+            if announce { let _ = ready.try_send(false) }
+            return LedgerExit.RegistrationFailed
+        }
+        exit
+    }
+}
+
+priv fn run_ledger(n: vasweft_service.Node<cluster_example.services.Binding>, ready: std.sync.Channel<bool>, managed: bool) needs { std.tasks.Tasks } {
+    if !managed { let _ = ledger_incarnation(n, ready, true); return }
     let first = true
     // The application chooses the budget and whether a requested replacement
     // is permitted. Registration failure, retirement and cancellation stop.
-    let _ = vasweft_execution.supervise<worker_projection.LedgerExit>(64, || {
+    let _ = vasweft_execution.supervise<LedgerExit>(64, || {
         let announce = first
         first = false
-        let exit = worker_projection.ledger_incarnation(n, ready, announce)
+        let exit = ledger_incarnation(n, ready, announce)
         match exit {
-            .Ended(.Replace) => vasweft_execution.Exit<worker_projection.LedgerExit>.ReplacementRequested,
-            .Ended(.Retire) => vasweft_execution.Exit<worker_projection.LedgerExit>.Stopped,
-            .Cancelled => vasweft_execution.Exit<worker_projection.LedgerExit>.Cancelled,
-            _ => vasweft_execution.Exit<worker_projection.LedgerExit>.Failed(exit)
+            .Ended(.Replace) => vasweft_execution.Exit<LedgerExit>.ReplacementRequested,
+            .Ended(.Retire) => vasweft_execution.Exit<LedgerExit>.Stopped,
+            .Cancelled => vasweft_execution.Exit<LedgerExit>.Cancelled,
+            _ => vasweft_execution.Exit<LedgerExit>.Failed(exit)
         }
     }, { exit, _ => if exit is .ReplacementRequested { vasweft_execution.Decision.Restart } else { vasweft_execution.Decision.Stop } })
 }
 
 priv fn host(name: str, address: std.sys.SocketAddr, move peers: Vec<vasweft_topology.Peer<std.sys.SocketAddr>>, services: Vec<str>, managed: bool) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { vasweft_service.Error, vasweft_rpc.Error, vasweft_topology.Error, vasweft_identity.endpoint.Error, std.os.Errno, std.sys.IoError } {
     let identity = vasweft_identity.reference.identity_from_entropy(name, std.sys.Random.bytes(16)?.view_of()) ?? { fail vasweft_service.Error.Configuration }
-    let n = vasweft_service.node<worker_projection.Binding>(identity, 32)?
+    let n = vasweft_service.node<cluster_example.services.Binding>(identity, 32)?
     defer vasweft_service.Node.close(move n)
     let topology = vasweft_topology.topology<std.sys.SocketAddr>(vasweft_topology.MAX_PEERS)?
     defer vasweft_topology.Topology.close(move topology)
     for peer in peers { topology.configure(peer)? }
     let has_peers = !peers.is_empty()
-    let leases = Vec.new<vasweft_service.EndpointLease<worker_projection.Binding>>()
+    let leases = Vec.new<vasweft_service.EndpointLease<cluster_example.services.Binding>>()
     defer std.Vec.drain_with(move leases, |move lease| { let _ = vasweft_service.EndpointLease.retire(move lease) })
     let has_ledger = false
     for service in services {
         if service == "ledger" { has_ledger = true; continue }
-        let binding = worker_projection.direct_binding()
+        let binding = cluster_example.services.direct_binding()
         defer vasweft_service.Binding.release(move binding)
         let lease = n.register(service, binding)?
         leases.push(move lease)
@@ -48,11 +73,11 @@ priv fn host(name: str, address: std.sys.SocketAddr, move peers: Vec<vasweft_top
     serve_host(n, topology, listener, port, move peers, has_peers, has_ledger, managed)?
 }
 
-priv fn serve_host(n: vasweft_service.Node<worker_projection.Binding>, topology: vasweft_topology.Topology<std.sys.SocketAddr>, listener: std.os.Fd, port: u16, move peers: Vec<vasweft_topology.Peer<std.sys.SocketAddr>>, has_peers: bool, has_ledger: bool, managed: bool) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { vasweft_service.Error, vasweft_rpc.Error, std.sys.IoError } {
+priv fn serve_host(n: vasweft_service.Node<cluster_example.services.Binding>, topology: vasweft_topology.Topology<std.sys.SocketAddr>, listener: std.os.Fd, port: u16, move peers: Vec<vasweft_topology.Peer<std.sys.SocketAddr>>, has_peers: bool, has_ledger: bool, managed: bool) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { vasweft_service.Error, vasweft_rpc.Error, std.sys.IoError } {
     let local = n.identity()
     let ready = std.sync.Channel.new<bool>(1)
     defer { ready.close(); std.sync.Channel.release(move ready) }
-    provide { cluster_example.services.Services(move local, move peers, topology), worker_projection.Host(n, managed), Catalog(n) } {
+    provide { cluster_example.services.Services(n, managed, move local, move peers, topology), Catalog(n) } {
         scope {
             let worker = fork { if has_ledger { run_ledger(n, ready, managed) } }
             defer std.tasks.Task.cancel(move worker)

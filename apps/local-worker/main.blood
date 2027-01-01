@@ -12,7 +12,7 @@ priv fn value(r: pulse.Ref<typed_worker.Command>, key: str) -> str {
 priv fn exercise() -> bool needs { std.tasks.Tasks } {
     let sibling_done = std.sync.Channel.new<typed_worker.Termination>(1)
     defer { sibling_done.close(); std.sync.Channel.release(move sibling_done) }
-    pulse.spawn(typed_worker.fresh(), 8, { mut state, move command => typed_worker.handle(mut state, move command, sibling_done) }) { sibling =>
+    pulse.spawn(typed_worker.fresh(), 8, { mut state, move command => typed_worker.handle_reporting(mut state, move command, sibling_done) }) { sibling =>
         if !put(sibling, "key", "sibling") { return false }
         let old = std.sync.Channel.new<pulse.Ref<typed_worker.Command>>(1)
         defer std.sync.Channel.close_drain(move old, |move r| r.release())
@@ -22,7 +22,7 @@ priv fn exercise() -> bool needs { std.tasks.Tasks } {
             runs += 1
             let done = std.sync.Channel.new<typed_worker.Termination>(1)
             defer { done.close(); std.sync.Channel.release(move done) }
-            pulse.spawn(typed_worker.fresh(), 8, { mut state, move command => typed_worker.handle(mut state, move command, done) }) { worker =>
+            pulse.spawn(typed_worker.fresh(), 8, { mut state, move command => typed_worker.handle_reporting(mut state, move command, done) }) { worker =>
                 if runs == 1 {
                     ok = ok && put(worker, "key", "old") && value(worker, "key") == "old"
                     match old.try_send(worker.share()) {

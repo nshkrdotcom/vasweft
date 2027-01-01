@@ -1,32 +1,52 @@
 namespace federated_worker
 
-pub layer NoDirect: worker_projection.DirectHandler {
-    fn handle(_name: str, _generation: u64, _payload: [u8]) -> vasweft_service.Outcome { vasweft_service.rejected(.Missing) }
-}
-priv fn run(listener: std.os.Fd, n: vasweft_service.Node<worker_projection.Binding>, config: federated_worker.federation.Config, port: u16) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { vasweft_service.Error, vasweft_rpc.Error, std.sys.IoError, shunt.Error, vasweft.Error, std.tasks.Timeout } {
-    let ready = std.sync.Channel.new<bool>(1)
-    defer { ready.close(); std.sync.Channel.release(move ready) }
-    provide { NoDirect, worker_projection.Host(n, false) } {
-        scope {
-            let worker = fork { { let _ = worker_projection.ledger_incarnation(n, ready, true) } }
-            defer std.tasks.Task.cancel(move worker)
-            if !(ready.recv_timeout(5000000000) is .Ok(true)) { fail vasweft_service.Error.Configuration }
-            federated_worker.federation.serve(listener, config, port)?
-        }
+/// The federation registers only the worker resource. No direct-service
+/// interface, dummy handler or heterogeneous binding enum is required here.
+priv layer Ledger(n: vasweft_service.Node<worker_projection.WorkerBinding>): vasweft_service.Remote {
+    fn identity() -> vasweft_identity.reference.Identity { n.identity() }
+    fn resolve(name: str) -> Option<vasweft_identity.reference.Endpoint> { n.resolve(name) }
+    fn invoke(endpoint: vasweft_identity.reference.Endpoint, payload: [u8]) -> vasweft_service.Outcome {
+        n.invoke(endpoint, payload, { binding, _name, _generation, data => binding.invoke(false, data) })
     }
 }
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.os.Errno, vasweft_service.Error, vasweft_rpc.Error, vasweft_identity.endpoint.Error, shunt.Error, vasweft.Error, std.tasks.Timeout } {
+priv fn serve_registered(listener: std.os.Fd, n: vasweft_service.Node<worker_projection.WorkerBinding>, config: federated_worker.federation.Config, port: u16, ledger: pulse.Ref<typed_worker.Command>, staging: pulse.Ref<typed_worker.Command>) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { vasweft_service.Error, vasweft_identity.endpoint.Error, vasweft_rpc.Error, std.sys.IoError, shunt.Error, vasweft.Error, std.tasks.Timeout } {
+    let first = worker_projection.worker_binding(ledger)
+    defer vasweft_service.Binding.release(move first)
+    let primary = n.register("ledger", first)?
+    defer vasweft_service.EndpointLease.retire(move primary)
+    let second = worker_projection.worker_binding(staging)
+    defer vasweft_service.Binding.release(move second)
+    let scratch = n.register("staging", second)?
+    defer vasweft_service.EndpointLease.retire(move scratch)
+    provide { Ledger(n) } { federated_worker.federation.serve(listener, config, port)? }
+}
+/// The application chooses pooled execution. The same projection accepts a
+/// reference to either entity; neither transport can see the engine choice.
+priv fn run(listener: std.os.Fd, n: vasweft_service.Node<worker_projection.WorkerBinding>, config: federated_worker.federation.Config, port: u16) -> bool needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    pulse.pool(2, 32, { mut state: typed_worker.State, move command: typed_worker.Command =>
+        let _ = typed_worker.handle(mut state, move command)
+    }) { pool =>
+        let ledger = pool.start(typed_worker.fresh())
+        defer ledger.release()
+        let staging = pool.start(typed_worker.fresh())
+        defer staging.release()
+        let result: Option<()> = try serve_registered(listener, n, config, port, ledger, staging)
+        if result.is_none() && !std.tasks.scope_cancelled() { let _ = std.sys.Stdio.write_err_bytes(std.bytes.of_str("federation setup or listener failed\n").view_of()) ?? () }
+        result.is_some()
+    }
+}
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.os.Errno, vasweft_service.Error, vasweft_identity.endpoint.Error } {
     let args = std.os.args()
     if args.len() != 4 { return 2 }
     let .Some(config) = federated_worker.federation.config(args[2], args[3]) else { return 2 }
     let address = std.sys.SocketAddr.parse(args[1])?
     if address.ip().text() != "127.0.0.1" { return 2 }
     let identity = vasweft_identity.reference.identity_from_entropy(args[0], std.sys.Random.bytes(16)?.view_of()) ?? { fail vasweft_service.Error.Configuration }
-    let n = vasweft_service.node<worker_projection.Binding>(identity, 1, vasweft_service.Limits { watchers: 0 })?
+    let n = vasweft_service.node<worker_projection.WorkerBinding>(identity, 2, vasweft_service.Limits { watchers: 0 })?
     defer vasweft_service.Node.close(move n)
     let listener = std.sys.Net.listen(address, std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener)?
-    provide { std.tasks.PoolTasks } { run(listener, n, config, port)? }
+    provide { std.tasks.PoolTasks } { if !run(listener, n, config, port) { return 1 } }
     0
 }

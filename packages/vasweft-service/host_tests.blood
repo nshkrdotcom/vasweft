@@ -93,14 +93,15 @@ priv fn admitted_retirement() -> bool needs { std.tasks.Tasks } fails { Error, v
     let .Some(lease) = move registered else { return false }
     let old = lease.reference()
     scope {
-        let active = fork { n.admit(old, |binding| {
+        let active = fork { n.admit_named("work", |binding, selected| {
+            if selected != old { return "wrong selection" }
             let _ = entered.try_send(true)
             if !(gate.recv_timeout(5000000000) is .Ok(true)) { return "gate timed out" }
             marker(binding)
         }) }
         let entered_ok = entered.recv_timeout(2000000000) is .Ok(true)
         let retired = EndpointLease.retire(move lease)
-        let fenced = n.admit(old, marker) is .Err(.Stale)
+        let fenced = n.admit(old, marker) is .Err(.Stale) && n.admit_named("work", |binding, _selected| marker(binding)) is .Err(.Missing)
         let retained = releases.try_recv().is_err()
         let new_binding = probe("new", releases)
         let replacement: Option<EndpointLease<ProbeBinding>> = try n.register("work", new_binding)
@@ -108,7 +109,7 @@ priv fn admitted_retirement() -> bool needs { std.tasks.Tasks } fails { Error, v
         let new_ok = match move replacement {
             .Some(next) => {
                 let ref = next.reference()
-                let correct = ref.generation != old.generation && n.admit(ref, marker) is .Ok("new")
+                let correct = ref.generation != old.generation && n.admit_named("work", |binding, selected| { if selected == ref { marker(binding) } else { "wrong selection" } }) is .Ok("new")
                 let retired_new = EndpointLease.retire(move next)
                 correct && retired_new && releases.recv_timeout(2000000000) is .Ok("new")
             },
@@ -251,4 +252,22 @@ test "independent remote layers share exact reference and byte bounds" {
         assert bounded is .Confirmed { .. } && bounded.payload_len() == MAX_PAYLOAD
         assert invoke_remote(ref, [4u8], 1000).payload().view_of() == [4u8]
     }
+}
+
+
+test "local named admission never redirects a retained exact reference" {
+    let n = node<Direct>(test_identity("named"), 1, Limits { watchers: 0 })?
+    defer Node.close(move n)
+    assert n.admit_named("", |_binding, _selected| 0u64) is .Err(.Invalid)
+    assert n.admit_named("work", |_binding, _selected| 0u64) is .Err(.Missing)
+    let lease = n.register("work", Direct {})?
+    let old = lease.reference()
+    assert n.admit_named("work", |_binding, selected| selected == old) is .Ok(true)
+    assert EndpointLease.retire(move lease)
+    let next = n.register("work", Direct {})?
+    defer EndpointLease.retire(move next)
+    let current = next.reference()
+    assert current.generation != old.generation
+    assert n.admit(old, |_binding| 0u64) is .Err(.Stale)
+    assert n.admit_named("work", |_binding, selected| selected == current) is .Ok(true)
 }

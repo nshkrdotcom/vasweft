@@ -10,7 +10,7 @@ pub fn bad(text: str) -> vasweft_service.Outcome { vasweft_service.application_e
 
 /// Byte conversion belongs only to the application adapter. Both native and
 /// Shunt projections call the same admitted typed worker reference.
-pub fn ledger(worker: pulse.Ref<typed_worker.Command>, managed: bool, payload: [u8]) -> vasweft_service.Outcome {
+priv fn ledger(worker: pulse.Ref<typed_worker.Command>, managed: bool, payload: [u8]) -> vasweft_service.Outcome {
     let text: Option<str> = try std.text.from_utf8_slice(payload)
     let .Some(input) = text else { return bad("invalid text") }
     let fields = std.text.splitn(input, " ", 3)
@@ -30,7 +30,8 @@ pub fn ledger(worker: pulse.Ref<typed_worker.Command>, managed: bool, payload: [
         .Busy => vasweft_service.rejected(.Busy),
         .Closed => vasweft_service.rejected(.Closed),
         .Cancelled => vasweft_service.rejected(.Unavailable),
-        .Unknown => vasweft_service.uncertain(.Interrupted),
+        .Uncertain(.Deadline) => vasweft_service.uncertain(.Deadline),
+        .Uncertain(.Interrupted) => vasweft_service.uncertain(.Interrupted),
         .Answer(result) => match result {
             .Stored => vasweft_service.completed(bytes("stored")),
             .Found(value) => vasweft_service.completed(bytes(value)),
@@ -42,31 +43,5 @@ pub fn ledger(worker: pulse.Ref<typed_worker.Command>, managed: bool, payload: [
             .Ending(.Retire) => vasweft_service.completed(bytes("retiring")),
             .Interrupted => vasweft_service.uncertain(.Interrupted)
         }
-    }
-}
-
-/// Observation from one joined worker scope. Replacing it is the caller's
-/// policy, not a property of the remote projection or the message handler.
-@derive(Copy)
-pub enum LedgerExit { Ended(typed_worker.Termination), RegistrationFailed, Cancelled }
-
-pub fn ledger_incarnation(n: vasweft_service.Node<worker_projection.Binding>, ready: std.sync.Channel<bool>, announce: bool) -> LedgerExit needs { std.tasks.Tasks } {
-    let done = std.sync.Channel.new<typed_worker.Termination>(1)
-    defer { done.close(); std.sync.Channel.release(move done) }
-    pulse.spawn(typed_worker.fresh(), 32, { mut state, move command => typed_worker.handle(mut state, move command, done) }) { worker =>
-        let binding = worker_projection.worker_binding(worker)
-        defer vasweft_service.Binding.release(move binding)
-        let result: Option<LedgerExit> = try n.with_registration("ledger", binding, |_reference| {
-            if announce { let _ = ready.try_send(true) }
-            let reason: Option<typed_worker.Termination> = try done.recv()
-            worker.stop()
-            if std.tasks.scope_cancelled() { return LedgerExit.Cancelled }
-            match reason { .Some(why) => LedgerExit.Ended(why), .None => LedgerExit.Cancelled }
-        })
-        let .Some(exit) = result else {
-            if announce { let _ = ready.try_send(false) }
-            return LedgerExit.RegistrationFailed
-        }
-        exit
     }
 }

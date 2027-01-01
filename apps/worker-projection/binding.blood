@@ -1,27 +1,16 @@
 namespace worker_projection
 
-pub linear enum Binding { Direct, Worker(pulse.Ref<typed_worker.Command>) }
-impl vasweft_service.Binding for Binding {
-    fn retain(value: Binding) -> Binding {
-        match value { .Direct => .Direct, .Worker(worker) => .Worker(worker.share()) }
-    }
-    fn release(move value: Binding) {
-        match move value { .Direct => {}, .Worker(worker) => worker.release() }
-    }
-}
-pub fn worker_binding(worker: pulse.Ref<typed_worker.Command>) -> Binding { .Worker(worker.share()) }
-pub layer Host(n: vasweft_service.Node<Binding>, managed: bool): vasweft_service.Remote needs { worker_projection.DirectHandler, std.tasks.Tasks } {
-    fn identity() -> vasweft_identity.reference.Identity { n.identity() }
-    fn resolve(name: str) -> Option<vasweft_identity.reference.Endpoint> { n.resolve(name) }
-    fn invoke(endpoint: vasweft_identity.reference.Endpoint, payload: [u8]) -> vasweft_service.Outcome {
-        n.invoke(endpoint, payload, { binding, name, generation, data =>
-            match binding {
-                .Direct => worker_projection.DirectHandler.handle(name, generation, data),
-                .Worker(worker) => worker_projection.ledger(worker, managed, data)
-            }
-        })
+/// An owned reference to the example worker, independent of the host's other
+/// binding variants. Registration retains a share; retirement releases it.
+@sealed pub linear struct WorkerBinding { priv worker: pulse.Ref<typed_worker.Command> }
+impl vasweft_service.Binding for WorkerBinding {
+    fn retain(value: WorkerBinding) -> WorkerBinding { WorkerBinding { worker: value.worker.share() } }
+    fn release(move value: WorkerBinding) {
+        let WorkerBinding { worker } = move value
+        worker.release()
     }
 }
-
-pub shareable service DirectHandler { fn handle(name: str, generation: u64, payload: [u8]) -> vasweft_service.Outcome; }
-pub fn direct_binding() -> Binding { .Direct }
+pub fn worker_binding(worker: pulse.Ref<typed_worker.Command>) -> WorkerBinding { WorkerBinding { worker: worker.share() } }
+pub fn WorkerBinding.invoke(binding: WorkerBinding, managed: bool, payload: [u8]) -> vasweft_service.Outcome {
+    ledger(binding.worker, managed, payload)
+}

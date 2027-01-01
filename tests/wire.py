@@ -1457,7 +1457,7 @@ class ProjectionFixture(EchoFixture):
 
 
 class FederatedRuntime(ProjectionFixture):
-    """The same mailbox and exact endpoint reference through two real listeners."""
+    """Independent pooled entities and exact references through two real listeners."""
     def setUp(self):
         self.start_projection(["federated", "127.0.0.1:0"])
 
@@ -1467,8 +1467,8 @@ class FederatedRuntime(ProjectionFixture):
             hello = recv_frame(native, 4)
             self.assertEqual(hello[20:], u16(9) + b"federated")
             inc = hello[4:20]
-            def request(kind, ident, generation, data=b""):
-                return frame(b"VW\x01" + bytes([kind]) + u64(ident) + inc + u64(generation) + u16(6) + b"ledger" + data, 4)
+            def request(kind, ident, generation, data=b"", name=b"ledger"):
+                return frame(b"VW\x01" + bytes([kind]) + u64(ident) + inc + u64(generation) + u16(len(name)) + name + data, 4)
             def native_reply(ident, generation, data):
                 return b"VW\x01\x05" + u64(ident) + b"\x00" + u64(generation) + data
             def projected(verb, tag, *args):
@@ -1493,10 +1493,28 @@ class FederatedRuntime(ProjectionFixture):
             stale = ref[:4] + bytes([ref[4] ^ 1]) + ref[5:]
             self.assertEqual(projected("call", b"d", stale, b"delete cross"), projected_reply(b"d", "stale"))
             self.assertEqual(projected("resolve", b"e", b"absent"), projected_reply(b"e", "rejected"))
+            # Select a different pooled state using the same two protocols.
+            native.sendall(request(3, 4, 0, name=b"staging"))
+            sibling = recv_frame(native, 4)
+            sibling_gen = int.from_bytes(sibling[13:21], "big")
+            self.assertGreater(sibling_gen, 0)
+            self.assertNotEqual(sibling_gen, gen)
+            self.assertEqual(sibling, native_reply(4, sibling_gen, b""))
+            sibling_ref = b"VW\x01\x06" + inc + u16(9) + b"federated" + u16(7) + b"staging" + u64(sibling_gen)
+            self.assertEqual(projected("resolve", b"f", b"staging"), projected_reply(b"f", "resolved", sibling_ref))
+            self.assertEqual(projected("call", b"g", sibling_ref, b"get cross"), projected_reply(b"g", "application_error", b"not found"))
+            self.assertEqual(projected("call", b"h", sibling_ref, b"put cross sibling"), projected_reply(b"h", "ok", b"stored"))
+            native.sendall(request(4, 5, sibling_gen, b"get cross", b"staging"))
+            self.assertEqual(recv_frame(native, 4), native_reply(5, sibling_gen, b"sibling"))
+            # A generation belonging to the other entity is not a valid binding.
+            native.sendall(request(4, 6, sibling_gen, b"delete cross"))
+            self.assertEqual(recv_frame(native, 4), b"VW\x01\x05" + u64(6) + b"\x03" + u64(0))
             self.registration.shutdown(socket.SHUT_WR)
             assert_socket_closed(self, beam)
-            native.sendall(request(4, 4, gen, b"get cross"))
-            self.assertEqual(recv_frame(native, 4), native_reply(4, gen, b"native"))
+            native.sendall(request(4, 7, gen, b"get cross"))
+            self.assertEqual(recv_frame(native, 4), native_reply(7, gen, b"native"))
+            native.sendall(request(4, 8, sibling_gen, b"get cross", b"staging"))
+            self.assertEqual(recv_frame(native, 4), native_reply(8, sibling_gen, b"sibling"))
 
 
 if __name__ == "__main__":

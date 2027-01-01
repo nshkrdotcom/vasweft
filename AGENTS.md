@@ -8,7 +8,7 @@ standard source and dependency implementations before writing abstractions.
 - Keep `vasweft_identity` capability-free, including exact reference values
   and the canonical codec. Keep `vasweft_execution` independent
   of networking, serialization, actors and application messages.
-- `vasweft_service` owns application-selected immutable owner identity, exact-reference typed admission, generic bindings,
+- `vasweft_service` owns application-selected immutable owner identity, exact-reference and atomic owner-local named typed admission, generic bindings,
   remote outcomes and optional catalog observation, independently of Net and Random. Callers choose non-reused incarnations; native applications draw fresh entropy. `vasweft_rpc` owns
   native wire mapping and TCP sessions. Never require byte mailboxes for typed
   local execution. Use application-owned bindings and `Remote` layers. Select
@@ -23,7 +23,9 @@ standard source and dependency implementations before writing abstractions.
 - `vendor/pulse` is the audited optional upstream snapshot. Preserve provenance
   and license; the sole local extension is documented in UPSTREAM.md. Do not
   develop a competing engine. The examples share typed
-  worker logic, not a framework-specific counter runtime. Keep stateless,
+  worker logic, not a framework-specific counter runtime. Worker projection only
+  converts requests and retains worker references; cluster and federation own
+  their binding choices and dedicated/pooled execution lifetimes. Keep stateless,
   local, pooled, federated and topology compositions independently usable.
 - Greenfield: delete obsolete code and dependencies in coherent cutovers. No
   compatibility layers or speculative durability/replication/consensus. Do not

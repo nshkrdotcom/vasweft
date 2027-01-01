@@ -23,4 +23,12 @@ obsolete = <<header::binary, :erlang.bxor(inc, 1), rest::binary>>
 {:rejected, ""} = call.(:resolve, ["unknown"])
 {:application_error, "not found"} = call.(:call, [ref, "get missing"])
 {:ok, "native"} = call.(:call, [ref, "get otp"])
-IO.puts("OTP shared native ledger, exact reference and typed outcomes OK")
+{:resolved, sibling} = call.(:resolve, ["staging"])
+true = sibling != ref
+{:application_error, "not found"} = call.(:call, [sibling, "get otp"])
+{:ok, "stored"} = call.(:call, [sibling, "put otp sibling"])
+{"ok sibling\n", 0} = System.cmd(bin, ["call", "otp-sibling-reader", "federated", address, "staging", "get otp"])
+{"ok stored\n", 0} = System.cmd(bin, ["call", "otp-sibling-writer", "federated", address, "staging", "put otp staged"])
+{:ok, "staged"} = call.(:call, [sibling, "get otp"])
+{:ok, "native"} = call.(:call, [ref, "get otp"])
+IO.puts("OTP shared native ledger, exact reference and typed outcomes OK; independent pooled sibling OK")

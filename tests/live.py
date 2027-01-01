@@ -223,7 +223,7 @@ def main():
         info_echo.terminate()
         info_echo.wait(timeout=5)
         print("PASS: native Shunt client/acceptor, three description and three echo exchanges")
-        # Both projections execute the same live stateful service in one Blood node.
+        # Both projections select the same two independent pooled states in one Blood node.
         federated_alive = "vasweft_fed_" + secrets.token_hex(4)
         fed, fed_lines = start([str(BIN / "federated-worker"), "federated", "127.0.0.1:0",
                                 federated_alive, host], env, "blood-federation", procs)
@@ -234,12 +234,12 @@ def main():
                    "VASWEFT_NATIVE_ADDRESS": "127.0.0.1:" + ready.split(":", 1)[1]}
         peer, peer_lines = start(["elixir", "--name", f"federated_probe_{secrets.token_hex(3)}@{host}",
                                   "--cookie", cookie, str(ROOT / "tests/live_federated.exs")], fed_env, "otp-federation", procs)
-        expect(peer_lines, "OTP shared native ledger, exact reference and typed outcomes OK", 25)
+        expect(peer_lines, "independent pooled sibling OK", 25)
         if peer.wait(timeout=5) != 0:
             raise RuntimeError("federated OTP consumer failed")
         fed.terminate()
         fed.wait(timeout=5)
-        print("PASS: simultaneous stock OTP and native callers share one runtime ledger")
+        print("PASS: stock OTP and native callers share two independent pooled states")
         # Finally verify the new lifetime policy against the actual daemon.
         # The earlier OTP clients already finished. The held independent
         # distribution peer below cannot mask registration-loss cancellation.

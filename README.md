@@ -94,8 +94,8 @@ linear `pulse.Reply<Result>`. Pulse provides scoped actor execution and bounded
 `try_send`; rejected messages are reclaimed explicitly. The small local
 `pulse.Ref.try_ask` extension reuses Pulse's existing reply slot and wait, with
 immediate admission rather than waiting for capacity. `typed_worker.request`
-distinguishes Busy, Closed and Cancelled before admission from Unknown after
-admission. A caller timeout
+distinguishes Busy, Closed and Cancelled before admission from Deadline or
+Interrupted uncertainty after admission. A caller timeout
 is not worker cancellation. The native and deterministic tests establish queue
 saturation, old-reference rejection, failure observation, fresh replacement and
 surviving sibling state. `vasweft_execution.supervise` chooses bounded replacement
@@ -110,7 +110,7 @@ not containment of a native process-fatal trap.
 # pooled workers: replacement fresh; siblings retained state
 ```
 
-The same `typed_worker.handle` executes three independent stateful entities
+The same `typed_worker.handle` (with selected terminal reporting) executes three independent stateful entities
 through an upstream Pulse pool of two workers. Replacing one entity starts
 with fresh state and fences its old reference; the other entities keep their
 state. This composition needs only Scheduler and application Stdio. It selects
@@ -129,7 +129,7 @@ Stdio only. See the recipe for Blood 0.0.29's local path dependency constraints.
 [`examples/bindings`](examples/bindings/README.md) is an independent, network-
 and actor-free consumer of `vasweft_identity` and `vasweft_service`. It uses
 one application-defined binding enum for a direct constant and a mutable
-resource, with typed admission, scoped registration and exact replacement.
+resource, with typed admission, atomic current-name selection, scoped registration and exact replacement.
 The recipe also shows how to consume these libraries as revision-pinned
 Git subdirectory packages. The local Git fetch path has been exercised;
 remote repository access is still dependent on the consumer's credentials.
@@ -154,11 +154,18 @@ SHUNT_COOKIE=development-only ./build/federated-worker federated 127.0.0.1:19002
 ```
 
 The `worker_projection` application library translates bytes into the same typed
-operations used by the local app. Native TCP and Shunt share one exact registry
-binding and worker. Neither changes the worker implementation. EPMD loss retires
-only the Shunt projection. This application selects one joined worker
-incarnation, not automatic replacement or catalog observation. `tests/live_federated.exs` is the stock OTP consumer;
-`FederatedRuntime` in the independent wire suite also verifies shared state.
+operations used by the local app. It retains a typed worker reference without
+choosing an execution engine, spawning a task, requiring a direct-service
+handler or knowing any other host binding variant. Federation chooses a single
+Pulse pool with two workers and two independent states (`ledger` and `staging`),
+registered before either listener announces readiness. Native TCP and Shunt
+resolve the same exact references and reach the same corresponding state.
+EPMD loss retires only the Shunt projection. This application needs neither
+terminal notification channels, automatic replacement nor catalog observation.
+The cluster instead chooses a dedicated, supervised worker alongside its
+own heterogeneous direct bindings. `tests/live_federated.exs` and
+`FederatedRuntime` in the independent wire suite verify cross-protocol state
+sharing, sibling isolation and exact fencing.
 
 ### Optional topology example
 
@@ -198,8 +205,14 @@ registry lock, then runs an application-selected typed callback outside that
 lock under a scoped admission permit. Retain must be nonblocking and must not
 reenter the node; release runs outside the lock. Retirement fences future
 admission, but the old resource remains owned until admitted callbacks end.
-Cancellation of an admitted callback releases its retained binding and execution
-permit when the scope unwinds. It does not undo work already performed.
+Cancellation observed before binding selection rejects admission as Unavailable;
+cancellation after selection is not rollback. The retained binding and execution
+permit are released when the admitted callback unwinds. For owner-local logical
+selection, `Node.admit_named<B,T>` atomically selects the current registration,
+retains its binding, and lends the callback the selected exact reference.
+It returns Missing for an absent current name (if a permit was available),
+whereas an obsolete exact reference is Stale. Neither form automatically
+retries or follows a replacement after selection.
 `Node.with_registration` is the scoped alternative to an explicitly owned
 lease: register, invoke the callback with an exact reference, then retire
 the registration on scope exit. Return callback failures as values; use

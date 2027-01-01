@@ -5,7 +5,7 @@ no actors, network transport, randomness, serialization operations or topology. 
 application-defined linear enum binds a constant and a mutable shared
 resource. Calls have typed results. The example demonstrates rejection of a
 duplicate registration without running its callback, scoped retirement,
-exact-reference fencing, replacement with fresh state and a surviving sibling.
+exact-reference fencing, atomic current-name admission, replacement with fresh state and a surviving sibling.
 
 ## Local source workspace
 
@@ -53,5 +53,8 @@ always retires its linear lease at scope exit. It does not transfer the
 caller's original binding. The callback may return its reference (now stale),
 a typed result, or a failure value; use the explicit `register`/`retire` pair
 when a different lifetime or failure-propagating callback is required. An
-admitted callback retains its selected binding until it ends. No replay,
+admitted callback retains its selected binding until it ends. `admit_named`
+selects the current binding atomically and gives its callback the exact
+reference. Previously resolved references still use `admit` and never silently
+follow replacement. No replay,
 rollback or process-fatal trap isolation is implied.

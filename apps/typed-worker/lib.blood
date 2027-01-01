@@ -33,7 +33,7 @@ priv fn apply(mut state: State, operation: Operation) -> Result {
 /// The same handler is used by local and remote applications. A terminal
 /// operation makes later admitted work uncertain, never replays it. The owner
 /// observes termination, closes admission, and joins the actual Pulse task.
-pub fn handle(mut state: State, move command: Command, done: std.sync.Channel<Termination>) {
+pub fn handle(mut state: State, move command: Command) -> Option<Termination> {
     let reason: Option<Termination> = match move command {
         .Tell(operation) => {
             let result = apply(mut state, operation)
@@ -46,12 +46,19 @@ pub fn handle(mut state: State, move command: Command, done: std.sync.Channel<Te
             reason
         }
     }
-    if reason is .Some(reason) { let _ = done.try_send(reason) }
+    reason
+}
+
+/// Select an out-of-band termination observation when the owner needs it.
+pub fn handle_reporting(mut state: State, move command: Command, done: std.sync.Channel<Termination>) {
+    if handle(mut state, move command) is .Some(reason) { let _ = done.try_send(reason) }
 }
 
 /// The caller selects whether to send a one-way message or request a reply.
 /// Preserve returned ownership on rejection and uncertainty after admission.
-pub enum Call { Answer(Result), Busy, Closed, Cancelled, Unknown }
+@derive(Copy, std.Eq)
+pub enum Uncertainty { Deadline, Interrupted }
+pub enum Call { Answer(Result), Busy, Closed, Cancelled, Uncertain(Uncertainty) }
 pub fn tell(r: pulse.Ref<Command>, move operation: Operation) -> bool {
     match r.try_send(Command.Tell(move operation)) {
         .Ok(_) => true,
@@ -60,12 +67,13 @@ pub fn tell(r: pulse.Ref<Command>, move operation: Operation) -> bool {
 }
 pub fn request(r: pulse.Ref<Command>, move operation: Operation, budget_ns: u64) -> Call {
     match r.try_ask<Command, Result>(budget_ns, { move reply => Command.Ask { operation: operation.clone(), reply } }) {
-        .Ok(.Interrupted) => .Unknown,
+        .Ok(.Interrupted) => .Uncertain(.Interrupted),
         .Ok(result) => .Answer(result),
         .Err(.Full) => .Busy,
         .Err(.Closed) => .Closed,
         .Err(.CancelledBeforeAdmission) => .Cancelled,
-        .Err(.AfterAdmission(_)) => .Unknown
+        .Err(.AfterAdmission(.TimedOut)) => .Uncertain(.Deadline),
+        .Err(.AfterAdmission(_)) => .Uncertain(.Interrupted)
     }
 }
 
@@ -85,12 +93,12 @@ priv fn bounded_contract() -> bool needs { std.tasks.Tasks } {
             let _ = entered.try_send(true)
             let _ = gate.recv_timeout(5000000000)
         }
-        handle(mut state, move command, done)
+        handle_reporting(mut state, move command, done)
         let _ = processed.try_send(true)
     }) { worker =>
         defer { let _ = gate.try_send(true) }
         let pending = request(worker, Operation.Put { key: "first", value: "committed" }, 10000000)
-        if !(pending is .Unknown) || !(entered.recv_timeout(2000000000) is .Ok(true)) { return false }
+        if !(pending is .Uncertain(.Deadline)) || !(entered.recv_timeout(2000000000) is .Ok(true)) { return false }
         if !tell(worker, Operation.Put { key: "second", value: "queued" }) { return false }
         if !(request(worker, Operation.Read("first"), 2000000000) is .Busy) { return false }
         let _ = gate.try_send(true)
