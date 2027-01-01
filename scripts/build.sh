@@ -7,9 +7,13 @@ if ! "$BLOOD" --version | grep -q '^blood 0\.0\.29\b'; then
   exit 1
 fi
 mkdir -p build
+printf 'Blood build: BLOOD_JOBS=%s; BLOOD_THREADS=%s\n' "${BLOOD_JOBS:-auto}" "${BLOOD_THREADS:-auto}"
 "$BLOOD" check
 "$BLOOD" test
 "$BLOOD" lint
+# Check the standalone process-fixture package without running its real sockets.
+BLOOD_ABS=$(realpath "$(command -v "$BLOOD")")
+(cd tests/process-fixture && "$BLOOD_ABS" check && "$BLOOD_ABS" lint)
 "$BLOOD" build echo.main -o build/echo
 "$BLOOD" build peer.main -o build/peer
 "$BLOOD" build probe.main -o build/probe

@@ -91,9 +91,12 @@ five builds and live OTP/native acceptance. Turn 024 passed the expanded
 independent wire runs, 37 unit tests, zero lint, five builds and live OTP/native
 acceptance. Turn 025 passed 40 Blood tests, both 20-case native fixtures,
 both 38-case Shunt fixtures, both 88-case independent wire runs, zero lint,
-five builds and live OTP/native acceptance. Turn 026 adds a shared bounded
-endpoint registry and a small local supervision demonstration; validate the
-new tests and all existing acceptance suites before publication.
+five builds and live OTP/native acceptance. Turn 026 passed 46 Blood tests,
+both 20-case native and both 38-case Shunt fixtures, both 88-case independent
+wire runs, six builds (including the local supervision demo), zero lint
+and live OTP/native acceptance. Turn 027 moves the process orchestration
+for both socket fixtures into Blood tests; the wire fixtures, independent
+Python oracle and stock OTP tests remain unchanged.
 Run the expanded suites after changes.
 See the limitations below before experimenting.
 
@@ -103,8 +106,8 @@ Requirements: Blood **0.0.29**, Clang 16+, Linux x86-64 (tested); Python 3 for e
 
 ```sh
 ./scripts/build.sh
-python3 tests/native_fixture.py   # Blood native-wire fixture
-python3 tests/shunt_fixture.py    # Blood EPMD and distribution fixture
+./scripts/test-fixture.sh native  # 20 real native socket tests
+./scripts/test-fixture.sh shunt   # 38 real Shunt socket tests
 python3 tests/wire.py
 python3 tests/live.py             # opt-in, needs stock OTP and Elixir
 ```
@@ -115,7 +118,9 @@ If Blood is not in PATH:
 BLOOD="$HOME/.blood/bin/blood" ./scripts/build.sh
 ```
 
-The build script runs `blood check`, `blood test`, `blood lint`, and builds `build/echo`, `build/peer`, `build/probe`, and the test-only
+The build script runs `blood check`, `blood test`, `blood lint`, checks and
+lints the standalone process-fixture package, and builds `build/echo`,
+`build/peer`, `build/probe`, `build/runtime-demo` and the test-only
 `build/native-fixture` and `build/shunt-fixture`. Neither fixture has a dependency
 on Vasweft or Shunt. The native fixture sends literal native-wire transcripts and verifies every received byte,
 including a maximum-length payload. It drives the real peer in both directions
@@ -133,10 +138,41 @@ correlation across three requests, ignored unrelated traffic, malformed matching
 replies, exact and one-over ETF dispatch budgets across siblings/list tails/map
 keys and values, opaque binary bytes, session isolation and registration loss
 while a reply is withheld. It uses only disposable loopback
-sockets and a fixture-specific cookie. Python launchers only supervise child
-processes and check exit status and output. The separate wire suite uses
-independent Python sockets and hashlib; neither Blood fixture is a substitute
-for the live OTP test. `tests/live.py` returns 77 if OTP or Elixir is missing.
+sockets and a fixture-specific cookie. The standalone `tests/process-fixture`
+package contains 58 named integration tests using Blood's `std.sys.spawn_io`,
+timed reads, exit-status waits and owned child cleanup. It imports neither
+runtime package. The Bash entry point only selects the suite and supplies the
+binary directory. The child environment contains the test-specific values and
+an explicit `BLOOD_THREADS` override if set, not real Erlang cookies. The
+separate wire suite uses independent Python sockets and hashlib; neither Blood
+fixture is a substitute for the live OTP test. `tests/live.py` returns 77 if OTP
+or Elixir is missing.
+
+### Test parallelism
+
+Blood 0.0.29's `blood test --help` and `blood build --help` expose
+`BLOOD_JOBS=N`; the compiler's default uses RAM/cgroup memory limits. Leave
+it unset for the native automatic policy, or set a positive worker count to
+investigate resource pressure or reproduce a failure. `BLOOD_THREADS` is a
+separate limit for the native runtime's `PoolTasks`, not a test-suite job count.
+Do not set both to the number of cores blindly. For example:
+
+```sh
+BLOOD_JOBS=1 ./scripts/test-fixture.sh native   # diagnostic serial worker policy
+BLOOD_TEST_PROFILE=1 ./scripts/test-fixture.sh native # native phase timings
+```
+
+The integration entry point selects `--engine native` for real child
+processes and sockets, and always disables cached test verdicts because
+external executables can change without test-source changes. Unit and
+simulated tests keep their existing engine selection and replay behavior.
+The standalone integration package is deliberately not a root workspace
+member, so ordinary `blood test` from the root needs no built executables.
+Run both tagged integration suites after building, twice for full acceptance.
+Independent Python wire and stock OTP acceptance remain separate and are not
+parallelized by a custom scheduler. Blood's own job policy is authoritative;
+its exact automatic worker count and resource limits can vary by environment.
+
 
 ## Shared request lifecycle
 
