@@ -78,7 +78,10 @@ Turn 021 passed the new 12-case Blood socket fixture twice and the 86-case
 independent wire suite twice, with full live acceptance. Turn 022 passed the
 20-case Blood native fixture and 88-case independent wire suite twice, 37 Blood
 unit tests, zero lint findings, four builds, and live OTP/native acceptance.
-Turn 023 adds a separate Blood fixture for EPMD and distribution handshakes;
+Turn 023 passed both 21-case Blood Shunt fixture runs, both 20-case native
+fixture runs, both 88-case independent wire runs, 37 unit tests, zero lint,
+five builds and live OTP/native acceptance. Turn 024 expands the Shunt fixture
+to 38 cases, including connected routing, PID correlation and ETF work bounds;
 run both fixture suites as well as the independent Python and live OTP suites.
 Run the expanded suites after changes.
 See the limitations below before experimenting.
@@ -113,7 +116,12 @@ The Shunt fixture independently implements fixed EPMD ALIVE2 and PORT2
 transcripts, both handshake roles, challenge digests, a tick barrier and a
 correlated description exchange. It checks legacy and modern creation values,
 registration loss, malformed lookup fields, premature lookup completion,
-wrong node identities and invalid digests. It uses only disposable loopback
+wrong node identities and invalid digests. Connected tests verify independent
+registered-name routing, raw nested ETF echo, PID name/creation/ID/serial
+correlation across three requests, ignored unrelated traffic, malformed matching
+replies, exact and one-over ETF dispatch budgets across siblings/list tails/map
+keys and values, opaque binary bytes, session isolation and registration loss
+while a reply is withheld. It uses only disposable loopback
 sockets and a fixture-specific cookie. Python launchers only supervise child
 processes and check exit status and output. The separate wire suite uses
 independent Python sockets and hashlib; neither Blood fixture is a substitute
