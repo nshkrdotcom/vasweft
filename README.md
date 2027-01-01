@@ -38,9 +38,13 @@ passed 19 Blood tests, 39 independent wire tests (twice), zero lint findings
 and stock OTP acceptance in both directions. Turn 011 bounds echo registration
 startup and cancels its listener scope on EPMD connection loss; it passed 20
 Blood tests, 48 independent wire tests twice, zero lint findings and live OTP
-acceptance including actual EPMD loss. Turn 012 shares the outbound registered
-request envelope and correlated reply path across echo and description clients.
-Run the expanded native and live suites after changing the code.
+acceptance including actual EPMD loss. Turns 012–013 share the outbound registered
+request envelope and correlated reply path across echo and description clients;
+Turn 013 passed 23 Blood tests, 54 wire tests twice, zero lint findings and live
+stock OTP and native acceptance. The next increment watches outbound EPMD
+registration for the whole registered portion of the batch and closes the
+PORT2 query before the peer dial. Run the expanded native and live suites
+after changing the code.
 See the limitations below before experimenting.
 
 ## Build and test
@@ -67,7 +71,7 @@ The build script runs `blood check`, `blood test`, `blood lint`, and builds `bui
 
 The executable registers with a local EPMD as an unpublished node, accepts protocol-v6 TCP handshakes, checks the cookie challenge, receives `REG_SEND` to `echo`, and replies with `SEND`. It never interprets BEAM code.
 
-Run the automated test first. It creates an isolated EPMD on an ephemeral port and kills only the child processes it starts. It tests two distinct stock OTP peers connected at once, hidden-node ping, nested ETF echo and node-down detection for both. After the outbound acceptance tests, it also terminates its own private EPMD child and requires the native echo server to exit with failure.
+Run the automated test first. It creates an isolated EPMD on an ephemeral port and kills only the child processes it starts. It tests two distinct stock OTP peers connected at once, hidden-node ping, nested ETF echo and node-down detection for both. After the interoperability tests, it also terminates its own private EPMD child while a native probe awaits a reply from an independent peer that stays connected. Both the native echo server and the probe must exit with failure.
 
 Manual test in two terminals, using a disposable cookie and loopback only:
 
@@ -174,6 +178,11 @@ validation use `tests/live.py`, which checks both one-shot and three-request
 Blood-initiated sessions with stock OTP, distinct remote PIDs, duplicate stale
 replies and node-down notification. The live suite also checks three description and three echo exchanges with a native acceptor through private EPMD. The client registers an ephemeral listener
 with EPMD for creation/lifetime purposes but does not accept incoming connections.
+The lookup socket closes after PORT2; the registered lifetime socket stays
+open until the batch succeeds or fails. The registered work races the
+registration watcher, so observed EOF, reset or unexpected registration data
+cancels and joins the unfinished batch. Normal completion cancels and joins
+the watcher, without waiting for the total deadline.
 
 ### C. Native Blood peer protocol
 
@@ -200,7 +209,7 @@ apps/peer  -----------------> packages/vasweft -> Blood std.sys.Net
                                                    | Live / SimHost
 packages/vasweft/lib.blood    checked cursor, length framing, native protocol
 packages/shunt/lib.blood   EPMD registration, identity, both handshake roles
-packages/shunt/epmd.blood  EPMD lookup
+packages/shunt/epmd.blood  EPMD lookup and registration watcher
 packages/shunt/probe.blood echo and description application protocols
 packages/shunt/etf.blood   bounded structural ETF scanner, reply encoders
 packages/shunt/dist.blood  registered envelopes, correlated replies, handler service
@@ -230,7 +239,7 @@ No Erlang types or dependency in `packages/vasweft`.
 - Local IPv4 loopback only; no TLS. Do not connect to production clusters, expose a port, or reuse a real Erlang cookie.
 - Four fixed session workers, one owned socket each, no application-level admission queue. Further connections wait in the OS listen backlog. The separate outbound client supports one loopback connection through EPMD; it does not accept connections or share the echo server's workers.
 - Each accepted socket has two handshake-stage deadlines (name, then challenge/reply), both `SHUNT_HANDSHAKE_MS` (default 5000). The complete connected-frame read has `SHUNT_RECEIVE_MS` (default 120000); writes use the handshake budget. Both settings accept 50-600000 ms. These are task cancellation deadlines, not a full OTP tick scheduler or hard real-time guarantees. Echo EPMD startup uses the handshake budget separately for the TCP dial and the complete registration exchange. No readiness is announced before a successful registration. The outbound client has one total `SHUNT_PROBE_MS` deadline (default 5000, range 50-600000), covering registration, lookup, handshake, and all responses.
-- The echo server keeps one registration watcher alongside its four workers. EOF, I/O failure or unexpected data on the registered EPMD socket fails the scope and cancels and joins the workers before closing the listener and registration. There is no automatic reconnect, heartbeat, or guarantee of prompt detection of a silently partitioned TCP connection. This is a cooperative shutdown, not preemption of arbitrary handler code. The short-lived outbound probe still only holds its registration until its total deadline or exit.
+- The echo server keeps one registration watcher alongside its four workers. EOF, I/O failure or unexpected data on the registered EPMD socket fails the scope and cancels and joins the workers before closing the listener and registration. There is no automatic reconnect, heartbeat, or guarantee of prompt detection of a silently partitioned TCP connection. This is a cooperative shutdown, not preemption of arbitrary handler code. The outbound probe races the same watcher against lookup, authentication and the batch under its original total deadline. The first completed result wins; this is not an atomic guarantee against remote registration loss concurrent with successful completion. Cancellation checks guard phase and reply-frame progress once native cancellation is observed. The owner closes the listener and registration after joining both arms. The one-shot lookup socket closes before the peer dial.
 - A node name can be reserved by only one pending or active session. Duplicate connections are closed without replacing the earlier session. Reservations are released on failure, EOF, or timeout. A fresh attempt may need to retry until closure has been observed. No full OTP simultaneous-connect/alive negotiation. A local unauthenticated peer can temporarily reserve a name or occupy a slot.
 - 1 MiB frame limit, 64-level ETF nesting and bounded aggregate arity. No application-level outbound queue. Limits are not a production security audit.
 - ETF is a structural scanner with raw payload preservation, not a complete typed term model or canonicalizing encoder. UTF-8 atoms are length-bounded but not fully semantically validated. Unsupported fun/compressed/record/cache terms are rejected on the echo path. Mandatory flags are advertised to attempt modern OTP negotiation despite this subset; full compatibility is not claimed.

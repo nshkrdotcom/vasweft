@@ -13,6 +13,8 @@ import sys
 import threading
 import time
 
+import wire  # Independent socket helpers, never imports Blood implementation.
+
 ROOT = Path(__file__).resolve().parents[1]
 BIN = Path(os.environ.get("VASWEFT_BIN_DIR", ROOT / "build"))
 
@@ -60,6 +62,78 @@ def expect(lines, marker, timeout):
             raise RuntimeError(f"process closed before {marker}")
         if marker in line:
             return
+
+
+def probe_registration_loss(port, epmd, env, cookie, host, processes):
+    """Real EPMD; independent distribution peer deliberately stays connected.
+
+    OTP's own EPMD recovery/disconnect behavior cannot explain the probe's
+    termination. Withhold the second reply and use a long probe deadline.
+    """
+    alive = "vasweft_hold_" + secrets.token_hex(4)
+    native_alive = "vasweft_native_" + secrets.token_hex(4)
+    target = f"{alive}@{host}".encode()
+    native = f"{native_alive}@{host}".encode()
+    text = "registration-loss"
+    with socket.socket() as listener, socket.create_connection((host, port), timeout=5) as registration:
+        listener.bind((host, 0))
+        listener.listen()
+        listener.settimeout(5)
+        name = alive.encode()
+        packet = (b"x" + wire.u16(listener.getsockname()[1]) + b"H\x00\x00\x06\x00\x06"
+                  + wire.u16(len(name)) + name + wire.u16(0))
+        registration.sendall(wire.frame(packet, 2))
+        status = wire.exact(registration, 2)
+        if status not in (b"v\x00", b"y\x00"):
+            raise RuntimeError("private EPMD rejected held peer")
+        creation = int.from_bytes(wire.exact(registration, 4 if status[0] == 118 else 2), "big")
+        client_env = {**env, "SHUNT_PROBE_MODE": "echo", "SHUNT_PROBE_COUNT": "2", "SHUNT_PROBE_MS": "30000"}
+        client, lines = start([str(BIN / "probe"), native_alive, alive, "echo", text], client_env, "blood-probe-loss", processes)
+        sock, _ = listener.accept()
+        with sock:
+            sock.settimeout(5)
+            initial = wire.recv_frame(sock, 2)
+            if len(initial) != 15 + len(native) or initial[:9] != b"N" + wire.u64(wire.FLAGS) or initial[13:] != wire.u16(len(native)) + native:
+                raise RuntimeError("unexpected held-peer name packet")
+            native_creation = int.from_bytes(initial[9:13], "big")
+            challenge = secrets.randbits(32)
+            challenge_packet = b"N" + wire.u64(wire.FLAGS) + wire.u32(challenge) + wire.u32(creation) + wire.u16(len(target)) + target
+            sock.sendall(wire.frame(b"sok", 2) + wire.frame(challenge_packet, 2))
+            reply = wire.recv_frame(sock, 2)
+            if len(reply) != 21 or reply[:1] != b"r" or not secrets.compare_digest(reply[5:], wire.cookie_digest(cookie, challenge)):
+                raise RuntimeError("held-peer authentication failed")
+            ours = int.from_bytes(reply[1:5], "big")
+            sock.sendall(wire.frame(b"a" + wire.cookie_digest(cookie, ours), 2))
+            for request_id in (1, 2):
+                sender = wire.pid(request_id, native, native_creation)
+                request = wire.reg("echo", wire.tup(wire.atom("shunt"), wire.atom("echo"), sender, wire.binary(text.encode())), sender)
+                if wire.recv_frame(sock, 4) != request:
+                    raise RuntimeError("unexpected held-peer request")
+                if request_id == 1:
+                    response = wire.response(wire.tup(wire.atom("shunt"), wire.atom("echo_reply"), wire.binary(text.encode())), sender)
+                    sock.sendall(wire.frame(response, 4))
+            expect(lines, f"echo: {text}", 5)
+            if client.poll() is not None:
+                raise RuntimeError("probe exited before actual EPMD loss")
+            epmd.terminate()  # only the private daemon owned by this harness
+            epmd.wait(timeout=5)
+            if client.wait(timeout=5) <= 0:
+                raise RuntimeError("native probe did not fail cleanly on EPMD loss")
+            # Keep the peer socket open; only the native client can close it.
+            try:
+                if sock.recv(1) != b"":
+                    raise RuntimeError("probe sent data after registration loss")
+            except ConnectionResetError:
+                pass
+            # Wait for stdout drainer completion, so a second success line
+            # cannot escape detection just because it was still queued.
+            while True:
+                line = lines.get(timeout=5)
+                if line is None:
+                    break
+                if line == f"echo: {text}":
+                    raise RuntimeError("probe reported a second success without a reply")
+    print("PASS: native probe exits on actual EPMD loss while independent peer withholds reply")
 
 
 def main():
@@ -149,13 +223,15 @@ def main():
         info_echo.wait(timeout=5)
         print("PASS: native Shunt client/acceptor, three description and three echo exchanges")
         # Finally verify the new lifetime policy against the actual daemon.
-        # No other distribution node is needed here; the earlier OTP clients
-        # already finished, so their own EPMD behavior cannot mask the result.
+        # The earlier OTP clients already finished. The held independent
+        # distribution peer below cannot mask registration-loss cancellation.
         loss_alive = "vasweft_loss_" + secrets.token_hex(4)
         loss_echo, loss_lines = start([str(BIN / "echo"), loss_alive, host], env, "blood-epmd-loss", procs)
         expect(loss_lines, "listening:", 5)
-        epmd.terminate()  # only the private child started by this harness
-        epmd.wait(timeout=5)
+        # The helper kills the actual daemon only after a native probe is
+        # authenticated and awaiting its second reply. Both native roles
+        # must fail even though the independent peer socket stays open.
+        probe_registration_loss(port, epmd, env, cookie, host, procs)
         if loss_echo.wait(timeout=5) <= 0:
             raise RuntimeError("native echo did not fail cleanly on EPMD loss")
         print("PASS: native listener exits on loss of its actual EPMD registration")

@@ -81,7 +81,11 @@ pub fn correlated_reply(packet: [u8], local: shunt.Identity, id: u32) -> Option<
 pub fn await_reply(fd: std.os.Fd, local: shunt.Identity, id: u32) -> std.bytes.Bytes needs { std.sys.Net } fails { shunt.Error, vasweft.Error, std.sys.IoError } {
     if id == 0 { fail shunt.Error.Malformed }
     loop {
+        // Ready socket reads need not observe native task cancellation.
+        // Check even under a stream of ticks or irrelevant replies.
+        if std.tasks.scope_cancelled() { fail shunt.Error.Rejected }
         let packet = vasweft.recv_frame(fd, .Long)?
+        if std.tasks.scope_cancelled() { fail shunt.Error.Rejected }
         if packet.len() == 0 {
             vasweft.send_frame(fd, .Long, [])?
         } else if correlated_reply(packet.view_of(), local, id)? is .Some(payload) { return payload }

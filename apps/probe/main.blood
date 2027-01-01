@@ -12,7 +12,7 @@ priv struct Request {
 /// Register a short-lived hidden node, discover a peer, and initiate a
 /// bounded sequence of requests on one authenticated connection. The local
 /// listener exists for EPMD registration only; no incoming connections.
-priv fn run(req: Request, cookie: std.Redacted<str>, port: u16) needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.os.Errno, shunt.Error, vasweft.Error } {
+priv fn run(req: Request, cookie: std.Redacted<str>, port: u16) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.os.Errno, shunt.Error, vasweft.Error } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     let local_port = std.sys.Net.local_port(listener)?
@@ -20,22 +20,45 @@ priv fn run(req: Request, cookie: std.Redacted<str>, port: u16) needs { std.sys.
     defer std.sys.Net.close_quiet(move epmd)
     let creation = shunt.register(epmd, req.alive, local_port)?
     let local = shunt.Identity { name: "${req.alive}@127.0.0.1", creation }
+    // Both arms borrow from this owner; race propagates the first result,
+    // cancels and joins the other arm before the deferred closes. A normal
+    // batch cancels the watcher. Observed registration loss fails the batch.
+    let _ = race {
+        run_registered(req, local, cookie, port)?,
+        shunt.epmd.watch_registration(epmd)?
+    }
+}
+
+// PORT2 is a one-shot query, not a registration. Close it before dialing
+// the distribution peer, including on malformed response or cancellation.
+priv fn remote_port(port: u16, target: str) -> u16 needs { std.sys.Net } fails { std.sys.IoError, shunt.Error, vasweft.Error } {
     let lookup = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
     defer std.sys.Net.close_quiet(move lookup)
-    let remote_port = shunt.epmd.lookup(lookup, req.target)?
-    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(remote_port), .None)?
+    shunt.epmd.lookup(lookup, target)?
+}
+
+priv fn run_registered(req: Request, local: shunt.Identity, cookie: std.Redacted<str>, port: u16) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.os.Errno, shunt.Error, vasweft.Error } {
+    if std.tasks.scope_cancelled() { fail shunt.Error.Rejected }
+    let peer_port = remote_port(port, req.target)?
+    if std.tasks.scope_cancelled() { fail shunt.Error.Rejected }
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(peer_port), .None)?
     defer std.sys.Net.close_quiet(move fd)
+    if std.tasks.scope_cancelled() { fail shunt.Error.Rejected }
     let remote = shunt.initiate(fd, local, "${req.target}@127.0.0.1", cookie)?
+    if std.tasks.scope_cancelled() { fail shunt.Error.Rejected }
     std.sys.Stdio.write_out("peer authenticated: ${remote.name}\n")?
     let bytes: [u8] = req.text
     // One outstanding request, distinct PID per request, same payload by
     // design: replay of the previous payload cannot satisfy the new request.
     for i in 0..req.count {
+        if std.tasks.scope_cancelled() { fail shunt.Error.Rejected }
         if req.describe {
             shunt.probe.describe(fd, local, req.destination, (i + 1).to_u32())?
+            if std.tasks.scope_cancelled() { fail shunt.Error.Rejected }
             std.sys.Stdio.write_out("describe: vasweft native 1\n")?
         } else {
             shunt.probe.exchange(fd, local, req.destination, bytes, (i + 1).to_u32())?
+            if std.tasks.scope_cancelled() { fail shunt.Error.Rejected }
             std.sys.Stdio.write_out("echo: ${req.text}\n")?
         }
     }

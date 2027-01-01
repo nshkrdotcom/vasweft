@@ -548,7 +548,8 @@ class Outbound(unittest.TestCase):
         self.registration.settimeout(4)
         packet = recv_frame(self.registration, 2)
         self.assertEqual(packet[0], 120)
-        self.assertGreater(int.from_bytes(packet[1:3], "big"), 0)
+        self.local_port = int.from_bytes(packet[1:3], "big")
+        self.assertGreater(self.local_port, 0)
         self.assertEqual(packet[3:], b"H\x00\x00\x06\x00\x06" + u16(12) + b"native_probe" + u16(0))
         self.registration.sendall(b"v\x00" + u32(CREATION))
         query, _ = self.epmd.accept()
@@ -557,7 +558,7 @@ class Outbound(unittest.TestCase):
         self.assertEqual(recv_frame(query, 2), b"zotp_peer")
         return query
 
-    def port_response(self, query, *, name=b"otp_peer", high=6, low=6):
+    def port_response(self, query, *, name=b"otp_peer", high=6, low=6, keep_open=False):
         packet = (b"w\x00" + u16(self.dist.getsockname()[1]) + b"M\x00"
                   + u16(high) + u16(low) + u16(len(name)) + name + u16(3) + b"ext")
         # Rejecting clients may close as soon as a bad header/name is read.
@@ -567,7 +568,8 @@ class Outbound(unittest.TestCase):
                 query.sendall(bytes([byte]))
         else:
             query.sendall(packet)
-        query.close()
+        if not keep_open:
+            query.close()
 
     def accept_name(self, query):
         self.port_response(query)
@@ -602,7 +604,7 @@ class Outbound(unittest.TestCase):
         self.assertEqual(recv_frame(sock, 4), expected)
         return sender
 
-    def finish(self, success, completed=None, timeout=6):
+    def finish(self, success, completed=None, timeout=6, registration_open=True):
         out, err = self.proc.communicate(timeout=timeout)
         if success:
             self.assertEqual(self.proc.returncode, 0, err)
@@ -614,7 +616,8 @@ class Outbound(unittest.TestCase):
         self.assertEqual(out.splitlines().count(line), completed, out)
         if completed:
             self.assertEqual(out.count(b"peer authenticated:"), 1, out)
-        self.assertEqual(self.registration.recv(1), b"")
+        if registration_open:
+            assert_socket_closed(self, self.registration)
 
     def echo_reply(self, sender, text=None):
         payload = self.TEXT.encode() if text is None else text
@@ -630,6 +633,81 @@ class Outbound(unittest.TestCase):
         if payload is None:
             payload = tup(atom("vasweft"), atom("native"), small(1))
         return frame(response(payload, sender), 4)
+
+    def assert_listener_closed(self):
+        with self.assertRaises(ConnectionRefusedError):
+            with connect(self.local_port):
+                pass
+
+    def test_registration_loss_during_lookup(self):
+        query = self.start_probe(budget=20000)
+        # Hold lookup open with an incomplete valid PORT2 prefix. Ordinary
+        # timeout is 20s; registration loss must wake the blocked query now.
+        query.sendall(b"w\x00")
+        self.registration.shutdown(socket.SHUT_WR)
+        self.finish(False, timeout=4)
+        assert_socket_closed(self, query)
+        self.assert_listener_closed()
+        import select
+        self.assertFalse(select.select([self.dist], [], [], 0)[0])
+
+    def test_registration_loss_during_handshake(self):
+        sock = self.accept_name(self.start_probe(budget=20000))
+        self.registration.shutdown(socket.SHUT_WR)
+        self.finish(False, timeout=4)
+        assert_socket_closed(self, sock)
+        self.assert_listener_closed()
+
+    def test_registration_reset_during_first_reply(self):
+        sock = self.accept_name(self.start_probe(budget=20000))
+        self.handshake(sock)
+        self.request(sock)
+        self.registration.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        self.registration.close()
+        self.finish(False, timeout=4, registration_open=False)
+        assert_socket_closed(self, sock)
+        self.assert_listener_closed()
+
+    def test_registration_loss_stops_echo_batch(self):
+        sock = self.accept_name(self.start_probe(budget=20000, count=3))
+        self.handshake(sock)
+        first = self.request(sock, 1)
+        sock.sendall(self.echo_reply(first))
+        self.request(sock, 2)
+        # The exchange is still pending after a stale reply and a tick.
+        self.tick_barrier(sock, self.echo_reply(first))
+        self.registration.shutdown(socket.SHUT_WR)
+        self.finish(False, completed=1, timeout=4)
+        assert_socket_closed(self, sock)
+        self.assert_listener_closed()
+
+    def test_registration_unexpected_data_stops_description_batch(self):
+        sock = self.accept_name(self.start_probe(budget=20000, count=3, mode="describe"))
+        self.handshake(sock)
+        sock.sendall(self.description(self.request(sock, 1)))
+        self.request(sock, 2)
+        self.registration.sendall(b"!")
+        self.finish(False, completed=1, timeout=4)
+        assert_socket_closed(self, sock)
+        self.assert_listener_closed()
+
+    def test_lookup_released_before_authentication_and_normal_watcher_cancel(self):
+        query = self.start_probe(budget=20000)
+        # A nonconforming test daemon deliberately leaves PORT2 open. A
+        # completed query is owned independently of the lifetime socket.
+        self.port_response(query, keep_open=True)
+        assert_socket_closed(self, query)
+        sock, _ = self.dist.accept()
+        self.addCleanup(sock.close)
+        sock.settimeout(4)
+        self.assertEqual(recv_frame(sock, 2), b"N" + u64(FLAGS) + u32(CREATION) + u16(len(self.LOCAL)) + self.LOCAL)
+        self.handshake(sock)
+        sock.sendall(self.echo_reply(self.request(sock)))
+        # Registration remains live until the client itself exits. Waiting
+        # for the watcher or 20s deadline would fail the normal path.
+        self.finish(True, timeout=4)
+        assert_socket_closed(self, sock)
+        self.assert_listener_closed()
 
     def test_description_batch_correlates_and_accepts_alternate_encoding(self):
         sock = self.accept_name(self.start_probe(count=3, mode="describe"))
