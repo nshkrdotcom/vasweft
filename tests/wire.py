@@ -1301,7 +1301,7 @@ class NativePeer(unittest.TestCase):
 
 
 class RuntimeEnvelope(unittest.TestCase):
-    """Independent v1 bytes against the actual generic node listener."""
+    """Independent v2 bytes against the actual generic node listener."""
 
     def oracle_listener(self):
         listener = socket.socket()
@@ -1311,33 +1311,35 @@ class RuntimeEnvelope(unittest.TestCase):
         listener.settimeout(5)
         return listener
 
-    def oracle_session(self, listener):
+    def oracle_session(self, listener, delay=0):
         sock, _ = listener.accept()
         self.addCleanup(sock.close)
         sock.settimeout(3)
         hello = recv_frame(sock, 4)
-        self.assertEqual(hello[:4], b"VW\x01\x01")
-        sock.sendall(frame(b"VW\x01\x01" + bytes(range(16)) + u16(11) + b"oracle-node", 4))
+        self.assertEqual(hello[:4], b"VW\x02\x01")
+        if delay:
+            time.sleep(delay)
+        sock.sendall(frame(b"VW\x02\x01" + bytes(range(16)) + u16(11) + b"oracle-node", 4))
         return sock
 
     def oracle_reply(self, sock, req, status=0, generation=0, payload=b""):
-        sock.sendall(frame(b"VW\x01\x05" + req[4:12] + bytes([status]) + u64(generation) + payload, 4))
+        sock.sendall(frame(b"VW\x02\x05" + req[4:12] + bytes([status]) + u64(generation) + payload, 4))
 
     def runtime_hello(self, sock, peer):
-        sock.sendall(frame(b"VW\x01\x01" + bytes(range(16)) + u16(6) + b"oracle", 4))
+        sock.sendall(frame(b"VW\x02\x01" + bytes(range(16)) + u16(6) + b"oracle", 4))
         hello = recv_frame(sock, 4)
-        self.assertEqual(hello[:4], b"VW\x01\x01")
+        self.assertEqual(hello[:4], b"VW\x02\x01")
         self.assertEqual(hello[20:], u16(len(peer)) + peer)
         return hello[4:20]
 
-    def runtime_request(self, incarnation, kind, ident, name, generation=0, payload=b""):
-        return frame(b"VW\x01" + bytes([kind]) + u64(ident) + incarnation +
-                     u64(generation) + u16(len(name)) + name + payload, 4)
+    def runtime_request(self, incarnation, kind, ident, name, generation=0, payload=b"", budget=10000):
+        return frame(b"VW\x02" + bytes([kind]) + u64(ident) + incarnation +
+                     u64(generation) + u64(budget) + u16(len(name)) + name + payload, 4)
 
     def runtime_resolve(self, sock, incarnation, ident, name):
         sock.sendall(self.runtime_request(incarnation, 3, ident, name))
         response = recv_frame(sock, 4)
-        self.assertEqual(response[:13], b"VW\x01\x05" + u64(ident) + b"\x00")
+        self.assertEqual(response[:13], b"VW\x02\x05" + u64(ident) + b"\x00")
         self.assertEqual(len(response), 21)
         generation = int.from_bytes(response[13:21], "big")
         self.assertGreater(generation, 0)
@@ -1351,6 +1353,50 @@ class RuntimeEnvelope(unittest.TestCase):
         ready = proc.stdout.readline()
         self.assertTrue(ready.startswith(b"ready:"), ready)
         return proc, int(ready.split(b":", 1)[1])
+
+    def test_idle_stream_population_preserves_application_and_control_progress(self):
+        # Keep six complete handshaken streams open. A default server's
+        # configured call concurrency is not a reason to occupy eight
+        # carrier threads on each stream before it has submitted a call.
+        # The same test can be run under a process-local carrier constraint.
+        proc, port = self.runtime_host("cluster-example", "host-services", "idle-pressure", "127.0.0.1:0", "echo")
+        streams = []
+        for _ in range(6):
+            sock = connect(port)
+            self.addCleanup(sock.close)
+            inc = self.runtime_hello(sock, b"idle-pressure")
+            streams.append((sock, inc))
+        for sock, inc in streams:
+            gen = self.runtime_resolve(sock, inc, 1, b"echo")
+            sock.sendall(self.runtime_request(inc, 4, 2, b"echo", gen, b"progress"))
+            self.assertEqual(recv_frame(sock, 4), b"VW\x02\x05" + u64(2) + b"\x00" + u64(gen) + b"progress")
+        self.assertIsNone(proc.poll())
+
+    def test_registration_admission_isolates_sibling_and_reclaims_permit(self):
+        import select
+        proc, port = self.runtime_host("cluster-example", "host-services", "limited", "127.0.0.1:0", "limited-wait,echo")
+        with connect(port) as first, connect(port) as second:
+            inc = self.runtime_hello(first, b"limited")
+            self.assertEqual(self.runtime_hello(second, b"limited"), inc)
+            gen = self.runtime_resolve(first, inc, 1, b"limited-wait")
+            first.sendall(self.runtime_request(inc, 4, 2, b"limited-wait", gen, b"8000", budget=2500))
+            self.assertTrue(select.select([proc.stdout], [], [], 2)[0])
+            self.assertEqual(proc.stdout.readline(), b"admitted wait\n")
+            self.assertEqual(self.runtime_resolve(second, inc, 3, b"limited-wait"), gen)
+            second.sendall(self.runtime_request(inc, 4, 4, b"limited-wait", gen, b"0"))
+            self.assertEqual(recv_frame(second, 4), b"VW\x02\x05" + u64(4) + b"\x04" + u64(0))
+            echo = self.runtime_resolve(second, inc, 5, b"echo")
+            second.sendall(self.runtime_request(inc, 4, 6, b"echo", echo, b"sibling"))
+            self.assertEqual(recv_frame(second, 4), b"VW\x02\x05" + u64(6) + b"\x00" + u64(echo) + b"sibling")
+            second.sendall(self.runtime_request(inc, 7, 7, b"catalog"))
+            catalog = recv_frame(second, 4)
+            self.assertEqual(catalog[:25], b"VW\x02\x05" + u64(7) + b"\x00" + u64(0) + b"VW\x02\x08")
+            self.assertFalse(select.select([proc.stdout], [], [], 0)[0], "rejected handler entered")
+            self.assertEqual(recv_frame(first, 4), b"VW\x02\x05" + u64(2) + b"\x05" + u64(0))
+            second.sendall(self.runtime_request(inc, 4, 8, b"limited-wait", gen, b"0"))
+            self.assertEqual(recv_frame(second, 4), b"VW\x02\x05" + u64(8) + b"\x00" + u64(gen) + b"waited")
+            self.assertTrue(select.select([proc.stdout], [], [], 2)[0])
+            self.assertEqual(proc.stdout.readline(), b"admitted wait\n")
 
     def test_short_controls_progress_while_call_workers_busy(self):
         import select
@@ -1373,16 +1419,16 @@ class RuntimeEnvelope(unittest.TestCase):
                          self.runtime_request(incarnation, 7, 11, b"catalog"))
             replies = {int.from_bytes(r[4:12], "big"): r for r in (recv_frame(sock, 4), recv_frame(sock, 4))}
             self.assertEqual(set(replies), {10, 11})
-            self.assertEqual(replies[10][:13], b"VW\x01\x05" + u64(10) + b"\x00")
+            self.assertEqual(replies[10][:13], b"VW\x02\x05" + u64(10) + b"\x00")
             self.assertGreater(int.from_bytes(replies[10][13:21], "big"), 0)
-            self.assertEqual(replies[11][:21], b"VW\x01\x05" + u64(11) + b"\x00" + u64(0))
-            self.assertEqual(replies[11][21:25], b"VW\x01\x08")
+            self.assertEqual(replies[11][:21], b"VW\x02\x05" + u64(11) + b"\x00" + u64(0))
+            self.assertEqual(replies[11][21:25], b"VW\x02\x08")
         # The old session is cancelled on EOF. A new peer remains usable.
         with connect(port) as sibling:
             incarnation = self.runtime_hello(sibling, b"pressure")
             generation = self.runtime_resolve(sibling, incarnation, 1, b"echo")
             sibling.sendall(self.runtime_request(incarnation, 4, 2, b"echo", generation, b"alive"))
-            self.assertEqual(recv_frame(sibling, 4), b"VW\x01\x05" + u64(2) + b"\x00" + u64(generation) + b"alive")
+            self.assertEqual(recv_frame(sibling, 4), b"VW\x02\x05" + u64(2) + b"\x00" + u64(generation) + b"alive")
 
     def test_slow_reader_shed_reuses_owned_connection_slot(self):
         # Two server slots: keep an independent sibling alive throughout.
@@ -1411,12 +1457,12 @@ class RuntimeEnvelope(unittest.TestCase):
                 pass
             self.assertGreater(sent, 0)
             sibling.sendall(self.runtime_request(inc, 4, 2, b"echo", gen, b"sibling"))
-            self.assertEqual(recv_frame(sibling, 4), b"VW\x01\x05" + u64(2) + b"\x00" + u64(gen) + b"sibling")
+            self.assertEqual(recv_frame(sibling, 4), b"VW\x02\x05" + u64(2) + b"\x00" + u64(gen) + b"sibling")
             with connect(port) as replacement:
                 new_inc = self.runtime_hello(replacement, b"pressure")
                 new_gen = self.runtime_resolve(replacement, new_inc, 1, b"echo")
                 replacement.sendall(self.runtime_request(new_inc, 4, 2, b"echo", new_gen, b"reused"))
-                self.assertEqual(recv_frame(replacement, 4), b"VW\x01\x05" + u64(2) + b"\x00" + u64(new_gen) + b"reused")
+                self.assertEqual(recv_frame(replacement, 4), b"VW\x02\x05" + u64(2) + b"\x00" + u64(new_gen) + b"reused")
             self.assertLess(time.monotonic() - started, 7)
             self.assertIsNone(proc.poll())
 
@@ -1434,13 +1480,15 @@ class RuntimeEnvelope(unittest.TestCase):
                 inc = bytes(range(16))
                 with self.oracle_session(listener) as sock:
                     req = recv_frame(sock, 4)
-                    self.assertEqual(req, b"VW\x01\x03" + u64(1) + inc + u64(0) + u16(4) + b"echo")
+                    self.assertEqual(req[:36] + req[44:], b"VW\x02\x03" + u64(1) + inc + u64(0) + u16(4) + b"echo")
+                    self.assertTrue(0 < int.from_bytes(req[36:44], "big") <= 600)
                     if scenario == "wrong-resolution-id":
-                        sock.sendall(frame(b"VW\x01\x05" + u64(99) + b"\x00" + u64(7), 4))
+                        sock.sendall(frame(b"VW\x02\x05" + u64(99) + b"\x00" + u64(7), 4))
                     else:
                         self.oracle_reply(sock, req, generation=7)
                         req = recv_frame(sock, 4)
-                        self.assertEqual(req, b"VW\x01\x04" + u64(2) + inc + u64(7) + u16(4) + b"echo" + b"value")
+                        self.assertEqual(req[:36] + req[44:], b"VW\x02\x04" + u64(2) + inc + u64(7) + u16(4) + b"echo" + b"value")
+                        self.assertTrue(0 < int.from_bytes(req[36:44], "big") <= 600)
                         if scenario != "lost-call":
                             self.oracle_reply(sock, req, generation=8 if scenario == "wrong-generation" else 7, payload=b"value")
                     assert_socket_closed(self, sock)
@@ -1448,6 +1496,138 @@ class RuntimeEnvelope(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, err)
                 self.assertEqual(out, {"success": b"ok value\n", "wrong-resolution-id": b"rejected \n"}.get(scenario, b"unknown \n"))
                 self.assertFalse(select.select([listener], [], [], 0)[0], "unexpected replay connection")
+
+    def test_v2_rejects_old_hello_and_invalid_duration(self):
+        _, port = self.runtime_host("stateless-service", "version", "127.0.0.1:0")
+        with connect(port) as old:
+            old.sendall(frame(b"VW\x01\x01" + bytes(range(16)) + u16(6) + b"oracle", 4))
+            assert_socket_closed(self, old)
+        for duration in (0, 2**64 - 1):
+            with connect(port) as sock:
+                inc = self.runtime_hello(sock, b"version")
+                sock.sendall(self.runtime_request(inc, 3, 1, b"echo", budget=duration))
+                assert_socket_closed(self, sock)
+        with connect(port) as sock:
+            inc = self.runtime_hello(sock, b"version")
+            gen = self.runtime_resolve(sock, inc, 1, b"echo")
+            sock.sendall(self.runtime_request(inc, 4, 2, b"echo", gen, b"valid"))
+            self.assertEqual(recv_frame(sock, 4), b"VW\x02\x05" + u64(2) + b"\x00" + u64(gen) + b"valid")
+
+    def test_one_shot_remaining_duration_not_renewed(self):
+        import select
+        for expire in (False, True):
+            with self.subTest(expire=expire):
+                listener = self.oracle_listener()
+                budget = 750 if expire else 2000
+                env = {**os.environ, "VASWEFT_RPC_CALL_MS": str(budget)}
+                proc = subprocess.Popen([str(BIN / "native-call"), "direct", "caller", "oracle-node",
+                                         f"127.0.0.1:{listener.getsockname()[1]}", "echo", "value"],
+                                        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                self.addCleanup(stop, proc)
+                with self.oracle_session(listener, delay=0.3) as sock:
+                    first = recv_frame(sock, 4)
+                    self.assertEqual(first[:4], b"VW\x02\x03")
+                    remaining = int.from_bytes(first[36:44], "big")
+                    self.assertTrue(0 < remaining <= budget - 250, remaining)
+                    if not expire:
+                        time.sleep(0.35)
+                        self.oracle_reply(sock, first, generation=7)
+                        call = recv_frame(sock, 4)
+                        self.assertEqual(call[:4], b"VW\x02\x04")
+                        self.assertTrue(0 < int.from_bytes(call[36:44], "big") <= remaining - 300)
+                        self.oracle_reply(sock, call, generation=7, payload=b"value")
+                    # An expired resolution must not send an invocation.
+                    assert_socket_closed(self, sock)
+                out, err = proc.communicate(timeout=3)
+                self.assertEqual(proc.returncode, 0, err)
+                self.assertEqual(out, b"deadline \n" if expire else b"ok value\n")
+                self.assertFalse(select.select([listener], [], [], 0)[0])
+
+    def test_queue_residence_and_admitted_timeout_distinct(self):
+        import select
+        proc, port = self.runtime_host("cluster-example", "host-services", "deadline-host", "127.0.0.1:0", "wait,echo")
+        with connect(port) as sock:
+            sock.settimeout(5)
+            inc = self.runtime_hello(sock, b"deadline-host")
+            gen = self.runtime_resolve(sock, inc, 1, b"wait")
+            sock.sendall(b"".join(self.runtime_request(inc, 4, i, b"wait", gen, b"2500", budget=5000) for i in range(2, 10)))
+            admitted = b""
+            end = time.monotonic() + 2
+            while admitted.count(b"admitted wait\n") < 8:
+                self.assertTrue(select.select([proc.stdout], [], [], max(0, end - time.monotonic()))[0])
+                chunk = os.read(proc.stdout.fileno(), 1024)
+                self.assertTrue(chunk)
+                admitted += chunk
+            self.assertEqual(admitted, b"admitted wait\n" * 8)
+            sock.sendall(self.runtime_request(inc, 4, 10, b"wait", gen, b"0", budget=100) +
+                         self.runtime_request(inc, 3, 11, b"echo"))
+            replies = {int.from_bytes(r[4:12], "big"): r for r in (recv_frame(sock, 4) for _ in range(10))}
+            self.assertEqual(set(replies), set(range(2, 12)))
+            self.assertEqual(replies[10], b"VW\x02\x05" + u64(10) + b"\x06" + u64(0))
+            for ident in range(2, 10):
+                self.assertEqual(replies[ident], b"VW\x02\x05" + u64(ident) + b"\x00" + u64(gen) + b"waited")
+            self.assertFalse(select.select([proc.stdout], [], [], 0)[0], "expired queued handler ran")
+            sock.sendall(self.runtime_request(inc, 4, 12, b"wait", gen, b"8000", budget=500))
+            self.assertTrue(select.select([proc.stdout], [], [], 2)[0])
+            self.assertEqual(os.read(proc.stdout.fileno(), 1024), b"admitted wait\n")
+            self.assertEqual(recv_frame(sock, 4), b"VW\x02\x05" + u64(12) + b"\x05" + u64(0))
+            echo = int.from_bytes(replies[11][13:21], "big")
+            sock.sendall(self.runtime_request(inc, 4, 13, b"echo", echo, b"alive"))
+            self.assertEqual(recv_frame(sock, 4), b"VW\x02\x05" + u64(13) + b"\x00" + u64(echo) + b"alive")
+
+    def test_forwarded_deadline_across_two_real_hosts(self):
+        import select
+        listener = self.oracle_listener()
+        middle = subprocess.Popen([str(BIN / "cluster-example"), "host-services", "middle", "127.0.0.1:0", "route",
+                                   "oracle-node", f"127.0.0.1:{listener.getsockname()[1]}"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(stop, middle)
+        with self.oracle_session(listener) as observation:
+            catalog = recv_frame(observation, 4)
+            self.assertEqual(catalog[:4], b"VW\x02\x07")
+            self.oracle_reply(observation, catalog, payload=b"VW\x02\x08" + u64(7) + u16(1) + u16(4) + b"echo" + u64(7))
+
+            # Keep the independent observation stream valid during both host
+            # startups. Otherwise its 3s budget can expire before the call,
+            # and its reconnect can be mistaken for the invocation stream.
+            def confirm_watch():
+                watch = recv_frame(observation, 4)
+                self.assertEqual(watch[:4], b"VW\x02\x09")
+                self.oracle_reply(observation, watch, payload=b"VW\x02\x0a" + u64(7))
+
+            def ready_port(proc):
+                end = time.monotonic() + 5
+                while True:
+                    readable = select.select([proc.stdout, observation], [], [], max(0, end - time.monotonic()))[0]
+                    self.assertTrue(readable, "host did not publish readiness")
+                    if proc.stdout in readable:
+                        ready = proc.stdout.readline()
+                        self.assertTrue(ready.startswith(b"ready:"), ready)
+                        return int(ready.split(b":", 1)[1])
+                    confirm_watch()
+                    self.assertGreater(end - time.monotonic(), 0)
+
+            port = ready_port(middle)
+            outer_proc = subprocess.Popen([str(BIN / "cluster-example"), "host-services", "outer", "127.0.0.1:0", "relay",
+                                           "middle", f"127.0.0.1:{port}"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.addCleanup(stop, outer_proc)
+            outer = ready_port(outer_proc)
+            with connect(outer) as sock:
+                inc = self.runtime_hello(sock, b"outer")
+                gen = self.runtime_resolve(sock, inc, 1, b"relay")
+                # Explicit watch progress just before submission; the entire
+                # 2400ms call now fits within the next 3000ms watch budget.
+                confirm_watch()
+                sock.sendall(self.runtime_request(inc, 4, 2, b"relay", gen, b"route echo value", budget=2400))
+                with self.oracle_session(listener, delay=0.35) as last:
+                    req = recv_frame(last, 4)
+                    self.assertEqual(req[:36] + req[44:], b"VW\x02\x04" + u64(1) + bytes(range(16)) + u64(7) + u16(4) + b"echo" + b"value")
+                    remaining = int.from_bytes(req[36:44], "big")
+                    self.assertTrue(0 < remaining <= 2100, remaining)
+                    self.oracle_reply(last, req, generation=7, payload=b"value")
+                    assert_socket_closed(self, last)
+                self.assertEqual(recv_frame(sock, 4), b"VW\x02\x05" + u64(2) + b"\x00" + u64(gen) + b"value")
+                print(f"forwarded remaining duration: 2400 -> {remaining} ms", flush=True)
 
     def test_client_retires_lost_reply_and_partial_frame(self):
         for partial in (False, True):
@@ -1462,12 +1642,12 @@ class RuntimeEnvelope(unittest.TestCase):
                 with self.oracle_session(listener) as sock:
                     for _ in range(2):
                         req = recv_frame(sock, 4)
-                        self.assertEqual(req[:4], b"VW\x01\x03")
+                        self.assertEqual(req[:4], b"VW\x02\x03")
                         self.oracle_reply(sock, req, generation=1)
                     calls = [recv_frame(sock, 4) for _ in range(2)]
                     self.assertEqual({req[-3:] for req in calls}, {b"one", b"two"})
                     for req in calls:
-                        self.assertEqual(req[:4], b"VW\x01\x04")
+                        self.assertEqual(req[:4], b"VW\x02\x04")
                     started = time.monotonic()
                     if partial:
                         sock.sendall(b"\x00\x00")  # stall within the frame header
@@ -1487,7 +1667,7 @@ class RuntimeEnvelope(unittest.TestCase):
         proc = subprocess.Popen([str(BIN / "cluster-example"), "watch", "caller", "oracle-node",
                                  f"127.0.0.1:{listener.getsockname()[1]}"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.addCleanup(stop, proc)
-        catalog = b"VW\x01\x08" + u64(1) + u16(1) + u16(4) + b"echo" + u64(1)
+        catalog = b"VW\x02\x08" + u64(1) + u16(1) + u16(4) + b"echo" + u64(1)
         previous = None
         for attempt in range(7):
             sock = self.oracle_session(listener)
@@ -1501,17 +1681,17 @@ class RuntimeEnvelope(unittest.TestCase):
                     self.assertLess(now - previous, 1.4)
             with sock:
                 req = recv_frame(sock, 4)
-                self.assertEqual(req[:4], b"VW\x01\x07")
+                self.assertEqual(req[:4], b"VW\x02\x07")
                 self.oracle_reply(sock, req, payload=catalog)
                 watch = recv_frame(sock, 4)
-                self.assertEqual(watch[:4], b"VW\x01\x09")
+                self.assertEqual(watch[:4], b"VW\x02\x09")
                 if attempt == 6:
                     break
                 if attempt == 5:
                     time.sleep(1.15)
-                    self.oracle_reply(sock, watch, payload=b"VW\x01\x0a" + u64(1))
+                    self.oracle_reply(sock, watch, payload=b"VW\x02\x0a" + u64(1))
                     watch = recv_frame(sock, 4)
-                    self.assertEqual(watch[:4], b"VW\x01\x09")
+                    self.assertEqual(watch[:4], b"VW\x02\x09")
                 previous = time.monotonic()
                 if attempt % 2 == 0 or attempt == 5:
                     self.oracle_reply(sock, watch, status=4)
@@ -1530,18 +1710,18 @@ class RuntimeEnvelope(unittest.TestCase):
         port = int(ready.split(b":", 1)[1])
         sock = connect(port)
         self.addCleanup(sock.close)
-        sock.sendall(frame(b"VW\x01\x01" + bytes(range(16)) + u16(6) + b"oracle", 4))
+        sock.sendall(frame(b"VW\x02\x01" + bytes(range(16)) + u16(6) + b"oracle", 4))
         hello = recv_frame(sock, 4)
-        self.assertEqual(hello[:4], b"VW\x01\x01")
+        self.assertEqual(hello[:4], b"VW\x02\x01")
         self.assertEqual(hello[20:], u16(11) + b"oracle-node")
         inc = hello[4:20]
 
-        def request(kind, ident, name, generation, payload=b"", incarnation=inc):
-            return frame(b"VW\x01" + bytes([kind]) + u64(ident) + incarnation +
-                         u64(generation) + u16(len(name)) + name + payload, 4)
+        def request(kind, ident, name, generation, payload=b"", incarnation=inc, budget=10000):
+            return frame(b"VW\x02" + bytes([kind]) + u64(ident) + incarnation +
+                         u64(generation) + u64(budget) + u16(len(name)) + name + payload, 4)
 
         def response(ident, status, generation, payload=b""):
-            return b"VW\x01\x05" + u64(ident) + bytes([status]) + u64(generation) + payload
+            return b"VW\x02\x05" + u64(ident) + bytes([status]) + u64(generation) + payload
 
         sock.sendall(request(3, 1, b"echo", 0))
         resolved = recv_frame(sock, 4)
@@ -1564,7 +1744,7 @@ class RuntimeEnvelope(unittest.TestCase):
         sock.sendall(request(7, 5, b"catalog", 0))
         catalog = recv_frame(sock, 4)
         self.assertEqual(catalog[:21], response(5, 0, 0))
-        self.assertEqual(catalog[21:25], b"VW\x01\x08")
+        self.assertEqual(catalog[21:25], b"VW\x02\x08")
         revision, count = struct.unpack_from(">QH", catalog, 25)
         offset = 35
         entries = {}
@@ -1593,7 +1773,7 @@ class RuntimeEnvelope(unittest.TestCase):
         sock.sendall(request(9, 8, b"catalog", 0, u64(revision) + struct.pack(">I", 2000)) +
                      request(4, 9, b"echo", generation, b"during-watch"))
         self.assertEqual(recv_frame(sock, 4), response(9, 0, generation, b"during-watch"))
-        self.assertEqual(recv_frame(sock, 4), response(8, 0, 0, b"VW\x01\x0a" + u64(revision)))
+        self.assertEqual(recv_frame(sock, 4), response(8, 0, 0, b"VW\x02\x0a" + u64(revision)))
         # A duplicate request id is a protocol violation, not re-execution.
         sock.sendall(request(4, 9, b"echo", generation, b"duplicate"))
         assert_socket_closed(self, sock)
@@ -1609,17 +1789,17 @@ class RuntimeEnvelope(unittest.TestCase):
         def session():
             sock = connect(port)
             self.addCleanup(sock.close)
-            sock.sendall(frame(b"VW\x01\x01" + bytes(range(16)) + u16(6) + b"oracle", 4))
+            sock.sendall(frame(b"VW\x02\x01" + bytes(range(16)) + u16(6) + b"oracle", 4))
             hello = recv_frame(sock, 4)
-            self.assertEqual(hello[:4], b"VW\x01\x01")
+            self.assertEqual(hello[:4], b"VW\x02\x01")
             self.assertEqual(hello[20:], u16(11) + b"oracle-node")
             return sock, hello[4:20]
 
-        def request(kind, ident, inc, name, generation=0, payload=b""):
-            return frame(b"VW\x01" + bytes([kind]) + u64(ident) + inc + u64(generation) + u16(len(name)) + name + payload, 4)
+        def request(kind, ident, inc, name, generation=0, payload=b"", budget=10000):
+            return frame(b"VW\x02" + bytes([kind]) + u64(ident) + inc + u64(generation) + u64(budget) + u16(len(name)) + name + payload, 4)
 
         def response(ident, status, generation=0, payload=b""):
-            return b"VW\x01\x05" + u64(ident) + bytes([status]) + u64(generation) + payload
+            return b"VW\x02\x05" + u64(ident) + bytes([status]) + u64(generation) + payload
 
         healthy, inc = session()
         # Disabled disclosure is a rejection, not an authoritative empty view.
@@ -1677,16 +1857,58 @@ class FederatedRuntime(ProjectionFixture):
     def setUp(self):
         self.start_projection(["federated", "127.0.0.1:0"])
 
+    def test_committed_mutation_lost_reply_is_uncertain(self):
+        import select
+        # Relay the actual bytes of a one-shot client to a real worker host.
+        # Withhold only the completed mutation response, not its execution.
+        with socket.socket() as listener, connect(self.native_port) as target, connect(self.native_port) as observer:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(3)
+            env = {**os.environ, "VASWEFT_RPC_CALL_MS": "1500"}
+            proc = subprocess.Popen([str(BIN / "native-call"), "direct", "caller", "federated",
+                                     f"127.0.0.1:{listener.getsockname()[1]}", "ledger", "put lost committed"],
+                                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.addCleanup(stop, proc)
+            peer, _ = listener.accept()
+            with peer:
+                peer.settimeout(3)
+                target.sendall(frame(recv_frame(peer, 4), 4))
+                hello = recv_frame(target, 4)
+                self.assertEqual(hello[:4], b"VW\x02\x01")
+                peer.sendall(frame(hello, 4))
+                inc = hello[4:20]
+                target.sendall(frame(recv_frame(peer, 4), 4))
+                resolution = recv_frame(target, 4)
+                self.assertEqual(resolution[:13], b"VW\x02\x05" + u64(1) + b"\x00")
+                gen = resolution[13:21]
+                peer.sendall(frame(resolution, 4))
+                call = recv_frame(peer, 4)
+                self.assertEqual(call[:36] + call[44:], b"VW\x02\x04" + u64(2) + inc + gen + u16(6) + b"ledgerput lost committed")
+                target.sendall(frame(call, 4))
+                self.assertEqual(recv_frame(target, 4), b"VW\x02\x05" + u64(2) + b"\x00" + gen + b"stored")
+                # A separate connection observes the real state change while
+                # the original caller is still waiting without its response.
+                observer.sendall(frame(b"VW\x02\x01" + bytes(range(16)) + u16(6) + b"oracle", 4))
+                self.assertEqual(recv_frame(observer, 4)[4:20], inc)
+                observer.sendall(frame(b"VW\x02\x04" + u64(1) + inc + gen + u64(1000) + u16(6) + b"ledgerget lost", 4))
+                self.assertEqual(recv_frame(observer, 4), b"VW\x02\x05" + u64(1) + b"\x00" + gen + b"committed")
+                assert_socket_closed(self, peer)
+            out, err = proc.communicate(timeout=3)
+            self.assertEqual(proc.returncode, 0, err)
+            self.assertEqual(out, b"unknown \n")
+            self.assertFalse(select.select([listener], [], [], 0)[0], "mutation replay")
+
     def test_shared_state_exact_reference_and_projection_isolation(self):
         with self.handshake() as beam, connect(self.native_port) as native:
-            native.sendall(frame(b"VW\x01\x01" + bytes(range(16)) + u16(6) + b"oracle", 4))
+            native.sendall(frame(b"VW\x02\x01" + bytes(range(16)) + u16(6) + b"oracle", 4))
             hello = recv_frame(native, 4)
             self.assertEqual(hello[20:], u16(9) + b"federated")
             inc = hello[4:20]
-            def request(kind, ident, generation, data=b"", name=b"ledger"):
-                return frame(b"VW\x01" + bytes([kind]) + u64(ident) + inc + u64(generation) + u16(len(name)) + name + data, 4)
+            def request(kind, ident, generation, data=b"", name=b"ledger", budget=10000):
+                return frame(b"VW\x02" + bytes([kind]) + u64(ident) + inc + u64(generation) + u64(budget) + u16(len(name)) + name + data, 4)
             def native_reply(ident, generation, data):
-                return b"VW\x01\x05" + u64(ident) + b"\x00" + u64(generation) + data
+                return b"VW\x02\x05" + u64(ident) + b"\x00" + u64(generation) + data
             def projected(verb, tag, *args):
                 msg = tup(atom("vasweft"), atom(verb), pid(), binary(tag), *(binary(a) for a in args))
                 beam.sendall(frame(reg("vasweft", msg), 4))
@@ -1724,7 +1946,7 @@ class FederatedRuntime(ProjectionFixture):
             self.assertEqual(recv_frame(native, 4), native_reply(5, sibling_gen, b"sibling"))
             # A generation belonging to the other entity is not a valid binding.
             native.sendall(request(4, 6, sibling_gen, b"delete cross"))
-            self.assertEqual(recv_frame(native, 4), b"VW\x01\x05" + u64(6) + b"\x03" + u64(0))
+            self.assertEqual(recv_frame(native, 4), b"VW\x02\x05" + u64(6) + b"\x03" + u64(0))
             self.registration.shutdown(socket.SHUT_WR)
             assert_socket_closed(self, beam)
             native.sendall(request(4, 7, gen, b"get cross"))

@@ -26,7 +26,7 @@ priv fn report(t: vasweft_topology.Topology<std.sys.SocketAddr>, slot: u64, epoc
 /// A successful connection retains its own watch revision. Reconnection must
 /// obtain a full catalog before comparing revisions; a reboot may reset them.
 priv fn watch_session(t: vasweft_topology.Topology<std.sys.SocketAddr>, slot: u64, epoch: u64, session: vasweft_rpc.client.Session, limits: ObserveLimits) -> bool {
-    let initial = match session.catalog(limits.budget_ms) {
+    let initial = match session.catalog(vasweft_rpc.client.deadline(limits.budget_ms)) {
         .Ok(snapshot) => snapshot.clone(),
         .Err(cause) => { let _ = report(t, slot, epoch, catalog_failure(cause)); return false }
     }
@@ -37,7 +37,7 @@ priv fn watch_session(t: vasweft_topology.Topology<std.sys.SocketAddr>, slot: u6
     let healthy = false
     while !std.tasks.scope_cancelled() {
         let .Some(probe) = t.issue(slot, epoch) else { return healthy }
-        let changed = session.watch(confirmed.revision, limits.watch_ms, limits.budget_ms)
+        let changed = session.watch(confirmed.revision, limits.watch_ms, vasweft_rpc.client.deadline(limits.budget_ms))
         if std.tasks.scope_cancelled() { return healthy }
         match changed {
             .Ok(.Changed(snapshot)) => { confirmed = snapshot.clone() },
@@ -57,7 +57,7 @@ priv fn watch_session(t: vasweft_topology.Topology<std.sys.SocketAddr>, slot: u6
 }
 
 priv fn connect_and_watch(t: vasweft_topology.Topology<std.sys.SocketAddr>, slot: u64, view: vasweft_topology.View<std.sys.SocketAddr>, local: vasweft_identity.reference.Identity, limits: ObserveLimits) -> bool needs { std.tasks.Tasks, std.sys.Net } {
-    let session = match move connect_peer(view.peer, local, limits.connect_ms) {
+    let session = match move connect_peer(view.peer, local, vasweft_rpc.client.deadline(limits.connect_ms)) {
         .Ok(s) => move s,
         .Err(health) => { let _ = report(t, slot, view.epoch, health); return false }
     }

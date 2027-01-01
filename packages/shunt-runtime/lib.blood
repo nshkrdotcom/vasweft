@@ -55,7 +55,8 @@ pub layer Projection(work_ms: i64): shunt.dist.RegisteredHandler needs { vasweft
         if c.pos != payload.len() { fail shunt.Error.Malformed }
         let decoded: Option<vasweft_identity.reference.Endpoint> = try vasweft_identity.reference.decode_endpoint(reference)
         let .Some(ref) = decoded else { return .Some(result(tag, "rejected", [])?) }
-        let outcome = vasweft_service.invoke_remote(ref, data, work_ms)
+        let now = std.perf.now_ns()
+        let outcome = vasweft_service.invoke_remote(ref, data, vasweft_service.deadline_at(now, work_ms), now)
         .Some(result(tag, outcome_atom(outcome), outcome.payload().view_of())?)
     }
 }

@@ -20,13 +20,13 @@ priv fn client_case(scenario: str, success: bool, count: u64 = 3, budget: u64 = 
     let port = ready(mut fixture, "ready:", mut rest)?
     let subject = std.sys.spawn_io(command("peer", ["ping", "$port", "native"], ["VASWEFT_PEER_COUNT=$count", "VASWEFT_PEER_MS=$budget"]), std.sys.SpawnOptions.piped())?
     defer std.sys.IoChild.abort(move subject)
-    if finish(mut fixture, mut rest, 0, 6000000000)? != "PASS: listen $scenario\n" { fail .ChildFailed }
+    if finish(mut fixture, mut rest, 0, 6000000000, "native-fixture listener")? != "PASS: listen $scenario\n" { fail .ChildFailed }
     let expected_code = if success { 0u8 } else { 1u8 }
     let expected = std.bytes.Bytes.new()
     let completed = if success { count } else { 1u64 }
     for _ in 0..completed { expected.push_str("pong: native\n") }
     let subject_out = std.bytes.Bytes.new()
-    let out = finish(mut subject, mut subject_out, expected_code, 5000000000)?
+    let out = finish(mut subject, mut subject_out, expected_code, 5000000000, "peer client")?
     if out != expected.to_str()? { dbg(out); fail .ChildFailed }
 }
 

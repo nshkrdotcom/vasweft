@@ -5,8 +5,9 @@ namespace federated_worker
 priv layer Ledger(n: vasweft_service.Node<worker_projection.WorkerBinding>): vasweft_service.Remote {
     fn identity() -> vasweft_identity.reference.Identity { n.identity() }
     fn resolve(name: str) -> Option<vasweft_identity.reference.Endpoint> { n.resolve(name) }
-    fn invoke(endpoint: vasweft_identity.reference.Endpoint, payload: [u8]) -> vasweft_service.Outcome {
-        n.invoke(endpoint, payload, { binding, _name, _generation, data => binding.invoke(false, data, 10000000000) })
+    fn invoke(endpoint: vasweft_identity.reference.Endpoint, payload: [u8], deadline: vasweft_service.Deadline) -> vasweft_service.Outcome {
+        if deadline.remaining_ms(std.perf.now_ns()) == 0 { return vasweft_service.rejected(.Deadline) }
+        n.invoke(endpoint, payload, { binding, _name, _generation, data => binding.invoke(false, data, deadline) })
     }
 }
 priv fn serve_registered(listener: std.os.Fd, n: vasweft_service.Node<worker_projection.WorkerBinding>, config: federated_worker.federation.Config, port: u16, ledger: pulse.Ref<typed_worker.Command>, staging: pulse.Ref<typed_worker.Command>) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { vasweft_service.Error, vasweft_identity.endpoint.Error, vasweft_rpc.Error, std.sys.IoError, shunt.Error, vasweft.Error, std.tasks.Timeout } {

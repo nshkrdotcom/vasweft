@@ -1,7 +1,7 @@
 namespace vasweft_rpc
 
 @derive(Copy)
-pub enum Error { Configuration, WrongPeer, Busy, Closed, Cancelled }
+pub enum Error { Configuration, WrongPeer, Busy, Closed, Cancelled, Deadline }
 
 /// TCP connection policy, independently selected from host admission limits.
 @derive(Copy)
@@ -28,13 +28,20 @@ priv fn valid_limits(limits: Limits) -> bool {
     vasweft_service.valid_budget_ms(limits.work_ms)
 }
 
+/// Stamp the complete decoded frame before it enters any server lane.
+/// No synchronized clock or transit deduction is implied by this duration.
+priv struct QueuedRequest { req: vasweft_rpc.message.Request, deadline: vasweft_service.Deadline }
 /// Native transport projection; admission lives in vasweft_service.
-priv fn respond(req: vasweft_rpc.message.Request, limits: Limits) -> std.bytes.Bytes needs { vasweft_service.Remote, vasweft_service.Catalog, std.tasks.Tasks } fails { vasweft.Error } {
+priv fn respond(req: vasweft_rpc.message.Request, deadline: vasweft_service.Deadline, limits: Limits) -> std.bytes.Bytes needs { vasweft_service.Remote, vasweft_service.Catalog, std.tasks.Tasks } fails { vasweft.Error } {
     let id = req.id
     if req.incarnation != vasweft_service.Remote.identity().incarnation { return vasweft_rpc.message.response(id, .Stale, 0, [])? }
+    let remaining = deadline.remaining_ms(std.perf.now_ns())
+    if remaining == 0 { return vasweft_rpc.message.response(id, .Deadline, 0, [])? }
     if req.kind is .Watch { since_revision, wait_ms } {
         if wait_ms.to_i64() >= limits.idle_ms { return vasweft_rpc.message.response(id, .Rejected, 0, [])? }
-        let change = vasweft_service.Catalog.watch(since_revision, wait_ms)
+        if remaining <= wait_ms.to_i64() { return vasweft_rpc.message.response(id, .Deadline, 0, [])? }
+        let result: Option<std.Result<vasweft_service.CatalogChange, vasweft_service.Rejection>> = try { with_timeout(std.time.millis(remaining)) { vasweft_service.Catalog.watch(since_revision, wait_ms) } }
+        let .Some(change) = result else { return vasweft_rpc.message.response(id, .Deadline, 0, [])? }
         match change {
             .Ok(.Changed(snapshot)) => {
                 let data = vasweft_rpc.message.encode_catalog(snapshot)?
@@ -49,17 +56,19 @@ priv fn respond(req: vasweft_rpc.message.Request, limits: Limits) -> std.bytes.B
         }
     }
     if req.kind is .Catalog {
-        let .Some(snapshot) = vasweft_service.Catalog.snapshot() else { return vasweft_rpc.message.response(id, .Rejected, 0, [])? }
+        let result: Option<Option<vasweft_identity.endpoint.Snapshot>> = try { with_timeout(std.time.millis(remaining)) { vasweft_service.Catalog.snapshot() } }
+        let .Some(found) = result else { return vasweft_rpc.message.response(id, .Deadline, 0, [])? }
+        let .Some(snapshot) = found else { return vasweft_rpc.message.response(id, .Rejected, 0, [])? }
         let data = vasweft_rpc.message.encode_catalog(snapshot)?
         return vasweft_rpc.message.response(id, .Completed, 0, data.view_of())?
     }
     if req.kind is .Resolve {
-        let found = vasweft_service.resolve_remote(req.name, limits.work_ms)
+        let found = vasweft_service.resolve_remote(req.name, remaining)
         if found is .Some(ref) { return vasweft_rpc.message.response(id, .Completed, ref.generation, [])? }
-        return vasweft_rpc.message.response(id, .Rejected, 0, [])?
+        return vasweft_rpc.message.response(id, if deadline.remaining_ms(std.perf.now_ns()) == 0 { vasweft_rpc.message.Status.Deadline } else { vasweft_rpc.message.Status.Rejected }, 0, [])?
     }
     let endpoint = vasweft_identity.reference.Endpoint { node: vasweft_service.Remote.identity().clone(), name: req.name.clone(), generation: req.generation }
-    let result = vasweft_service.invoke_remote(endpoint, req.payload.view_of(), limits.work_ms)
+    let result = vasweft_service.invoke_remote(endpoint, req.payload.view_of(), deadline, std.perf.now_ns())
     let status = status(result)
     let generation = if status == .Completed || status == .ApplicationError { req.generation } else { 0u64 }
     vasweft_rpc.message.response(id, status, generation, result.payload().view_of())?
@@ -74,21 +83,25 @@ priv fn offer_reply(replies: std.sync.Channel<std.bytes.Bytes>, move packet: std
     false
 }
 /// Separate bounded queues for calls, short controls and long watches.
-priv fn read_requests(fd: std.os.Fd, limits: Limits, jobs: std.sync.Channel<vasweft_rpc.message.Request>, controls: std.sync.Channel<vasweft_rpc.message.Request>, watches: std.sync.Channel<vasweft_rpc.message.Request>, replies: std.sync.Channel<std.bytes.Bytes>, move stop: std.tasks.CancelToken) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, vasweft.Error, std.Malformed, std.tasks.Timeout, std.sync.ChannelClosed } {
+priv fn read_requests(fd: std.os.Fd, limits: Limits, jobs: std.sync.Channel<QueuedRequest>, controls: std.sync.Channel<QueuedRequest>, watches: std.sync.Channel<QueuedRequest>, replies: std.sync.Channel<std.bytes.Bytes>, move stop: std.tasks.CancelToken) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, vasweft.Error, std.Malformed, std.tasks.Timeout, std.sync.ChannelClosed } {
     let last = 0u64
     while !std.tasks.scope_cancelled() {
         let req = with_timeout(std.time.millis(limits.idle_ms)) {
-            let packet = vasweft.recv_frame_range(fd, .Long, 39, vasweft_rpc.message.MAX_PACKET)?
+            let packet = vasweft.recv_frame_range(fd, .Long, 47, vasweft_rpc.message.MAX_PACKET)?
             vasweft_rpc.message.decode_request(packet.view_of())?
         }
         if req.id <= last { fail vasweft.Error.Invalid }
         last = req.id
         if std.tasks.scope_cancelled() { return }
-        let queued = if req.kind is .Watch { .. } { watches.try_send(move req) } else if req.kind is .Call { jobs.try_send(move req) } else { controls.try_send(move req) }
+        let deadline = vasweft_service.deadline_at(std.perf.now_ns(), req.budget_ms)
+        let is_watch = req.kind is .Watch { .. }
+        let is_call = req.kind is .Call
+        let item = QueuedRequest { req, deadline: if is_watch { deadline } else { deadline.capped(limits.work_ms) } }
+        let queued = if is_watch { watches.try_send(move item) } else if is_call { jobs.try_send(move item) } else { controls.try_send(move item) }
         match move queued {
             .Ok(_) => {},
             .Err(.Full { item }) => {
-                let packet = vasweft_rpc.message.response(item.id, .Busy, 0, [])?
+                let packet = vasweft_rpc.message.response(item.req.id, .Busy, 0, [])?
                 if !offer_reply(replies, move packet, move stop) { return }
             },
             .Err(.Closed { item: _ }) => { fail std.sync.ChannelClosed {} }
@@ -102,14 +115,56 @@ priv fn write_responses(fd: std.os.Fd, limits: Limits, replies: std.sync.Channel
         with_timeout(std.time.millis(limits.write_ms)) { vasweft.send_frame(fd, .Long, packet.view_of())? }
     }
 }
-priv fn execute_requests(limits: Limits, jobs: std.sync.Channel<vasweft_rpc.message.Request>, replies: std.sync.Channel<std.bytes.Bytes>, move stop: std.tasks.CancelToken) needs { std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } {
+priv fn execute_one(move item: QueuedRequest, limits: Limits, replies: std.sync.Channel<std.bytes.Bytes>, move stop: std.tasks.CancelToken) -> bool needs { std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } {
+    if std.tasks.scope_cancelled() { return false }
+    let result: Option<std.bytes.Bytes> = try respond(item.req, item.deadline, limits)
+    let packet = result ?? vasweft_rpc.message.response(item.req.id, .Unknown, 0, []) ?? std.bytes.Bytes.new()
+    offer_reply(replies, move packet, move stop)
+}
+priv fn execute_requests(limits: Limits, jobs: std.sync.Channel<QueuedRequest>, replies: std.sync.Channel<std.bytes.Bytes>, move stop: std.tasks.CancelToken) needs { std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } {
     while !std.tasks.scope_cancelled() {
-        let next: Option<vasweft_rpc.message.Request> = try jobs.recv()
-        let .Some(req) = next else { return }
-        if std.tasks.scope_cancelled() { return }
-        let result: Option<std.bytes.Bytes> = try respond(req, limits)
-        let packet = result ?? vasweft_rpc.message.response(req.id, .Unknown, 0, []) ?? std.bytes.Bytes.new()
-        if !offer_reply(replies, move packet, move stop) { return }
+        let next: Option<QueuedRequest> = try jobs.recv()
+        let .Some(item) = next else { return }
+        if !execute_one(move item, limits, replies, move stop) { return }
+    }
+}
+/// Keep only a single idle call-lane receiver per connection. The previous
+/// permanent worker group consumed carrier threads even on catalog-only
+/// streams. Each actual call uses a scoped task and returns its slot only
+/// after response admission and handler cleanup. Join before slot reuse.
+priv linear struct ActiveCall { slot: u64, task: std.tasks.Task<(), std.tasks.NoError> }
+priv fn execute_calls(limits: Limits, jobs: std.sync.Channel<QueuedRequest>, replies: std.sync.Channel<std.bytes.Bytes>, move stop: std.tasks.CancelToken) needs { std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } {
+    let slots = std.sync.Channel.new<u64>(limits.per_connection)
+    defer { slots.close(); std.sync.Channel.release(move slots) }
+    let assigned = std.sync.Channel.new<QueuedRequest>(limits.per_connection)
+    defer { assigned.close(); std.sync.Channel.release(move assigned) }
+    scope {
+        let tasks = Vec.new<ActiveCall>()
+        defer std.Vec.drain_with(move tasks, |move active| { let ActiveCall { slot: _, task } = move active; std.tasks.Task.cancel(move task) })
+        for i in 0..limits.per_connection { let _ = slots.try_send(i) }
+        while !std.tasks.scope_cancelled() {
+            let available: Option<u64> = try slots.recv()
+            let .Some(i) = available else { return }
+            if std.tasks.scope_cancelled() { return }
+            if tasks.find_index(|t| t.slot == i) is .Some(index) {
+                let previous: Option<ActiveCall> = try tasks.swap_remove(index)
+                let .Some(active) = move previous else { return }
+                let ActiveCall { slot: _, task } = move active
+                std.tasks.Task.join_ok(move task)
+            }
+            let next: Option<QueuedRequest> = try jobs.recv()
+            let .Some(item) = next else { return }
+            if std.tasks.scope_cancelled() { return }
+            if !assigned.try_send(move item).is_ok() { stop.cancel(); return }
+            let work = fork {
+                defer { if !slots.try_send(i).is_ok() { stop.cancel() } }
+                match move assigned.try_recv() {
+                    .Ok(owned) => { let _ = execute_one(move owned, limits, replies, move stop) },
+                    .Err(_) => stop.cancel()
+                }
+            }
+            tasks.push(ActiveCall { slot: i, task: move work })
+        }
     }
 }
 
@@ -120,11 +175,11 @@ priv fn connection(fd: std.os.Fd, limits: Limits) needs { std.sys.Net, std.tasks
         let hello = vasweft_rpc.message.hello(vasweft_service.Remote.identity())?
         vasweft.send_frame(fd, .Long, hello.view_of())?
     }
-    let jobs = std.sync.Channel.new<vasweft_rpc.message.Request>(vasweft_rpc.message.MAX_IN_FLIGHT)
+    let jobs = std.sync.Channel.new<QueuedRequest>(vasweft_rpc.message.MAX_IN_FLIGHT)
     defer { jobs.close(); std.sync.Channel.release(move jobs) }
-    let controls = std.sync.Channel.new<vasweft_rpc.message.Request>(limits.control_frames)
+    let controls = std.sync.Channel.new<QueuedRequest>(limits.control_frames)
     defer { controls.close(); std.sync.Channel.release(move controls) }
-    let watches = std.sync.Channel.new<vasweft_rpc.message.Request>(1)
+    let watches = std.sync.Channel.new<QueuedRequest>(1)
     defer { watches.close(); std.sync.Channel.release(move watches) }
     let replies = std.sync.Channel.new<std.bytes.Bytes>(limits.output_frames)
     defer { replies.close(); std.sync.Channel.release(move replies) }
@@ -133,10 +188,10 @@ priv fn connection(fd: std.os.Fd, limits: Limits) needs { std.sys.Net, std.tasks
     }
 }
 
-priv fn run_lanes(fd: std.os.Fd, limits: Limits, jobs: std.sync.Channel<vasweft_rpc.message.Request>, controls: std.sync.Channel<vasweft_rpc.message.Request>, watches: std.sync.Channel<vasweft_rpc.message.Request>, replies: std.sync.Channel<std.bytes.Bytes>, move stop: std.tasks.CancelToken) needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } {
+priv fn run_lanes(fd: std.os.Fd, limits: Limits, jobs: std.sync.Channel<QueuedRequest>, controls: std.sync.Channel<QueuedRequest>, watches: std.sync.Channel<QueuedRequest>, replies: std.sync.Channel<std.bytes.Bytes>, move stop: std.tasks.CancelToken) needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } {
     scope {
         let workers = fork {
-            std.tasks.for_n_unordered(limits.per_connection, limits.per_connection, |_i| { execute_requests(limits, jobs, replies, move stop) })
+            execute_calls(limits, jobs, replies, move stop)
         }
         let control = fork { execute_requests(limits, controls, replies, move stop) }
         let watch = fork { execute_requests(limits, watches, replies, move stop) }
@@ -182,7 +237,7 @@ pub fn status(result: vasweft_service.Outcome) -> vasweft_rpc.message.Status {
     match result {
         .Confirmed { payload: _ } => .Completed,
         .ApplicationFailure { payload: _ } => .ApplicationError,
-        .RejectedBeforeAdmission { cause } => match cause { .Stale => .Stale, .Busy => .Busy, _ => .Rejected },
+        .RejectedBeforeAdmission { cause } => match cause { .Stale => .Stale, .Busy => .Busy, .Deadline => .Deadline, _ => .Rejected },
         .Uncertain { cause: _ } => .Unknown
     }
 }
@@ -193,6 +248,7 @@ pub fn from_response(reply: vasweft_rpc.message.Response) -> vasweft_service.Out
         .Rejected => vasweft_service.rejected(.RemoteRejected),
         .Stale => vasweft_service.rejected(.Stale),
         .Busy => vasweft_service.rejected(.Busy),
+        .Deadline => vasweft_service.rejected(.Deadline),
         .Unknown => vasweft_service.uncertain(.Remote)
     }
 }

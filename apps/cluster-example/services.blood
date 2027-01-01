@@ -12,12 +12,15 @@ priv fn analyze(payload: [u8]) -> vasweft_service.Outcome {
 
 /// Resolve by logical service name, then call the exact incarnation. This is
 /// ordinary client API use from a handler, not a special server-side shortcut.
-priv fn remote(local: vasweft_identity.reference.Identity, peer: vasweft_topology.Peer<std.sys.SocketAddr>, service: str, payload: [u8]) -> vasweft_service.Outcome needs { std.sys.Net, std.tasks.Tasks } {
-    let connection = match move vasweft_topology_rpc.native_peer(peer).connect(local, 3000) {
+priv fn remote(local: vasweft_identity.reference.Identity, peer: vasweft_topology.Peer<std.sys.SocketAddr>, service: str, payload: [u8], deadline: vasweft_service.Deadline) -> vasweft_service.Outcome needs { std.sys.Net, std.tasks.Tasks } {
+    let now = std.perf.now_ns()
+    let until = vasweft_service.deadline_at(now, std.num.min(3000i64, deadline.remaining_ms(now)))
+    if !until.valid() { return forward_rejected(service, "connect", .Deadline) }
+    let connection = match move vasweft_topology_rpc.native_peer(peer).connect(local, until) {
         .Ok(c) => move c,
         .Err(cause) => { return forward_rejected(service, "connect", cause) }
     }
-    match connection.call_named(service, payload, 3000) {
+    match connection.call_named(service, payload, until) {
         .NotResolved(cause) => forward_rejected(service, "resolve", cause),
         .Invoked(result) => {
             if result is .RejectedBeforeAdmission { cause } { forward_rejected(service, "invoke", cause) } else { result }
@@ -56,24 +59,25 @@ pub fn worker_binding(move worker: worker_projection.WorkerBinding) -> Binding {
 pub layer Services(n: vasweft_service.Node<Binding>, managed: bool, move local: vasweft_identity.reference.Identity, move peers: Vec<vasweft_topology.Peer<std.sys.SocketAddr>>, topology: vasweft_topology.Topology<std.sys.SocketAddr>): vasweft_service.Remote needs { std.sys.Net, std.tasks.Tasks, std.sys.Stdio } {
     fn identity() -> vasweft_identity.reference.Identity { n.identity() }
     fn resolve(name: str) -> Option<vasweft_identity.reference.Endpoint> { n.resolve(name) }
-    fn invoke(endpoint: vasweft_identity.reference.Endpoint, payload: [u8]) -> vasweft_service.Outcome {
+    fn invoke(endpoint: vasweft_identity.reference.Endpoint, payload: [u8], deadline: vasweft_service.Deadline) -> vasweft_service.Outcome {
+        if deadline.remaining_ms(std.perf.now_ns()) == 0 { return vasweft_service.rejected(.Deadline) }
         n.invoke(endpoint, payload, { binding, name, _generation, data =>
             match binding {
-                .Direct => direct(local, peers, topology, name, data),
-                .Worker(worker) => worker.invoke(managed, data, 10000000000)
+                .Direct => direct(local, peers, topology, name, data, deadline),
+                .Worker(worker) => worker.invoke(managed, data, deadline)
             }
         })
     }
 }
 
-priv fn direct(local: vasweft_identity.reference.Identity, peers: Vec<vasweft_topology.Peer<std.sys.SocketAddr>>, topology: vasweft_topology.Topology<std.sys.SocketAddr>, name: str, payload: [u8]) -> vasweft_service.Outcome needs { std.sys.Net, std.tasks.Tasks, std.sys.Stdio } {
+priv fn direct(local: vasweft_identity.reference.Identity, peers: Vec<vasweft_topology.Peer<std.sys.SocketAddr>>, topology: vasweft_topology.Topology<std.sys.SocketAddr>, name: str, payload: [u8], deadline: vasweft_service.Deadline) -> vasweft_service.Outcome needs { std.sys.Net, std.tasks.Tasks, std.sys.Stdio } {
     if name == "echo" {
         let out = std.bytes.Bytes.new()
         out.push_bytes(payload)
         return vasweft_service.completed(move out)
     }
     if name == "analyze" { return analyze(payload) }
-    if name == "wait" {
+    if name == "wait" || name == "limited-wait" {
         let text: Option<str> = try std.text.from_utf8_slice(payload)
         let .Some(input) = text else { return worker_projection.bad("invalid wait") }
         let delay: Option<u64> = try std.num.parse_u64(input)
@@ -90,20 +94,20 @@ priv fn direct(local: vasweft_identity.reference.Identity, peers: Vec<vasweft_to
     let fields = std.text.splitn(input, " ", 2)
     if fields.len() != 2 { return worker_projection.bad("expected name and data") }
     if name == "route" {
-        let result = cluster_example.discovery.route(local, topology, fields[0], std.bytes.of_str(fields[1]).view_of())
+        let result = cluster_example.discovery.route(local, topology, fields[0], std.bytes.of_str(fields[1]).view_of(), deadline)
         return if result is .RejectedBeforeAdmission { cause } { forward_rejected(fields[0], "route", cause) } else { result }
     }
     if name == "relay" {
         if peers.len() < 1 || fields[0] == "relay" || fields[0] == "job" { return worker_projection.bad("relay unavailable") }
-        return remote(local, peers[0], fields[0], std.bytes.of_str(fields[1]).view_of())
+        return remote(local, peers[0], fields[0], std.bytes.of_str(fields[1]).view_of(), deadline)
     }
     if name == "job" {
         if peers.len() < 2 || !vasweft_identity.reference.valid_name(fields[0]) { return worker_projection.bad("job unavailable or invalid key") }
-        let stats = remote(local, peers[0], "analyze", std.bytes.of_str(fields[1]).view_of())
+        let stats = remote(local, peers[0], "analyze", std.bytes.of_str(fields[1]).view_of(), deadline)
         if !(stats is .Confirmed { .. }) { return stats }
         let value: Option<str> = try stats.payload().to_str()
         let .Some(summary) = value else { return worker_projection.bad("invalid analysis") }
-        let stored = remote(local, peers[1], "ledger", std.bytes.of_str("put ${fields[0]} $summary").view_of())
+        let stored = remote(local, peers[1], "ledger", std.bytes.of_str("put ${fields[0]} $summary").view_of(), deadline)
         if !(stored is .Confirmed { .. }) { return stored }
         return stats
     }

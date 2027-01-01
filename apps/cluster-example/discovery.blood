@@ -1,11 +1,11 @@
 namespace cluster_example.discovery
 
 pub fn known_service(name: str) -> bool {
-    name == "echo" || name == "analyze" || name == "ledger" || name == "wait" || name == "relay" || name == "job" || name == "route"
+    name == "echo" || name == "analyze" || name == "ledger" || name == "wait" || name == "relay" || name == "job" || name == "route" || name == "limited-wait"
 }
 pub fn service_list(text: str) -> Option<Vec<str>> {
     let names = std.text.split(text, ",")
-    if names.len() == 0 || names.len() > 7 { return .None }
+    if names.len() == 0 || names.len() > 8 { return .None }
     let seen = Map.new<str, bool>()
     for name in names {
         if !known_service(name) || seen.contains_str(name) { return .None }
@@ -29,10 +29,10 @@ pub fn peers(args: Vec<str>, first: u64) -> Option<Vec<vasweft_topology.Peer<std
     .Some(peers)
 }
 
-pub fn route(local: vasweft_identity.reference.Identity, topology: vasweft_topology.Topology<std.sys.SocketAddr>, service: str, payload: [u8]) -> vasweft_service.Outcome needs { std.sys.Net, std.tasks.Tasks } {
+pub fn route(local: vasweft_identity.reference.Identity, topology: vasweft_topology.Topology<std.sys.SocketAddr>, service: str, payload: [u8], deadline: vasweft_service.Deadline) -> vasweft_service.Outcome needs { std.sys.Net, std.tasks.Tasks } {
     if !vasweft_identity.reference.valid_name(service) || service == "route" || service == "job" || service == "relay" { return vasweft_service.rejected(.Invalid) }
     match topology.unique(service) {
-        .Unique(found) => vasweft_topology_rpc.invoke(found, local, payload, 5000),
+        .Unique(found) => vasweft_topology_rpc.invoke(found, local, payload, deadline),
         .Missing => vasweft_service.rejected(.Missing),
         .Ambiguous => vasweft_service.application_error(worker_projection.bytes("ambiguous service")),
         .Incomplete => vasweft_service.rejected(.Unavailable)
@@ -64,7 +64,7 @@ pub fn inspect(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Random, std.sy
     let selection = vasweft_topology.select_unique(observations, args[2])
     match selection {
         .Unique(found) => {
-            let result = vasweft_topology_rpc.invoke(found, local, std.bytes.of_str(args[3]).view_of(), 5000)
+            let result = vasweft_topology_rpc.invoke(found, local, std.bytes.of_str(args[3]).view_of(), vasweft_rpc.client.deadline(5000))
             let status = cluster_example.status_name(vasweft_rpc.status(result))
             let text: Option<str> = try result.payload().to_str()
             std.sys.Stdio.write_out("$status ${text ?? "<binary>"}\n")?

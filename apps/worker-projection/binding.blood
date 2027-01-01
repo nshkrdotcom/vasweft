@@ -11,6 +11,6 @@ impl vasweft_service.Binding for WorkerBinding {
     }
 }
 pub fn worker_binding(worker: pulse.Ref<typed_worker.Command>) -> WorkerBinding { WorkerBinding { worker: worker.share() } }
-pub fn WorkerBinding.invoke(binding: WorkerBinding, managed: bool, payload: [u8], budget_ns: u64) -> vasweft_service.Outcome {
-    ledger(binding.worker, managed, payload, budget_ns)
+pub fn WorkerBinding.invoke(binding: WorkerBinding, managed: bool, payload: [u8], deadline: vasweft_service.Deadline) -> vasweft_service.Outcome {
+    ledger(binding.worker, managed, payload, deadline)
 }

@@ -29,7 +29,26 @@ impl Binding for Direct {
     fn release(move _value: Direct) {}
 }
 
-priv linear struct Bound<B> { generation: u64, value: B }
+/// The registration may use only the node-wide limit, or additionally own a
+/// generation-specific nonblocking admission limit. No waiting or fairness
+/// scheduler is implied. A replacement receives a new independent limit.
+@derive(Copy)
+pub enum Admission { Global, Bounded(u64) }
+priv linear struct Bound<B> { generation: u64, value: B, permits: Option<std.sync.Shared<std.sync.Semaphore>> }
+priv fn release_limit(move limit: Option<std.sync.Shared<std.sync.Semaphore>>) {
+    if (move limit) is .Some(p) { std.sync.Shared.release(move p) }
+}
+priv fn release_admitted(move limit: Option<std.sync.Shared<std.sync.Semaphore>>) {
+    if (move limit) is .Some(p) {
+        p.with(|semaphore| semaphore.release(1))
+        std.sync.Shared.release(move p)
+    }
+}
+priv fn release_bound<B: ?Discard + std.Portable + std.Storable + Binding>(move b: Bound<B>) {
+    let Bound { generation: _, value, permits } = move b
+    release_limit(move permits)
+    Binding.release(move value)
+}
 priv linear struct RegistryState<B> {
     registry: vasweft_identity.endpoint.Registry,
     bindings: Vec<Bound<B>>,
@@ -78,11 +97,13 @@ pub fn Node.identity<B: ?Discard + std.Portable + std.Storable + Binding>(n: Nod
 pub fn EndpointLease.reference<B: ?Discard + std.Portable + std.Storable + Binding>(lease: EndpointLease<B>) -> vasweft_identity.reference.Endpoint {
     vasweft_identity.reference.Endpoint { node: lease.node.clone(), name: lease.name.clone(), generation: lease.generation }
 }
-pub fn Node.register<B: ?Discard + std.Portable + std.Storable + Binding>(n: Node<B>, name: str, binding: B) -> EndpointLease<B> fails { Error, vasweft_identity.endpoint.Error } {
+pub fn Node.register<B: ?Discard + std.Portable + std.Storable + Binding>(n: Node<B>, name: str, binding: B, admission: Admission = .Global) -> EndpointLease<B> fails { Error, vasweft_identity.endpoint.Error } {
     if !vasweft_identity.reference.valid_name(name) { fail .Configuration }
+    if admission is .Bounded(count) { if count == 0 || count > n.limits.executions { fail .Configuration } }
     let (generation, changed) = n.names.with_mutex { mut state =>
         let generation = state.registry.claim(name)?
-        state.bindings.push(Bound<B> { generation, value: Binding.retain(binding) })
+        let permits: Option<std.sync.Shared<std.sync.Semaphore>> = if admission is .Bounded(count) { .Some(std.sync.Shared.new(std.sync.Semaphore.new(count))) } else { .None }
+        state.bindings.push(Bound<B> { generation, value: Binding.retain(binding), permits })
         (generation, advance(mut state))
     }
     notify(move changed)
@@ -92,8 +113,8 @@ pub fn Node.register<B: ?Discard + std.Portable + std.Storable + Binding>(n: Nod
 /// may keep its exact reference, but that reference is fenced when it returns.
 /// A failed registration never calls the callback. Return callback failures as
 /// values, or use the explicit linear lease for a different ownership scope.
-pub fn Node.with_registration<B: ?Discard + std.Portable + std.Storable + Binding, T: ?Discard>(n: Node<B>, name: str, binding: B, body: vasweft_identity.reference.Endpoint -> T from { body }) -> T fails { Error, vasweft_identity.endpoint.Error } {
-    let lease = n.register(name, binding)?
+pub fn Node.with_registration<B: ?Discard + std.Portable + std.Storable + Binding, T: ?Discard>(n: Node<B>, name: str, binding: B, body: vasweft_identity.reference.Endpoint -> T from { body }, admission: Admission = .Global) -> T fails { Error, vasweft_identity.endpoint.Error } {
+    let lease = n.register(name, binding, admission)?
     defer EndpointLease.retire(move lease)
     body(lease.reference())
 }
@@ -114,15 +135,12 @@ pub fn EndpointLease.retire<B: ?Discard + std.Portable + std.Storable + Binding>
     }
     let .Some((removed, flag)) = move retired else { return false }
     notify(move flag)
-    if (move removed) is .Some(b) {
-        let Bound { generation: _, value } = move b
-        Binding.release(move value)
-    }
+    if (move removed) is .Some(b) { release_bound(move b) }
     true
 }
 priv fn close_registry<B: ?Discard + std.Portable + std.Storable + Binding>(move state: RegistryState<B>) {
     let RegistryState { registry: _, bindings, changed } = move state
-    std.Vec.drain_with(move bindings, |move b| { let Bound { generation: _, value } = move b; Binding.release(move value) })
+    std.Vec.drain_with(move bindings, |move b| { release_bound(move b) })
     notify(move changed)
 }
 pub fn Node.close<B: ?Discard + std.Portable + std.Storable + Binding>(move n: Node<B>) {
@@ -139,19 +157,26 @@ priv fn admit_target<B: ?Discard + std.Portable + std.Storable + Binding, T: ?Di
     if std.tasks.scope_cancelled() { return .Err(.Cancelled) }
     if !n.permits.try_acquire_one() { return .Err(.Busy) }
     defer n.permits.release(1)
-    let selected: std.Result<(u64, B), Rejection> = n.names.with_mutex { mut state =>
+    let selected: std.Result<(u64, B, Option<std.sync.Shared<std.sync.Semaphore>>), Rejection> = n.names.with_mutex { mut state =>
         if std.tasks.scope_cancelled() { return .Err(.Cancelled) }
         let .Some(generation) = state.registry.resolve(name) else { return .Err(if expected.is_some() { Rejection.Stale } else { Rejection.Missing }) }
         if expected.is_some() && expected != .Some(generation) { return .Err(.Stale) }
         for i in 0..state.bindings.len_linear() {
             let b = state.bindings[i]
-            if b.generation == generation { return .Ok((generation, Binding.retain(b.value))) }
+            if b.generation == generation {
+                let permit: Option<std.sync.Shared<std.sync.Semaphore>> = if b.permits is .Some(p) {
+                    if !p.with(|semaphore| semaphore.try_acquire_one()) { return .Err(.Busy) }
+                    .Some(p.share())
+                } else { .None }
+                return .Ok((generation, Binding.retain(b.value), move permit))
+            }
         }
         .Err(.Unavailable)
     }
     match move selected {
         .Ok(value) => {
-            let (generation, binding) = move value
+            let (generation, binding, permit) = move value
+            defer release_admitted(move permit)
             defer Binding.release(move binding)
             let endpoint = vasweft_identity.reference.Endpoint { node: n.identity.clone(), name: name.clone(), generation }
             .Ok(use_binding(binding, endpoint))

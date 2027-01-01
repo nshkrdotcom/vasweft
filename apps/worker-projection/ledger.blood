@@ -10,7 +10,7 @@ pub fn bad(text: str) -> vasweft_service.Outcome { vasweft_service.application_e
 
 /// Byte conversion belongs only to the application adapter. Both native and
 /// Shunt projections call the same admitted typed worker reference.
-priv fn ledger(worker: pulse.Ref<typed_worker.Command>, managed: bool, payload: [u8], budget_ns: u64) -> vasweft_service.Outcome {
+priv fn ledger(worker: pulse.Ref<typed_worker.Command>, managed: bool, payload: [u8], deadline: vasweft_service.Deadline) -> vasweft_service.Outcome {
     let text: Option<str> = try std.text.from_utf8_slice(payload)
     let .Some(input) = text else { return bad("invalid text") }
     let fields = std.text.splitn(input, " ", 3)
@@ -26,6 +26,8 @@ priv fn ledger(worker: pulse.Ref<typed_worker.Command>, managed: bool, payload: 
                 _ => { return bad("invalid ledger operation") }
             }
         }
+    let budget_ns = std.num.min(10000000000u64, deadline.remaining_ns(std.perf.now_ns()))
+    if budget_ns == 0 { return vasweft_service.rejected(.Deadline) }
     match typed_worker.request(worker, move operation, budget_ns) {
         .Busy => vasweft_service.rejected(.Busy),
         .Closed => vasweft_service.rejected(.Closed),

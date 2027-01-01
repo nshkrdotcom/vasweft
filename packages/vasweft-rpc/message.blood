@@ -1,11 +1,13 @@
 namespace vasweft_rpc.message
 
-/// Native runtime protocol v1. The transport never interprets application bytes.
+/// Native runtime protocol v2. The transport never interprets application bytes.
 pub const MAX_IN_FLIGHT: u64 = 32
+/// Offset of the remaining duration in an already validated request body.
+pub const REQUEST_BUDGET_OFFSET: u64 = 36
 pub const MAX_PACKET: u64 = vasweft_service.MAX_PAYLOAD + vasweft_identity.reference.MAX_NAME + 64
 
 @derive(Copy, std.Eq)
-pub enum Status { Completed, ApplicationError, Rejected, Stale, Busy, Unknown }
+pub enum Status { Completed, ApplicationError, Rejected, Stale, Busy, Unknown, Deadline }
 
 /// A successful resolution carries a generation and no application payload.
 /// Calls carry opaque bytes. Unknown never establishes absence of execution.
@@ -25,16 +27,17 @@ pub struct Request {
     pub name: str,
     pub incarnation: vasweft_identity.reference.Incarnation,
     pub generation: u64,
-    pub payload: std.bytes.Bytes
+    pub payload: std.bytes.Bytes,
+    pub budget_ms: i64
 }
 
 priv fn header(kind: u8) -> std.bytes.Bytes {
     let bytes = std.bytes.Bytes.new()
-    bytes.push_bytes([86u8, 87, 1, kind])
+    bytes.push_bytes([86u8, 87, 2, kind])
     bytes
 }
 priv fn check(mut c: std.bytes.Reader, kind: u8) fails { vasweft.Error } {
-    if (c.take(4) ?? { fail vasweft.Error.Truncated }) != [86u8, 87, 1, kind] { fail .Invalid }
+    if (c.take(4) ?? { fail vasweft.Error.Truncated }) != [86u8, 87, 2, kind] { fail .Invalid }
 }
 priv fn read_incarnation(mut c: std.bytes.Reader) -> vasweft_identity.reference.Incarnation fails { vasweft.Error } {
     vasweft_identity.reference.read_incarnation(mut c) catch {
@@ -71,8 +74,8 @@ pub fn decode_hello(packet: [u8]) -> vasweft_identity.reference.Identity fails {
     vasweft_identity.reference.Identity { name, incarnation }
 }
 
-pub fn request(id: u64, kind: RequestKind, name: str, incarnation: vasweft_identity.reference.Incarnation, generation: u64, payload: [u8]) -> std.bytes.Bytes fails { vasweft.Error } {
-    if id == 0 || payload.len() > vasweft_service.MAX_PAYLOAD { fail .Invalid }
+pub fn request(id: u64, kind: RequestKind, name: str, incarnation: vasweft_identity.reference.Incarnation, generation: u64, payload: [u8], budget_ms: i64) -> std.bytes.Bytes fails { vasweft.Error } {
+    if !vasweft_service.valid_budget_ms(budget_ms) || id == 0 || payload.len() > vasweft_service.MAX_PAYLOAD { fail .Invalid }
     let code = match kind {
         .Resolve => { if generation != 0 || payload.len() != 0 { fail .Invalid }; 3u8 },
         .Call => { if generation == 0 { fail .Invalid }; 4u8 },
@@ -86,6 +89,7 @@ pub fn request(id: u64, kind: RequestKind, name: str, incarnation: vasweft_ident
     bytes.push_u64_be(id)
     vasweft_identity.reference.put_incarnation(mut bytes, incarnation)
     bytes.push_u64_be(generation)
+    bytes.push_u64_be(budget_ms.to_u64())
     put_name(mut bytes, name)?
     if kind is .Watch { since_revision, wait_ms } {
         bytes.push_u64_be(since_revision)
@@ -100,6 +104,9 @@ pub fn decode_request(packet: [u8]) -> Request fails { vasweft.Error, std.Malfor
     let id = (c.u64_be() ?? { fail vasweft.Error.Truncated })
     let incarnation = read_incarnation(mut c)?
     let generation = (c.u64_be() ?? { fail vasweft.Error.Truncated })
+    let duration = (c.u64_be() ?? { fail vasweft.Error.Truncated })
+    if duration == 0 || duration > (std.i64.MAX / 1000000).to_u64() { fail vasweft.Error.Invalid }
+    let budget_ms = duration.to_i64()
     let name = read_name(mut c)?
     let rest = packet[c.pos()..packet.len()]
     if id == 0 || rest.len() > vasweft_service.MAX_PAYLOAD { fail vasweft.Error.Invalid }
@@ -118,7 +125,7 @@ pub fn decode_request(packet: [u8]) -> Request fails { vasweft.Error, std.Malfor
     }
     let payload = std.bytes.Bytes.new()
     if kind is .Call { payload.push_bytes(rest) }
-    Request { id, kind, name, incarnation, generation, payload }
+    Request { id, kind, name, incarnation, generation, payload, budget_ms }
 }
 
 /// Distinguish an unchanged revision from an empty catalog.
@@ -139,7 +146,7 @@ pub fn response(id: u64, status: Status, generation: u64, payload: [u8]) -> std.
     if id == 0 || payload.len() > vasweft_service.MAX_PAYLOAD { fail .Invalid }
     let code = match status {
         .Completed => 0u8, .ApplicationError => 1u8, .Rejected => 2u8, .Stale => 3u8, .Busy => 4u8,
-        .Unknown => 5u8
+        .Unknown => 5u8, .Deadline => 6u8
     }
     // Unknown is also used by a server whose admitted worker was interrupted.
     if status != .Completed && status != .ApplicationError && (generation != 0 || payload.len() != 0) { fail .Invalid }
@@ -155,7 +162,7 @@ pub fn decode_response(packet: [u8]) -> Response fails { vasweft.Error } {
     check(mut c, 5)?
     let id = (c.u64_be() ?? { fail vasweft.Error.Truncated })
     let code = (c.u8() ?? { fail vasweft.Error.Truncated })
-    let status: Status = match code { 0 => .Completed, 1 => .ApplicationError, 2 => .Rejected, 3 => .Stale, 4 => .Busy, 5 => .Unknown, _ => { fail vasweft.Error.Invalid } }
+    let status: Status = match code { 0 => .Completed, 1 => .ApplicationError, 2 => .Rejected, 3 => .Stale, 4 => .Busy, 5 => .Unknown, 6 => .Deadline, _ => { fail vasweft.Error.Invalid } }
     let generation = (c.u64_be() ?? { fail vasweft.Error.Truncated })
     let rest = packet[c.pos()..packet.len()]
     if id == 0 || rest.len() > vasweft_service.MAX_PAYLOAD || (status != .Completed && status != .ApplicationError && (generation != 0 || rest.len() != 0)) { fail .Invalid }
@@ -166,9 +173,9 @@ pub fn decode_response(packet: [u8]) -> Response fails { vasweft.Error } {
 
 test "native envelope owns arbitrary binary payload and exact incarnation" {
     let inc = vasweft_identity.reference.Incarnation { high: 17, low: 42 }
-    let wire = request(91, .Call, "jobs/analyze", inc, 7, [0u8, 255, 128])?
+    let wire = request(91, .Call, "jobs/analyze", inc, 7, [0u8, 255, 128], 1234)?
     let decoded = decode_request(wire.view_of())?
-    assert decoded.id == 91 && decoded.incarnation == inc && decoded.generation == 7 && decoded.name == "jobs/analyze"
+    assert decoded.budget_ms == 1234 && decoded.id == 91 && decoded.incarnation == inc && decoded.generation == 7 && decoded.name == "jobs/analyze"
     assert decoded.payload.view_of() == [0u8, 255, 128]
     let bad: Option<Request> = try decode_request(wire.view_range(0, 20))
     assert bad.is_none()
@@ -178,7 +185,7 @@ test "native envelope owns arbitrary binary payload and exact incarnation" {
 }
 
 pub fn catalog_request(id: u64, incarnation: vasweft_identity.reference.Incarnation) -> std.bytes.Bytes fails { vasweft.Error } {
-    request(id, .Catalog, "catalog", incarnation, 0, [])?
+    request(id, .Catalog, "catalog", incarnation, 0, [], 1000)?
 }
 
 /// Catalog payload is independent of the application codec. The handshake

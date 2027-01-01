@@ -89,7 +89,7 @@ priv fn send_reply(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError 
     std.sys.Net.send(fd, [110u8, 97, 116, 105, 118, 101])?
 }
 
-priv fn drive_client(fd: std.os.Fd, scenario: str) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, FixtureError, std.tasks.Cancelled } {
+priv fn drive_client(fd: std.os.Fd, scenario: str) needs { std.sys.Net, std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError, FixtureError, std.tasks.Cancelled } {
     if scenario == "batch32" {
         for i in 0..32 {
             expect_request(fd)?
@@ -104,10 +104,16 @@ priv fn drive_client(fd: std.os.Fd, scenario: str) needs { std.sys.Net, std.task
         expect_closed(fd)?
         return
     }
+    let started = std.perf.now_ns()
     expect_request(fd)?
-    if scenario == "deadline" { std.tasks.sleep(std.time.millis(1800))? }
+    if scenario == "deadline" {
+        std.sys.Stdio.write_err_bytes(std.bytes.of_str("deadline fixture first request after ${(std.perf.now_ns() - started) / 1000000} ms\n").view_of())?
+        std.tasks.sleep(std.time.millis(1800))?
+    }
     send_reply(fd)?
+    if scenario == "deadline" { std.sys.Stdio.write_err_bytes(std.bytes.of_str("deadline fixture first reply sent after ${(std.perf.now_ns() - started) / 1000000} ms\n").view_of())? }
     expect_request(fd)?
+    if scenario == "deadline" { std.sys.Stdio.write_err_bytes(std.bytes.of_str("deadline fixture second request after ${(std.perf.now_ns() - started) / 1000000} ms\n").view_of())? }
     match scenario {
         "batch" => {
             send_reply(fd)?
@@ -132,6 +138,7 @@ priv fn drive_client(fd: std.os.Fd, scenario: str) needs { std.sys.Net, std.task
         _ => fail .InvalidCase
     }
     expect_closed(fd)?
+    if scenario == "deadline" { std.sys.Stdio.write_err_bytes(std.bytes.of_str("deadline fixture observed close after ${(std.perf.now_ns() - started) / 1000000} ms\n").view_of())? }
 }
 
 pub fn main() -> u8 needs { std.sys.Net, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, FixtureError, std.tasks.Timeout, std.tasks.Cancelled } {
@@ -148,20 +155,34 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Env, std.sys.Stdio } fails { st
     // This 4s bound rejects waiting for invalid bodies and resetting the
     // subject deadline after the deliberately delayed first exchange.
     provide { std.tasks.PoolTasks } {
-        with_timeout(std.time.millis(4000)) {
-            if mode == "dial" {
+        if mode == "dial" {
+            with_timeout(std.time.millis(4000)) {
                 let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()), .None)?
                 defer std.sys.Net.close_quiet(move fd)
                 drive_listener(fd, scenario)?
-            } else {
-                let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port.to_u16()), std.sys.ListenOptions {})?
-                defer std.sys.Net.close_quiet(move listener)
-                let actual = std.sys.Net.local_port(listener)?
-                std.sys.Stdio.write_out("ready:$actual\n")?
-                let fd = std.sys.Net.accept(listener)?
-                defer std.sys.Net.close_quiet(move fd)
-                drive_client(fd, scenario)?
             }
+        } else {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port.to_u16()), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let actual = std.sys.Net.local_port(listener)?
+            std.sys.Stdio.write_out("ready:$actual\n")?
+            // Startup of the independently spawned subject is not part of
+            // the 4s exchange oracle. Accept remains independently bounded.
+            let transfer = std.sync.Channel.new<std.os.Fd>(1)
+            defer transfer.close_drain(|move pending: std.os.Fd| { std.sys.Net.close_quiet(move pending) })
+            with_timeout(std.time.millis(4000)) {
+                let accepted = std.sys.Net.accept(listener)?
+                match move transfer.try_send(move accepted) {
+                    .Ok(_) => {},
+                    .Err(.Full { item }) | .Err(.Closed { item }) => { std.sys.Net.close_quiet(move item); fail FixtureError.InvalidCase }
+                }
+            }
+            let fd = match move transfer.try_recv() {
+                .Ok(owned) => move owned,
+                .Err(_) => { fail FixtureError.InvalidCase }
+            }
+            defer std.sys.Net.close_quiet(move fd)
+            with_timeout(std.time.millis(4000)) { drive_client(fd, scenario)? }
         }
     }
     std.sys.Stdio.write_out("PASS: $mode $scenario\n")?

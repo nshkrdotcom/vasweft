@@ -8,6 +8,42 @@ pub const MAX_WATCH_MS: u32 = 10000
 /// Positive milliseconds representable as a Blood signed duration.
 pub fn valid_budget_ms(ms: i64) -> bool { ms > 0 && ms <= std.i64.MAX / 1000000 }
 
+/// A local monotonic deadline, never serialized as an absolute clock. The
+/// caller chooses its clock sample; local execution does not acquire a clock
+/// capability. Subtraction avoids overflow near the end of the clock range.
+@derive(Copy)
+@sealed pub struct Deadline {
+    priv started_ns: u64,
+    priv span_ns: u64
+}
+pub fn deadline_at(now_ns: u64, budget_ms: i64) -> Deadline {
+    Deadline { started_ns: now_ns, span_ns: if valid_budget_ms(budget_ms) { budget_ms.to_u64() * 1000000 } else { 0u64 } }
+}
+pub fn Deadline.valid(d: Deadline) -> bool { d.span_ns > 0 }
+pub fn Deadline.remaining_ns(d: Deadline, now_ns: u64) -> u64 {
+    if now_ns < d.started_ns { return 0 }
+    let elapsed = now_ns - d.started_ns
+    if elapsed >= d.span_ns { 0u64 } else { d.span_ns - elapsed }
+}
+/// Round down, never grant extra time at a wire or task boundary.
+pub fn Deadline.remaining_ms(d: Deadline, now_ns: u64) -> i64 { (d.remaining_ns(now_ns) / 1000000).to_i64() }
+/// Clamp an incoming duration to a local policy at the same start instant.
+pub fn Deadline.capped(d: Deadline, max_ms: i64) -> Deadline {
+    let cap = deadline_at(d.started_ns, max_ms)
+    Deadline { started_ns: d.started_ns, span_ns: std.num.min(d.span_ns, cap.span_ns) }
+}
+
+test "deadline arithmetic never renews time or wraps" {
+    let d = deadline_at(1000000, 10)
+    assert d.valid() && d.remaining_ms(1000000) == 10
+    assert d.remaining_ms(1000001) == 9 && d.remaining_ns(10999999) == 1
+    assert d.remaining_ms(11000000) == 0 && d.remaining_ns(999999) == 0
+    assert d.capped(3).remaining_ms(2000000) == 2
+    let edge = deadline_at(std.u64.MAX - 1, std.i64.MAX / 1000000)
+    assert edge.remaining_ns(std.u64.MAX) == (std.i64.MAX / 1000000).to_u64() * 1000000 - 1
+    assert !deadline_at(0, std.i64.MAX).valid() && !deadline_at(0, 0).valid()
+}
+
 /// Protocol-independent service outcomes. No failure variant carries success
 /// data, and uncertainty is never a retry authorization. Application failure
 /// is a completed execution which may already have changed state.
@@ -41,7 +77,7 @@ pub fn Outcome.payload(result: Outcome) -> std.bytes.Bytes {
 pub shareable service Remote {
     fn identity() -> vasweft_identity.reference.Identity;
     fn resolve(name: str) -> Option<vasweft_identity.reference.Endpoint>;
-    fn invoke(endpoint: vasweft_identity.reference.Endpoint, payload: [u8]) -> Outcome;
+    fn invoke(endpoint: vasweft_identity.reference.Endpoint, payload: [u8], deadline: Deadline) -> Outcome;
 }
 
 /// Independent disclosure policy. An exact reference can be resolved and
@@ -79,12 +115,14 @@ pub fn bounded_outcome(move result: Outcome) -> Outcome {
 /// Validate the exact target and byte envelope even for application-defined
 /// Remote implementations which do not use Node. Apply the caller budget.
 /// The layer remains responsible for atomically admitting its exact binding.
-pub fn invoke_remote(endpoint: vasweft_identity.reference.Endpoint, payload: [u8], work_ms: i64) -> Outcome needs { Remote, std.tasks.Tasks } {
-    if !valid_budget_ms(work_ms) || payload.len() > MAX_PAYLOAD || !vasweft_identity.reference.valid_name(endpoint.node.name) || !vasweft_identity.reference.valid_name(endpoint.name) || endpoint.generation == 0 { return rejected(.Invalid) }
+pub fn invoke_remote(endpoint: vasweft_identity.reference.Endpoint, payload: [u8], deadline: Deadline, now_ns: u64) -> Outcome needs { Remote, std.tasks.Tasks } {
+    if !deadline.valid() || payload.len() > MAX_PAYLOAD || !vasweft_identity.reference.valid_name(endpoint.node.name) || !vasweft_identity.reference.valid_name(endpoint.name) || endpoint.generation == 0 { return rejected(.Invalid) }
     if endpoint.node != Remote.identity() { return rejected(.Stale) }
     if std.tasks.scope_cancelled() { return rejected(.Cancelled) }
+    let work_ms = deadline.remaining_ms(now_ns)
+    if work_ms == 0 { return rejected(.Deadline) }
     let result: Option<Outcome> = try { with_timeout(std.time.millis(work_ms)) {
-        if std.tasks.scope_cancelled() { rejected(.Cancelled) } else { Remote.invoke(endpoint, payload) }
+        if std.tasks.scope_cancelled() { rejected(.Cancelled) } else { Remote.invoke(endpoint, payload, deadline) }
     } }
     bounded_outcome(result ?? uncertain(if std.tasks.scope_cancelled() { Uncertainty.Interrupted } else { Uncertainty.Deadline }))
 }

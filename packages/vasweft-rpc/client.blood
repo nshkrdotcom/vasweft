@@ -4,7 +4,7 @@ namespace vasweft_rpc.client
 /// independent callers enqueue requests without holding locks across I/O.
 // Internal transport completion is not a wire response. Keep the cause of
 // local shutdown instead of pretending that the peer sent Unknown.
-priv enum Completion { Received(vasweft_rpc.message.Response), Interrupted(u64) }
+priv enum Completion { Received(vasweft_rpc.message.Response), Interrupted(u64), NotSent(u64) }
 priv linear struct Pending {
     id: u64,
     generation: u64,
@@ -38,25 +38,34 @@ priv fn valid_health(limits: HealthLimits) -> bool {
     priv health: HealthLimits
 }
 
+/// Already validated packet with its original local deadline. Only the
+/// writer updates the remaining-duration field, immediately before sending.
+priv struct Outgoing { id: u64, packet: std.bytes.Bytes, deadline: vasweft_service.Deadline }
+pub fn deadline(ms: i64) -> vasweft_service.Deadline { vasweft_service.deadline_at(std.perf.now_ns(), ms) }
+
 /// Borrowed by callers inside Connection.with_running. The only owner is the
 /// scoped connection runner; applications cannot independently start a pump.
 @sealed pub struct Session {
     priv remote: vasweft_identity.reference.Identity,
     priv state: std.sync.Mutex<State>,
-    priv outgoing: std.sync.Channel<Vec<std.bytes.Bytes>>,
+    priv outgoing: std.sync.Channel<Vec<Outgoing>>,
     priv wake: std.sync.Channel<bool>,
     priv health: HealthLimits,
     priv capacity: u64
 }
 
-pub fn connect(address: std.sys.SocketAddr, local: vasweft_identity.reference.Identity, expected: str, budget_ms: i64, capacity: u64 = vasweft_rpc.message.MAX_IN_FLIGHT, health: HealthLimits = HealthLimits {}) -> Connection needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, vasweft.Error, std.Malformed, vasweft_rpc.Error, std.tasks.Timeout } {
-    if !valid_health(health) || !vasweft_service.valid_budget_ms(budget_ms) || !vasweft_identity.reference.valid_name(expected) || !vasweft_identity.reference.valid_name(local.name) || capacity == 0 || capacity > vasweft_rpc.message.MAX_IN_FLIGHT { fail vasweft_rpc.Error.Configuration }
+pub fn connect(address: std.sys.SocketAddr, local: vasweft_identity.reference.Identity, expected: str, until: vasweft_service.Deadline, capacity: u64 = vasweft_rpc.message.MAX_IN_FLIGHT, health: HealthLimits = HealthLimits {}) -> Connection needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, vasweft.Error, std.Malformed, vasweft_rpc.Error, std.tasks.Timeout } {
+    if !valid_health(health) || !until.valid() || !vasweft_identity.reference.valid_name(expected) || !vasweft_identity.reference.valid_name(local.name) || capacity == 0 || capacity > vasweft_rpc.message.MAX_IN_FLIGHT { fail vasweft_rpc.Error.Configuration }
     if std.tasks.scope_cancelled() { fail vasweft_rpc.Error.Cancelled }
     let hello = vasweft_rpc.message.hello(local)?
+    let budget_ms = until.remaining_ms(std.perf.now_ns())
+    if budget_ms == 0 { fail vasweft_rpc.Error.Deadline }
     let dial = std.os.Timespec { sec: budget_ms / 1000, nsec: (budget_ms % 1000) * 1000000 }
     let fd = std.sys.Net.connect(address, .Some(dial))?
     errdefer std.sys.Net.close_quiet(move fd)
-    let remote = with_timeout(std.time.millis(budget_ms)) {
+    let remaining = until.remaining_ms(std.perf.now_ns())
+    if remaining == 0 { fail vasweft_rpc.Error.Deadline }
+    let remote = with_timeout(std.time.millis(remaining)) {
         if std.tasks.scope_cancelled() { fail vasweft_rpc.Error.Cancelled }
         vasweft.send_frame(fd, .Long, hello.view_of())?
         let packet = vasweft.recv_frame_range(fd, .Long, 23, 22 + vasweft_identity.reference.MAX_NAME)?
@@ -65,6 +74,7 @@ pub fn connect(address: std.sys.SocketAddr, local: vasweft_identity.reference.Id
         remote
     }
     if std.tasks.scope_cancelled() { fail vasweft_rpc.Error.Cancelled }
+    if until.remaining_ms(std.perf.now_ns()) == 0 { fail vasweft_rpc.Error.Deadline }
     Connection { fd, remote, capacity, health }
 }
 /// Abandon a completed handshake without allocating request state or a pump.
@@ -128,9 +138,9 @@ pub fn call(endpoint: vasweft_identity.reference.Endpoint, move payload: std.byt
 
 /// Atomically reserve correlation entries and enqueue frames, not network I/O.
 /// A thrown error means this group never entered the outgoing queue.
-priv fn enqueue(s: Session, ops: Vec<Operation>, completions: std.sync.Channel<Completion>) -> u64 fails { vasweft.Error, vasweft_rpc.Error } {
+priv fn enqueue(s: Session, ops: Vec<Operation>, completions: std.sync.Channel<Completion>, until: vasweft_service.Deadline) -> u64 fails { vasweft.Error, vasweft_rpc.Error } {
     let count = ops.len()
-    if count == 0 || count > s.capacity { fail vasweft_rpc.Error.Configuration }
+    if !until.valid() || count == 0 || count > s.capacity { fail vasweft_rpc.Error.Configuration }
     if std.tasks.scope_cancelled() { fail vasweft_rpc.Error.Cancelled }
     s.state.with { mut state =>
         if std.tasks.scope_cancelled() { fail vasweft_rpc.Error.Cancelled }
@@ -138,15 +148,19 @@ priv fn enqueue(s: Session, ops: Vec<Operation>, completions: std.sync.Channel<C
         if count > s.capacity - state.pending.len_linear() { fail vasweft_rpc.Error.Busy }
         if count > std.u64.MAX - state.next { fail vasweft_rpc.Error.Configuration }
         let first = state.next
-        let packets = Vec.new<std.bytes.Bytes>()
+        let remaining = until.remaining_ms(std.perf.now_ns())
+        if remaining == 0 { fail vasweft_rpc.Error.Deadline }
+        let packets = Vec.new<Outgoing>()
         for i in 0..count {
             let op = ops[i]
             if op.target != s.remote.name { fail vasweft_rpc.Error.WrongPeer }
-            packets.push(vasweft_rpc.message.request(first + i, op.kind, op.name, op.incarnation, op.generation, op.payload.view_of())?)
+            let packet = vasweft_rpc.message.request(first + i, op.kind, op.name, op.incarnation, op.generation, op.payload.view_of(), remaining)?
+            packets.push(Outgoing { id: first + i, packet, deadline: until })
         }
         // The reader must acquire this same lock before resolving a response,
         // so it cannot see a frame without its pending entry.
         if std.tasks.scope_cancelled() { fail vasweft_rpc.Error.Cancelled }
+        if until.remaining_ms(std.perf.now_ns()) == 0 { fail vasweft_rpc.Error.Deadline }
         match s.outgoing.try_send(move packets) {
             .Ok(_) => {},
             .Err(.Full { item: _ }) => { fail vasweft_rpc.Error.Busy },
@@ -195,9 +209,22 @@ priv fn read_responses(fd: std.os.Fd, s: Session) needs { std.sys.Net, std.tasks
 priv fn write_requests(fd: std.os.Fd, s: Session) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, vasweft.Error, std.sync.ChannelClosed, std.tasks.Timeout } {
     while !std.tasks.scope_cancelled() {
         let packets = s.outgoing.recv()?
-        for packet in packets {
+        for item in packets {
             if std.tasks.scope_cancelled() { return }
-            with_timeout(std.time.millis(s.health.write_ms)) { vasweft.send_frame(fd, .Long, packet.view_of())? }
+            let packet = item.packet.clone()
+            let remaining = item.deadline.remaining_ms(std.perf.now_ns())
+            if remaining == 0 {
+                // Only this writer can prove no bytes were sent for this ID.
+                // Gaps are legal; do not reuse the sequence or invent a reply.
+                let entry: Option<Pending> = s.state.with { mut state =>
+                    let .Some(i) = state.pending.find_index(|p| { p.id == item.id }) else { return .None }
+                    try state.pending.swap_remove(i)
+                }
+                if (move entry) is .Some(pending) { finish(move pending, Completion.NotSent(item.id)) }
+                continue
+            }
+            packet.put_u64_be(vasweft_rpc.message.REQUEST_BUDGET_OFFSET, remaining.to_u64())
+            with_timeout(std.time.millis(std.num.min(s.health.write_ms, remaining))) { vasweft.send_frame(fd, .Long, packet.view_of())? }
         }
     }
 }
@@ -249,7 +276,7 @@ priv fn close_transfer(move transfer: std.sync.Channel<std.os.Fd>) needs { std.s
 /// Express a callback failure as a result; it is not a remote rollback.
 pub fn Connection.with_running<T: ?Discard>(move c: Connection, body: Session -> T from { body }) -> T needs { std.sys.Net, std.tasks.Tasks } {
     let Connection { fd, remote, capacity, health } = move c
-    let s = Session { remote, state: std.sync.Mutex.new(State { pending: Vec.new<Pending>() }), outgoing: std.sync.Channel.new<Vec<std.bytes.Bytes>>(capacity), wake: std.sync.Channel.new<bool>(1), health, capacity }
+    let s = Session { remote, state: std.sync.Mutex.new(State { pending: Vec.new<Pending>() }), outgoing: std.sync.Channel.new<Vec<Outgoing>>(capacity), wake: std.sync.Channel.new<bool>(1), health, capacity }
     defer Session.close(move s)
     // Blood's linear transfer, not a shared or copied descriptor. If the
     // pump never starts, the owner drains the single slot after joining it.
@@ -277,30 +304,36 @@ pub fn Connection.with_running<T: ?Discard>(move c: Connection, body: Session ->
 /// session stops; otherwise a legitimate late reply would corrupt the stream.
 pub linear struct Ticket {
     pub id: u64,
-    priv response: std.sync.Channel<Completion>
+    priv response: std.sync.Channel<Completion>,
+    priv until: vasweft_service.Deadline
 }
-pub fn Session.submit(s: Session, move op: Operation) -> Ticket fails { vasweft.Error, vasweft_rpc.Error } {
+pub fn Session.submit(s: Session, move op: Operation, until: vasweft_service.Deadline) -> Ticket fails { vasweft.Error, vasweft_rpc.Error } {
     let response = std.sync.Channel.new<Completion>(1)
     errdefer { response.close(); std.sync.Channel.release(move response) }
     let ops = Vec.new<Operation>()
     ops.push(move op)
-    let id = enqueue(s, ops, response)?
-    Ticket { id, response }
+    let id = enqueue(s, ops, response, until)?
+    Ticket { id, response, until }
 }
-/// A received response is not the same event as a local timeout or shutdown.
-/// Both local errors are after enqueue; neither authorizes a mutation retry.
-pub fn Ticket.wait(move t: Ticket, budget_ns: u64) -> std.Result<vasweft_rpc.message.Response, vasweft_service.Uncertainty> {
-    let Ticket { id: _, response } = move t
+/// Local expiry proven by the sole writer is distinct from an unresolved
+/// request. A waiting caller may time out before that proof arrives.
+@derive(Copy)
+pub enum WaitFailure { NotSent(vasweft_service.Rejection), Uncertain(vasweft_service.Uncertainty) }
+/// Wait never renews the operation's submission deadline. An earlier local
+/// wait timeout does not cancel the remote operation or remove its slot.
+pub fn Ticket.wait(move t: Ticket, budget_ns: u64) -> std.Result<vasweft_rpc.message.Response, WaitFailure> {
+    let Ticket { id: _, response, until } = move t
     defer { response.close(); std.sync.Channel.release(move response) }
-    match response.recv_timeout(budget_ns) {
+    match response.recv_timeout(std.num.min(budget_ns, until.remaining_ns(std.perf.now_ns()))) {
         .Ok(.Received(reply)) => .Ok(reply.clone()),
-        .Ok(.Interrupted(_)) => .Err(.Interrupted),
-        .Err(.Timeout) => if std.tasks.scope_cancelled() { .Err(.Interrupted) } else { .Err(.Deadline) },
-        .Err(.Closed) => .Err(.Interrupted)
+        .Ok(.NotSent(_)) => .Err(.NotSent(.Deadline)),
+        .Ok(.Interrupted(_)) => .Err(.Uncertain(.Interrupted)),
+        .Err(.Timeout) => if std.tasks.scope_cancelled() { .Err(.Uncertain(.Interrupted)) } else { .Err(.Uncertain(.Deadline)) },
+        .Err(.Closed) => .Err(.Uncertain(.Interrupted))
     }
 }
 pub fn Ticket.abandon(move t: Ticket) {
-    let Ticket { id: _, response } = move t
+    let Ticket { id: _, response, until: _ } = move t
     response.close()
     std.sync.Channel.release(move response)
 }
@@ -317,12 +350,12 @@ pub fn BatchResult.index(r: BatchResult, operation: u64) -> Option<u64> {
     for i in 0..r.responses.len() { if r.responses[i].id == r.first + operation { return .Some(i) } }
     .None
 }
-priv fn collect(completions: std.sync.Channel<Completion>, count: u64, results: std.sync.Mutex<Vec<vasweft_rpc.message.Response>>, budget_ms: i64) -> Option<()> needs { std.tasks.Tasks } {
+priv fn collect(completions: std.sync.Channel<Completion>, count: u64, results: std.sync.Mutex<Vec<vasweft_rpc.message.Response>>, until: vasweft_service.Deadline) -> Option<()> needs { std.tasks.Tasks } {
     try {
-        with_timeout(std.time.millis(budget_ms)) {
+        with_timeout(std.time.nanos(until.remaining_ns(std.perf.now_ns()))) {
             for _ in 0..count {
                 let completion = completions.recv()?
-                let response = match completion { .Received(reply) => reply.clone(), .Interrupted(id) => unknown(id) }
+                let response = match completion { .Received(reply) => reply.clone(), .Interrupted(id) => unknown(id), .NotSent(id) => vasweft_rpc.message.Response { id, status: .Deadline, generation: 0, payload: std.bytes.Bytes.new() } }
                 results.with { mut collected => collected.push(move response) }
             }
         }
@@ -330,14 +363,14 @@ priv fn collect(completions: std.sync.Channel<Completion>, count: u64, results: 
 }
 /// Convenience for grouped requests on the same live stream. No wave marker,
 /// barriers or global synchronization are part of the wire protocol.
-pub fn Session.batch(s: Session, ops: Vec<Operation>, budget_ms: i64) -> BatchResult needs { std.tasks.Tasks } fails { vasweft.Error, vasweft_rpc.Error } {
-    if !vasweft_service.valid_budget_ms(budget_ms) { fail vasweft_rpc.Error.Configuration }
+pub fn Session.batch(s: Session, ops: Vec<Operation>, until: vasweft_service.Deadline) -> BatchResult needs { std.tasks.Tasks } fails { vasweft.Error, vasweft_rpc.Error } {
+    if !until.valid() { fail vasweft_rpc.Error.Configuration }
     let count = ops.len()
     let completions = std.sync.Channel.new<Completion>(s.capacity)
     defer { completions.close(); std.sync.Channel.release(move completions) }
-    let first = enqueue(s, ops, completions)?
+    let first = enqueue(s, ops, completions, until)?
     let collected = std.sync.Mutex.new(Vec.new<vasweft_rpc.message.Response>())
-    let ok = collect(completions, count, collected, budget_ms)
+    let ok = collect(completions, count, collected, until)
     let responses = std.sync.Mutex.into_inner(move collected)
     let interrupted = ok.is_none()
     for i in 0..count {
@@ -359,40 +392,43 @@ pub fn endpoint(s: Session, name: str, response: vasweft_rpc.message.Response) -
 
 /// Local enqueue failures mean that no operation was sent. Preserve the
 /// admission cause for both named resolution and exact invocation.
-priv fn submit_checked(s: Session, move operation: Operation) -> std.Result<Ticket, vasweft_service.Rejection> {
-    let ticket = s.submit(move operation) catch {
+priv fn submit_checked(s: Session, move operation: Operation, until: vasweft_service.Deadline) -> std.Result<Ticket, vasweft_service.Rejection> {
+    let ticket = s.submit(move operation, until) catch {
         vasweft_rpc.Error.Busy => { return .Err(.Busy) },
         vasweft_rpc.Error.Closed => { return .Err(.Closed) },
         vasweft_rpc.Error.Cancelled => { return .Err(.Cancelled) },
+        vasweft_rpc.Error.Deadline => { return .Err(.Deadline) },
         vasweft_rpc.Error.Configuration | vasweft_rpc.Error.WrongPeer | vasweft.Error.Truncated | vasweft.Error.Oversize | vasweft.Error.Invalid | vasweft.Error.Closed => { return .Err(.Invalid) }
     }
     .Ok(move ticket)
 }
 
-pub fn Session.invoke(s: Session, endpoint_ref: vasweft_identity.reference.Endpoint, move payload: std.bytes.Bytes, budget_ms: i64) -> vasweft_service.Outcome {
-    if !vasweft_service.valid_budget_ms(budget_ms) { return vasweft_service.rejected(.Invalid) }
+pub fn Session.invoke(s: Session, endpoint_ref: vasweft_identity.reference.Endpoint, move payload: std.bytes.Bytes, until: vasweft_service.Deadline) -> vasweft_service.Outcome {
+    if !until.valid() { return vasweft_service.rejected(.Invalid) }
     if endpoint_ref.node != s.remote { return vasweft_service.rejected(.Stale) }
-    let ticket = match move submit_checked(s, call(endpoint_ref, move payload)) {
+    let ticket = match move submit_checked(s, call(endpoint_ref, move payload), until) {
         .Ok(t) => move t,
         .Err(cause) => { return vasweft_service.rejected(cause) }
     }
-    match ticket.wait(budget_ms.to_u64() * 1000000) {
+    match ticket.wait(until.remaining_ns(std.perf.now_ns())) {
         .Ok(reply) => vasweft_rpc.from_response(reply),
-        .Err(cause) => vasweft_service.uncertain(cause)
+        .Err(.NotSent(cause)) => vasweft_service.rejected(cause),
+        .Err(.Uncertain(cause)) => vasweft_service.uncertain(cause)
     }
 }
 
 /// Shared read-only control path. A failed resolve/catalog/watch supplies
 /// no application outcome, and no mutation has been submitted by it.
-priv fn read_control(s: Session, move op: Operation, budget_ms: i64) -> std.Result<vasweft_rpc.message.Response, vasweft_service.Rejection> {
-    if !vasweft_service.valid_budget_ms(budget_ms) { return .Err(.Invalid) }
-    let ticket = match move submit_checked(s, move op) {
+priv fn read_control(s: Session, move op: Operation, until: vasweft_service.Deadline) -> std.Result<vasweft_rpc.message.Response, vasweft_service.Rejection> {
+    if !until.valid() { return .Err(.Invalid) }
+    let ticket = match move submit_checked(s, move op, until) {
         .Ok(t) => move t,
         .Err(cause) => { return .Err(cause) }
     }
-    let response = match ticket.wait(budget_ms.to_u64() * 1000000) {
-        .Ok(reply) => reply,
-        .Err(cause) => { return .Err(control_uncertainty(cause)) }
+    let response = match ticket.wait(until.remaining_ns(std.perf.now_ns())) {
+        .Ok(reply) => reply.clone(),
+        .Err(.NotSent(cause)) => { return .Err(cause) },
+        .Err(.Uncertain(cause)) => { return .Err(control_uncertainty(cause)) }
     }
     control_status(move response)
 }
@@ -404,6 +440,7 @@ priv fn control_status(move response: vasweft_rpc.message.Response) -> std.Resul
     match response.status {
         .Completed => .Ok(response),
         .Busy => .Err(.Busy),
+        .Deadline => .Err(.Deadline),
         .Stale => .Err(.Stale),
         .Rejected => .Err(.RemoteRejected),
         _ => .Err(.Unavailable)
@@ -412,24 +449,24 @@ priv fn control_status(move response: vasweft_rpc.message.Response) -> std.Resul
 
 /// Resolve on the existing live connection without constructing raw tickets.
 /// A failed read-only resolution never implies an admitted application call.
-/// Native v1 collapses missing and refused disclosure into RemoteRejected.
-pub fn Session.resolve_endpoint(s: Session, name: str, budget_ms: i64) -> std.Result<vasweft_identity.reference.Endpoint, vasweft_service.Rejection> {
+/// Native v2 collapses missing and refused disclosure into RemoteRejected.
+pub fn Session.resolve_endpoint(s: Session, name: str, until: vasweft_service.Deadline) -> std.Result<vasweft_identity.reference.Endpoint, vasweft_service.Rejection> {
     if !vasweft_identity.reference.valid_name(name) { return .Err(.Invalid) }
-    let response = read_control(s, resolve(s, name), budget_ms)?
+    let response = read_control(s, resolve(s, name), until)?
     if endpoint(s, name, response) is .Some(ref) { .Ok(ref) } else { .Err(.Unavailable) }
 }
 
 /// Named invocation on a borrowed session. Resolve exactly once and never
-/// rediscover after admission. Each phase has its own budget, not a total.
-pub fn Session.invoke_named(s: Session, name: str, payload: [u8], budget_ms: i64) -> vasweft_service.Outcome {
+/// rediscover after admission. Both phases share the original deadline.
+pub fn Session.invoke_named(s: Session, name: str, payload: [u8], until: vasweft_service.Deadline) -> vasweft_service.Outcome {
     if payload.len() > vasweft_service.MAX_PAYLOAD { return vasweft_service.rejected(.Invalid) }
-    let ref = match s.resolve_endpoint(name, budget_ms) {
+    let ref = match s.resolve_endpoint(name, until) {
         .Ok(ref) => ref,
         .Err(cause) => { return vasweft_service.rejected(cause) }
     }
     let bytes = std.bytes.Bytes.new()
     bytes.push_bytes(payload)
-    s.invoke(ref, move bytes, budget_ms)
+    s.invoke(ref, move bytes, until)
 }
 
 /// Explicitly addressed named peer. No topology or application policy imposed.
@@ -437,10 +474,11 @@ pub struct Peer { pub name: str, pub address: std.sys.SocketAddr }
 
 /// Preserve connection failures that establish wrong identity or observed
 /// cancellation. No application call has entered a queue at this point.
-pub fn Peer.connect(peer: Peer, local: vasweft_identity.reference.Identity, budget_ms: i64, capacity: u64 = vasweft_rpc.message.MAX_IN_FLIGHT, health: HealthLimits = HealthLimits {}) -> std.Result<Connection, vasweft_service.Rejection> needs { std.sys.Net, std.tasks.Tasks } {
-    let connection = connect(peer.address, local, peer.name, budget_ms, capacity, health) catch {
+pub fn Peer.connect(peer: Peer, local: vasweft_identity.reference.Identity, until: vasweft_service.Deadline, capacity: u64 = vasweft_rpc.message.MAX_IN_FLIGHT, health: HealthLimits = HealthLimits {}) -> std.Result<Connection, vasweft_service.Rejection> needs { std.sys.Net, std.tasks.Tasks } {
+    let connection = connect(peer.address, local, peer.name, until, capacity, health) catch {
         vasweft_rpc.Error.WrongPeer => { return .Err(.Stale) },
         vasweft_rpc.Error.Cancelled => { return .Err(.Cancelled) },
+        vasweft_rpc.Error.Deadline => { return .Err(.Deadline) },
         vasweft_rpc.Error.Configuration => { return .Err(.Invalid) },
         std.tasks.Timeout { .. } | std.sys.IoError { kind: .TimedOut, .. } => { return .Err(if std.tasks.scope_cancelled() { vasweft_service.Rejection.Cancelled } else { vasweft_service.Rejection.Deadline }) },
         std.Malformed { .. } | vasweft.Error.Truncated | vasweft.Error.Invalid | vasweft.Error.Oversize => { return .Err(.InvalidReply) },
@@ -455,13 +493,20 @@ pub fn Peer.connect(peer: Peer, local: vasweft_identity.reference.Identity, budg
 /// extra task group or correlation table is needed for this sequential use.
 /// Once a call starts writing, every transport failure is uncertain. A bad
 /// response poisons this one-use connection; no replay or resynchronization.
+@derive(Copy)
 priv enum ExchangeFailure { Before(vasweft_service.Rejection), Deadline, Interrupted, InvalidReply }
-priv fn exchange(fd: std.os.Fd, id: u64, op: Operation, health: HealthLimits, budget_ms: i64) -> std.Result<vasweft_rpc.message.Response, ExchangeFailure> needs { std.sys.Net, std.tasks.Tasks } {
-    let packet: Option<std.bytes.Bytes> = try vasweft_rpc.message.request(id, op.kind, op.name, op.incarnation, op.generation, op.payload.view_of())
+priv fn exchange(fd: std.os.Fd, id: u64, op: Operation, health: HealthLimits, until: vasweft_service.Deadline) -> std.Result<vasweft_rpc.message.Response, ExchangeFailure> needs { std.sys.Net, std.tasks.Tasks } {
+    if std.tasks.scope_cancelled() { return .Err(.Before(.Cancelled)) }
+    let remaining = until.remaining_ms(std.perf.now_ns())
+    if remaining == 0 { return .Err(.Before(.Deadline)) }
+    let packet: Option<std.bytes.Bytes> = try vasweft_rpc.message.request(id, op.kind, op.name, op.incarnation, op.generation, op.payload.view_of(), remaining)
     let .Some(data) = packet else { return .Err(.Before(.Invalid)) }
     // For one outstanding request the strictest selected progress bound
     // applies to the entire exchange. No nested read/write timeout tasks.
-    let budget = std.num.min(budget_ms, std.num.min(health.in_flight_ms, std.num.min(health.read_ms, health.write_ms)))
+    let remaining = until.remaining_ms(std.perf.now_ns())
+    if remaining == 0 { return .Err(.Before(.Deadline)) }
+    let budget = std.num.min(remaining, std.num.min(health.in_flight_ms, std.num.min(health.read_ms, health.write_ms)))
+    data.put_u64_be(vasweft_rpc.message.REQUEST_BUDGET_OFFSET, budget.to_u64())
     let response: Option<vasweft_rpc.message.Response> = with_timeout(std.time.millis(budget)) {
         if std.tasks.scope_cancelled() { Option<vasweft_rpc.message.Response>.None } else {
             vasweft.send_frame(fd, .Long, data.view_of())?
@@ -484,13 +529,13 @@ priv fn exchange_refusal(cause: ExchangeFailure) -> vasweft_service.Rejection {
         .InvalidReply => .InvalidReply
     }
 }
-priv fn direct_call(fd: std.os.Fd, owner: vasweft_identity.reference.Identity, id: u64, endpoint_ref: vasweft_identity.reference.Endpoint, payload: [u8], health: HealthLimits, budget_ms: i64) -> vasweft_service.Outcome needs { std.sys.Net, std.tasks.Tasks } {
-    if !vasweft_service.valid_budget_ms(budget_ms) || !vasweft_identity.reference.valid_name(endpoint_ref.name) || endpoint_ref.generation == 0 || payload.len() > vasweft_service.MAX_PAYLOAD { return vasweft_service.rejected(.Invalid) }
+priv fn direct_call(fd: std.os.Fd, owner: vasweft_identity.reference.Identity, id: u64, endpoint_ref: vasweft_identity.reference.Endpoint, payload: [u8], health: HealthLimits, until: vasweft_service.Deadline) -> vasweft_service.Outcome needs { std.sys.Net, std.tasks.Tasks } {
+    if !until.valid() || !vasweft_identity.reference.valid_name(endpoint_ref.name) || endpoint_ref.generation == 0 || payload.len() > vasweft_service.MAX_PAYLOAD { return vasweft_service.rejected(.Invalid) }
     if endpoint_ref.node != owner { return vasweft_service.rejected(.Stale) }
     if std.tasks.scope_cancelled() { return vasweft_service.rejected(.Cancelled) }
     let bytes = std.bytes.Bytes.new()
     bytes.push_bytes(payload)
-    match exchange(fd, id, call(endpoint_ref, move bytes), health, budget_ms) {
+    match exchange(fd, id, call(endpoint_ref, move bytes), health, until) {
         .Ok(response) => vasweft_rpc.from_response(response),
         .Err(.Before(cause)) => vasweft_service.rejected(cause),
         .Err(.Deadline) => vasweft_service.uncertain(.Deadline),
@@ -501,13 +546,14 @@ priv fn direct_call(fd: std.os.Fd, owner: vasweft_identity.reference.Identity, i
 pub enum NamedResult { NotResolved(vasweft_service.Rejection), Invoked(vasweft_service.Outcome) }
 /// Consume a handshaken connection for one named call. The exact reference is
 /// resolved once on this stream; the second request is never issued on failure.
-/// Budgets are still per phase; v1 carries no remote remaining duration.
-pub fn Connection.call_named(move c: Connection, name: str, payload: [u8], budget_ms: i64) -> NamedResult needs { std.sys.Net, std.tasks.Tasks } {
+/// Resolve and invoke spend one local deadline, including prior dialing if
+/// the caller passes the same deadline to connect.
+pub fn Connection.call_named(move c: Connection, name: str, payload: [u8], until: vasweft_service.Deadline) -> NamedResult needs { std.sys.Net, std.tasks.Tasks } {
     let Connection { fd, remote, capacity: _, health } = move c
     defer std.sys.Net.close_quiet(move fd)
-    if !vasweft_service.valid_budget_ms(budget_ms) || !vasweft_identity.reference.valid_name(name) || payload.len() > vasweft_service.MAX_PAYLOAD { return .NotResolved(.Invalid) }
+    if !until.valid() || !vasweft_identity.reference.valid_name(name) || payload.len() > vasweft_service.MAX_PAYLOAD { return .NotResolved(.Invalid) }
     if std.tasks.scope_cancelled() { return .NotResolved(.Cancelled) }
-    let reply = match exchange(fd, 1, resolve_for(remote, name), health, budget_ms) {
+    let reply = match exchange(fd, 1, resolve_for(remote, name), health, until) {
         .Ok(response) => response,
         .Err(cause) => { return .NotResolved(exchange_refusal(cause)) }
     }
@@ -516,16 +562,16 @@ pub fn Connection.call_named(move c: Connection, name: str, payload: [u8], budge
         .Err(cause) => { return .NotResolved(cause) }
     }
     let .Some(ref) = endpoint_for(remote, name, response) else { return .NotResolved(.InvalidReply) }
-    .Invoked(direct_call(fd, remote, 2, ref, payload, health, budget_ms))
+    .Invoked(direct_call(fd, remote, 2, ref, payload, health, until))
 }
 /// One-shot convenience, without allocating a multiplexed session.
-pub fn invoke_named(peer: Peer, local: vasweft_identity.reference.Identity, service: str, payload: [u8], budget_ms: i64) -> vasweft_service.Outcome needs { std.sys.Net, std.tasks.Tasks } {
-    if !vasweft_service.valid_budget_ms(budget_ms) || !vasweft_identity.reference.valid_name(service) || payload.len() > vasweft_service.MAX_PAYLOAD { return vasweft_service.rejected(.Invalid) }
-    let connection = match move peer.connect(local, budget_ms) {
+pub fn invoke_named(peer: Peer, local: vasweft_identity.reference.Identity, service: str, payload: [u8], until: vasweft_service.Deadline) -> vasweft_service.Outcome needs { std.sys.Net, std.tasks.Tasks } {
+    if !until.valid() || !vasweft_identity.reference.valid_name(service) || payload.len() > vasweft_service.MAX_PAYLOAD { return vasweft_service.rejected(.Invalid) }
+    let connection = match move peer.connect(local, until) {
         .Ok(c) => move c,
         .Err(cause) => { return vasweft_service.rejected(cause) }
     }
-    match connection.call_named(service, payload, budget_ms) {
+    match connection.call_named(service, payload, until) {
         .NotResolved(cause) => vasweft_service.rejected(cause),
         .Invoked(outcome) => outcome
     }
@@ -533,9 +579,9 @@ pub fn invoke_named(peer: Peer, local: vasweft_identity.reference.Identity, serv
 
 /// The catalog is a read-only control operation on the existing multiplexed
 /// session. It neither invokes a handler nor spends an application permit.
-pub fn Session.catalog(s: Session, budget_ms: i64) -> std.Result<vasweft_identity.endpoint.Snapshot, vasweft_service.Rejection> {
+pub fn Session.catalog(s: Session, until: vasweft_service.Deadline) -> std.Result<vasweft_identity.endpoint.Snapshot, vasweft_service.Rejection> {
     let op = Operation { name: "catalog", target: s.remote.name.clone(), incarnation: s.remote.incarnation, generation: 0, kind: .Catalog, payload: std.bytes.Bytes.new() }
-    let response = read_control(s, move op, budget_ms)?
+    let response = read_control(s, move op, until)?
     if response.generation != 0 { return .Err(.Unavailable) }
     let decoded: Option<vasweft_identity.endpoint.Snapshot> = try vasweft_rpc.message.decode_catalog(response.payload.view_of())
     if decoded is .Some(snapshot) { .Ok(snapshot) } else { .Err(.Unavailable) }
@@ -543,23 +589,24 @@ pub fn Session.catalog(s: Session, budget_ms: i64) -> std.Result<vasweft_identit
 
 /// Never silently rediscover or redirect an exact reference. A different
 /// incarnation at this address is rejected before any application submission.
-pub fn invoke_exact(peer: Peer, local: vasweft_identity.reference.Identity, endpoint: vasweft_identity.reference.Endpoint, payload: [u8], budget_ms: i64) -> vasweft_service.Outcome needs { std.sys.Net, std.tasks.Tasks } {
-    if peer.name != endpoint.node.name || !vasweft_service.valid_budget_ms(budget_ms) || payload.len() > vasweft_service.MAX_PAYLOAD { return vasweft_service.rejected(.Invalid) }
-    let connection = match move peer.connect(local, budget_ms) {
+pub fn invoke_exact(peer: Peer, local: vasweft_identity.reference.Identity, endpoint: vasweft_identity.reference.Endpoint, payload: [u8], until: vasweft_service.Deadline) -> vasweft_service.Outcome needs { std.sys.Net, std.tasks.Tasks } {
+    if peer.name != endpoint.node.name || !until.valid() || payload.len() > vasweft_service.MAX_PAYLOAD { return vasweft_service.rejected(.Invalid) }
+    let connection = match move peer.connect(local, until) {
         .Ok(c) => move c,
         .Err(cause) => { return vasweft_service.rejected(cause) }
     }
     let Connection { fd, remote, capacity: _, health } = move connection
     defer std.sys.Net.close_quiet(move fd)
-    direct_call(fd, remote, 1, endpoint, payload, health, budget_ms)
+    direct_call(fd, remote, 1, endpoint, payload, health, until)
 }
 
 /// A read-only catalog watch with a distinct unchanged response. The caller
 /// owns the connection and may issue ordinary RPC concurrently with this wait.
-pub fn Session.watch(s: Session, since_revision: u64, wait_ms: u32, budget_ms: i64) -> std.Result<vasweft_service.CatalogChange, vasweft_service.Rejection> {
-    if wait_ms == 0 || wait_ms > vasweft_service.MAX_WATCH_MS || budget_ms <= wait_ms.to_i64() { return .Err(.Invalid) }
+pub fn Session.watch(s: Session, since_revision: u64, wait_ms: u32, until: vasweft_service.Deadline) -> std.Result<vasweft_service.CatalogChange, vasweft_service.Rejection> {
+    if wait_ms == 0 || wait_ms > vasweft_service.MAX_WATCH_MS || !until.valid() { return .Err(.Invalid) }
+    if until.remaining_ms(std.perf.now_ns()) <= wait_ms.to_i64() { return .Err(.Deadline) }
     let op = Operation { name: "catalog", target: s.remote.name.clone(), incarnation: s.remote.incarnation, generation: 0, kind: .Watch { since_revision, wait_ms }, payload: std.bytes.Bytes.new() }
-    let response = read_control(s, move op, budget_ms)?
+    let response = read_control(s, move op, until)?
     if response.generation != 0 { return .Err(.Unavailable) }
     let snapshot: Option<vasweft_identity.endpoint.Snapshot> = try vasweft_rpc.message.decode_catalog(response.payload.view_of())
     if snapshot is .Some(catalog) {

@@ -11,6 +11,12 @@ priv fn node_result(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Process 
     let out = std.bytes.Bytes.new()
     finish(mut child, mut out, 0, 8000000000)?
 }
+priv fn report_host(mut child: std.sys.IoChild, label: str) {
+    let err = std.bytes.Bytes.new()
+    let _diagnostic: Option<u64> = try child.read_stderr_within(mut err, 100000000)
+    dbg(label.clone())
+    let _ = dbg(err.to_str() ?? "non-UTF8 stderr")
+}
 priv fn admitted(mut child: std.sys.IoChild, mut out: std.bytes.Bytes) fails { std.sys.IoError, std.Malformed, Error } {
     let deadline = std.perf.now_ns() + 4000000000
     loop {
@@ -42,7 +48,13 @@ test "three real nodes execute concurrent distributed jobs and fence a restarted
             let cout = std.bytes.Bytes.new()
             let cp = ready(mut c, "ready:", mut cout)?
             let ca = "127.0.0.1:$cp"
-            assert node_result(["call", "submitter", "gamma", ca.clone(), "job", "one abc", "job", "two xyz"])? == "ok bytes=3 sum=294 zeros=0\nok bytes=3 sum=363 zeros=0\n"
+            let jobs = node_result(["call", "submitter", "gamma", ca.clone(), "job", "one abc", "job", "two xyz"])?
+            if jobs != "ok bytes=3 sum=294 zeros=0\nok bytes=3 sum=363 zeros=0\n" {
+                report_host(mut a, "alpha startup stderr")
+                report_host(mut b, "beta startup stderr")
+                report_host(mut c, "gamma startup stderr")
+            }
+            assert jobs == "ok bytes=3 sum=294 zeros=0\nok bytes=3 sum=363 zeros=0\n"
             assert node_result(["call", "reader", "beta", ba.clone(), "ledger", "get one", "ledger", "get two"])? == "ok bytes=3 sum=294 zeros=0\nok bytes=3 sum=363 zeros=0\n"
             // Arrival order is not guaranteed; each reply must correlate to its operation.
             // An admitted outer call must not report a downstream refusal as

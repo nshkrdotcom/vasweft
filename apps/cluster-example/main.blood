@@ -53,7 +53,7 @@ priv fn host(name: str, address: std.sys.SocketAddr, move peers: Vec<vasweft_top
     let identity = vasweft_identity.reference.identity_from_entropy(name, std.sys.Random.bytes(16)?.view_of()) ?? { fail vasweft_service.Error.Configuration }
     let n = vasweft_service.node<cluster_example.services.Binding>(identity, 32)?
     defer vasweft_service.Node.close(move n)
-    let topology = vasweft_topology.topology<std.sys.SocketAddr>(vasweft_topology.MAX_PEERS)?
+    let topology = vasweft_topology.topology<std.sys.SocketAddr>(std.num.max(1u64, peers.len()))?
     defer vasweft_topology.Topology.close(move topology)
     for peer in peers { topology.configure(peer)? }
     let has_peers = !peers.is_empty()
@@ -64,7 +64,8 @@ priv fn host(name: str, address: std.sys.SocketAddr, move peers: Vec<vasweft_top
         if service == "ledger" { has_ledger = true; continue }
         let binding = cluster_example.services.direct_binding()
         defer vasweft_service.Binding.release(move binding)
-        let lease = n.register(service, binding)?
+        let admission = if service == "limited-wait" { vasweft_service.Admission.Bounded(1) } else { vasweft_service.Admission.Global }
+        let lease = n.register(service, binding, admission)?
         leases.push(move lease)
     }
     let listener = std.sys.Net.listen(address, std.sys.ListenOptions {})?
@@ -75,6 +76,10 @@ priv fn host(name: str, address: std.sys.SocketAddr, move peers: Vec<vasweft_top
 
 priv fn serve_host(n: vasweft_service.Node<cluster_example.services.Binding>, topology: vasweft_topology.Topology<std.sys.SocketAddr>, listener: std.os.Fd, port: u16, move peers: Vec<vasweft_topology.Peer<std.sys.SocketAddr>>, has_peers: bool, has_ledger: bool, managed: bool) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { vasweft_service.Error, vasweft_rpc.Error, std.sys.IoError } {
     let local = n.identity()
+    let carriers = std.tasks.Tasks.carrier_limit()
+    let width = std.tasks.Tasks.width()
+    let count = peers.len()
+    std.sys.Stdio.write_err_bytes(std.bytes.of_str("host ${local.name}: carriers=$carriers width=$width configured-peers=$count\n").view_of())?
     let ready = std.sync.Channel.new<bool>(1)
     defer { ready.close(); std.sync.Channel.release(move ready) }
     provide { cluster_example.services.Services(n, managed, move local, move peers, topology), Catalog(n) } {
@@ -95,7 +100,7 @@ priv fn serve_host(n: vasweft_service.Node<cluster_example.services.Binding>, to
 }
 
 pub fn status_name(status: vasweft_rpc.message.Status) -> str {
-    match status { .Completed => "ok", .ApplicationError => "application-error", .Rejected => "rejected", .Stale => "stale", .Busy => "busy", .Unknown => "unknown" }
+    match status { .Completed => "ok", .ApplicationError => "application-error", .Rejected => "rejected", .Stale => "stale", .Busy => "busy", .Unknown => "unknown", .Deadline => "deadline" }
 }
 
 pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.os.Errno, vasweft_service.Error, vasweft_rpc.Error, vasweft_topology.Error, vasweft_identity.endpoint.Error } {

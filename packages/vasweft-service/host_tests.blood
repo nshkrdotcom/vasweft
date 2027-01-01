@@ -88,7 +88,7 @@ priv fn admitted_retirement() -> bool needs { std.tasks.Tasks } fails { Error, v
     let n = node<ProbeBinding>(test_identity("binding-test"), 1, Limits { executions: 2 })?
     defer Node.close(move n)
     let initial = probe("old", releases)
-    let registered: Option<EndpointLease<ProbeBinding>> = try n.register("work", initial)
+    let registered: Option<EndpointLease<ProbeBinding>> = try n.register("work", initial, .Bounded(1))
     Binding.release(move initial)
     let .Some(lease) = move registered else { return false }
     let old = lease.reference()
@@ -104,7 +104,7 @@ priv fn admitted_retirement() -> bool needs { std.tasks.Tasks } fails { Error, v
         let fenced = n.admit(old, marker) is .Err(.Stale) && n.admit_named("work", |binding, _selected| marker(binding)) is .Err(.Missing)
         let retained = releases.try_recv().is_err()
         let new_binding = probe("new", releases)
-        let replacement: Option<EndpointLease<ProbeBinding>> = try n.register("work", new_binding)
+        let replacement: Option<EndpointLease<ProbeBinding>> = try n.register("work", new_binding, .Bounded(1))
         Binding.release(move new_binding)
         let new_ok = match move replacement {
             .Some(next) => {
@@ -145,7 +145,7 @@ priv fn cancelled_admission() -> bool needs { std.tasks.Tasks } fails { Error, v
     let n = node<ProbeBinding>(test_identity("cancel-test"), 2, Limits { executions: 1, watchers: 0 })?
     defer Node.close(move n)
     let initial = probe("cancelled", released)
-    let registered: Option<EndpointLease<ProbeBinding>> = try n.register("first", initial)
+    let registered: Option<EndpointLease<ProbeBinding>> = try n.register("first", initial, .Bounded(1))
     Binding.release(move initial)
     let .Some(lease) = move registered else { return false }
     let old = lease.reference()
@@ -219,7 +219,7 @@ priv layer BoundaryProbe(owner: vasweft_identity.reference.Identity): Remote {
         let generation = if name == "zero" { 0u64 } else { 1u64 }
         .Some(vasweft_identity.reference.Endpoint { node, name: resolved, generation })
     }
-    fn invoke(_endpoint: vasweft_identity.reference.Endpoint, payload: [u8]) -> Outcome {
+    fn invoke(_endpoint: vasweft_identity.reference.Endpoint, payload: [u8], _deadline: Deadline) -> Outcome {
         let result = std.bytes.Bytes.new()
         if payload == [1u8] { result.resize(MAX_PAYLOAD + 1, 0u8); return completed(move result) }
         if payload == [2u8] { result.resize(MAX_PAYLOAD + 1, 0u8); return application_error(move result) }
@@ -243,17 +243,18 @@ test "independent remote layers share exact reference and byte bounds" {
         let .Some(ref) = resolve_remote("work", 1000) else { assert false; return }
         let foreign = vasweft_identity.reference.Endpoint { node: test_identity("projection", 2), name: "work", generation: 1 }
         let invalid = vasweft_identity.reference.Endpoint { node: owner.clone(), name: "work", generation: 0 }
-        assert invoke_remote(foreign, [], 1000) is .RejectedBeforeAdmission { cause: .Stale }
-        assert invoke_remote(invalid, [], 1000) is .RejectedBeforeAdmission { cause: .Invalid }
-        assert invoke_remote(ref, [], 0) is .RejectedBeforeAdmission { cause: .Invalid }
+        assert invoke_remote(foreign, [], deadline_at(0, 1000), 0) is .RejectedBeforeAdmission { cause: .Stale }
+        assert invoke_remote(invalid, [], deadline_at(0, 1000), 0) is .RejectedBeforeAdmission { cause: .Invalid }
+        assert invoke_remote(ref, [], deadline_at(0, 0), 0) is .RejectedBeforeAdmission { cause: .Invalid }
+        assert invoke_remote(ref, [], deadline_at(0, 1), 1000000) is .RejectedBeforeAdmission { cause: .Deadline }
         let large = std.bytes.Bytes.new()
         large.resize(MAX_PAYLOAD + 1, 0u8)
-        assert invoke_remote(ref, large.view_of(), 1000) is .RejectedBeforeAdmission { cause: .Invalid }
-        assert invoke_remote(ref, [1u8], 1000) is .Uncertain { cause: .Oversize }
-        assert invoke_remote(ref, [2u8], 1000) is .Uncertain { cause: .Oversize }
-        let bounded = invoke_remote(ref, [3u8], 1000)
+        assert invoke_remote(ref, large.view_of(), deadline_at(0, 1000), 0) is .RejectedBeforeAdmission { cause: .Invalid }
+        assert invoke_remote(ref, [1u8], deadline_at(0, 1000), 0) is .Uncertain { cause: .Oversize }
+        assert invoke_remote(ref, [2u8], deadline_at(0, 1000), 0) is .Uncertain { cause: .Oversize }
+        let bounded = invoke_remote(ref, [3u8], deadline_at(0, 1000), 0)
         assert bounded is .Confirmed { .. } && bounded.payload_len() == MAX_PAYLOAD
-        assert invoke_remote(ref, [4u8], 1000).payload().view_of() == [4u8]
+        assert invoke_remote(ref, [4u8], deadline_at(0, 1000), 0).payload().view_of() == [4u8]
     }
 }
 
@@ -285,7 +286,7 @@ priv layer GatedBoundary(owner: vasweft_identity.reference.Identity, entered: st
         if name == "blocked" { let _ = gate.recv_timeout(5000000000) }
         .Some(vasweft_identity.reference.Endpoint { node: owner.clone(), name: name.clone(), generation: 1 })
     }
-    fn invoke(_endpoint: vasweft_identity.reference.Endpoint, _payload: [u8]) -> Outcome {
+    fn invoke(_endpoint: vasweft_identity.reference.Endpoint, _payload: [u8], _deadline: Deadline) -> Outcome {
         let _ = entered.try_send(true)
         completed(std.bytes.Bytes.new())
     }
@@ -312,7 +313,7 @@ test "cancelled projection and typed admission do not enter a callback" {
                 let named = n.admit_named("work", |_binding, _selected| { let _ = entered.try_send(true); 1u64 })
                 std.tasks.scope_cancelled() && exact is .Err(.Cancelled) && named is .Err(.Cancelled) &&
                     n.watch(1, 100) is .Err(.Cancelled) && resolve_remote("work", 2000).is_none() &&
-                    invoke_remote(ref, [], 2000) is .RejectedBeforeAdmission { cause: .Cancelled }
+                    invoke_remote(ref, [], deadline_at(0, 2000), 0) is .RejectedBeforeAdmission { cause: .Cancelled }
             }
             assert cancelled && entered.try_recv().is_err()
             assert n.admit(ref, |_binding| 2u64) is .Ok(2u64)
@@ -320,7 +321,58 @@ test "cancelled projection and typed admission do not enter a callback" {
             // by the selected projection budget, not the 5s gate timeout.
             assert resolve_remote("blocked", 100).is_none()
             assert resolve_remote("work", 2000).is_some()
-            assert invoke_remote(ref, [], 2000) is .Confirmed { .. }
+            assert invoke_remote(ref, [], deadline_at(0, 2000), 0) is .Confirmed { .. }
         }
+    }
+}
+
+priv fn endpoint_admission() -> bool needs { std.tasks.Tasks } fails { Error, vasweft_identity.endpoint.Error } {
+    let n = node<Direct>(test_identity("admission"), 4, Limits { executions: 2, watchers: 0 })?
+    defer Node.close(move n)
+    let zero: Option<EndpointLease<Direct>> = try n.register("zero", Direct {}, .Bounded(0))
+    let rejected_zero = match move zero {
+        .Some(lease) => { let _ = EndpointLease.retire(move lease); false }, .None => true
+    }
+    let large: Option<EndpointLease<Direct>> = try n.register("large", Direct {}, .Bounded(3))
+    let rejected_large = match move large {
+        .Some(lease) => { let _ = EndpointLease.retire(move lease); false }, .None => true
+    }
+    let limited = n.register("limited", Direct {}, .Bounded(1))?
+    defer EndpointLease.retire(move limited)
+    let sibling = n.register("sibling", Direct {})?
+    defer EndpointLease.retire(move sibling)
+    let entered = std.sync.Channel.new<bool>(1)
+    defer { entered.close(); std.sync.Channel.release(move entered) }
+    let gate = std.sync.Channel.new<bool>(1)
+    defer { gate.close(); std.sync.Channel.release(move gate) }
+    let exact = limited.reference()
+    let other = sibling.reference()
+    let result = scope {
+        let active = fork { n.admit(exact, |_binding| {
+            let _ = entered.try_send(true)
+            let _ = gate.recv_timeout(5000000000)
+            1u64
+        }) }
+        let started = entered.recv_timeout(2000000000) is .Ok(true)
+        let refused = n.admit(exact, |_binding| 2u64) is .Err(.Busy) && n.admit_named("limited", |_binding, _ref| 3u64) is .Err(.Busy)
+        let sibling_ok = n.admit(other, |_binding| { n.admit(other, |_binding| 4u64) is .Err(.Busy) }) is .Ok(true)
+        let visible = n.resolve("limited") == .Some(exact.clone()) && n.catalog().entries.len() == 2
+        std.tasks.Task.cancel(move active)
+        started && refused && sibling_ok && visible
+    }
+    rejected_zero && rejected_large && n.resolve("zero").is_none() && n.resolve("large").is_none() && result && n.admit(exact, |_binding| 5u64) is .Ok(5u64) && n.admit(other, |_binding| 6u64) is .Ok(6u64)
+}
+
+@tag("runtime_contract")
+test "registration admission limits compose with global permits and cancellation" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, std.tasks.Tasks.Deterministic } {
+        std.sim.Env.seed(77)
+        assert endpoint_admission()?
+    }
+}
+@tag("local_execution")
+test "native registration admission releases both permits on scoped cancellation" {
+    provide { std.tasks.PoolTasks } {
+        assert endpoint_admission()?
     }
 }

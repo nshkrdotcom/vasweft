@@ -15,8 +15,8 @@ pub fn directory(peers: Vec<vasweft_topology.Peer<std.sys.SocketAddr>>) -> Direc
 }
 /// The explicit refresh and continuous observer classify the same connection
 /// failures identically. A failed connection conveys no proof of death.
-priv fn connect_peer(peer: vasweft_topology.Peer<std.sys.SocketAddr>, local: vasweft_identity.reference.Identity, budget_ms: i64) -> std.Result<vasweft_rpc.client.Connection, vasweft_topology.Health> needs { std.sys.Net, std.tasks.Tasks } {
-    match move native_peer(peer).connect(local, budget_ms) {
+priv fn connect_peer(peer: vasweft_topology.Peer<std.sys.SocketAddr>, local: vasweft_identity.reference.Identity, until: vasweft_service.Deadline) -> std.Result<vasweft_rpc.client.Connection, vasweft_topology.Health> needs { std.sys.Net, std.tasks.Tasks } {
+    match move native_peer(peer).connect(local, until) {
         .Ok(c) => .Ok(move c),
         .Err(.Stale) => .Err(.WrongIdentity),
         .Err(_) => .Err(.Unreachable)
@@ -28,12 +28,13 @@ priv fn catalog_failure(cause: vasweft_service.Rejection) -> vasweft_topology.He
     match cause { .Unavailable | .Closed | .Stale | .Cancelled | .Deadline | .InvalidReply => .Unreachable, _ => .NoCatalog }
 }
 pub fn observe(peer: vasweft_topology.Peer<std.sys.SocketAddr>, local: vasweft_identity.reference.Identity, budget_ms: i64) -> vasweft_topology.Observation<std.sys.SocketAddr> needs { std.sys.Net, std.tasks.Tasks } {
-    let session = match move connect_peer(peer, local, budget_ms) {
+    let until = vasweft_rpc.client.deadline(budget_ms)
+    let session = match move connect_peer(peer, local, until) {
         .Ok(s) => move s,
         .Err(health) => { return vasweft_topology.Observation<std.sys.SocketAddr> { peer: peer.clone(), health } }
     }
     let health: vasweft_topology.Health = vasweft_rpc.client.Connection.with_running(move session) { session =>
-        match session.catalog(budget_ms) {
+        match session.catalog(until) {
             .Ok(snapshot) => .Observed(vasweft_topology.Catalog { owner: session.peer_identity(), snapshot }),
             .Err(cause) => catalog_failure(cause)
         }
@@ -46,8 +47,8 @@ pub fn observe(peer: vasweft_topology.Peer<std.sys.SocketAddr>, local: vasweft_i
 pub fn Directory.refresh(d: Directory, local: vasweft_identity.reference.Identity, budget_ms: i64) -> Vec<vasweft_topology.Observation<std.sys.SocketAddr>> needs { std.sys.Net, std.tasks.Tasks } {
     std.tasks.for_n_bounded(d.peers.len(), d.peers.len(), |i| { observe(d.peers[i], local, budget_ms) })
 }
-pub fn invoke(r: vasweft_topology.Route<std.sys.SocketAddr>, local: vasweft_identity.reference.Identity, payload: [u8], budget_ms: i64) -> vasweft_service.Outcome needs { std.sys.Net, std.tasks.Tasks } {
-    vasweft_rpc.client.invoke_exact(native_peer(r.peer), local, r.endpoint, payload, budget_ms)
+pub fn invoke(r: vasweft_topology.Route<std.sys.SocketAddr>, local: vasweft_identity.reference.Identity, payload: [u8], until: vasweft_service.Deadline) -> vasweft_service.Outcome needs { std.sys.Net, std.tasks.Tasks } {
+    vasweft_rpc.client.invoke_exact(native_peer(r.peer), local, r.endpoint, payload, until)
 }
 
 /// Only the native projection translates a locator to a native TCP peer.

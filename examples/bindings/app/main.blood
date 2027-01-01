@@ -41,14 +41,14 @@ fn run() -> bool fails { vasweft_service.Error, vasweft_identity.endpoint.Error 
             owner.admit_named("meter", |resource, selected| { if selected == reference { increment(resource) } else { Reading.ReadOnly } }) is .Ok(.Value(1)) &&
             owner.admit(stable, increment) is .Ok(.ReadOnly) &&
             owner.admit(stable, read) is .Ok(42))
-    })?
+    }, vasweft_service.Admission.Bounded(1))?
     if !good || !(owner.admit(first, read) is .Err(.Stale)) || !(owner.admit_named("meter", |resource, _selected| read(resource)) is .Err(.Missing)) { return false }
     let replacement = Resource.Meter(std.sync.Shared.new_mutex(0u64))
     defer vasweft_service.Binding.release(move replacement)
     owner.with_registration("meter", replacement, |reference| {
         reference != first && owner.admit(first, read) is .Err(.Stale) &&
             owner.admit_named("meter", |resource, selected| { if selected == reference { read(resource) } else { 99u64 } }) is .Ok(0) && owner.admit(stable, read) is .Ok(42)
-    })?
+    }, vasweft_service.Admission.Bounded(1))?
 }
 pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, vasweft_service.Error, vasweft_identity.endpoint.Error } {
     if !run()? { return 1 }
