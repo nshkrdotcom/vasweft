@@ -5,7 +5,8 @@ cd "$(dirname "$0")/.."
 case ${1:-} in
   native) tag=native_socket ;;
   shunt) tag=shunt_socket ;;
-  *) echo 'Usage: scripts/test-fixture.sh native|shunt' >&2; exit 2 ;;
+  runtime) tag=runtime_socket ;;
+  *) echo 'Usage: scripts/test-fixture.sh native|shunt|runtime' >&2; exit 2 ;;
 esac
 BLOOD=$(command -v "${BLOOD:-blood}")
 BLOOD=$(realpath "$BLOOD")

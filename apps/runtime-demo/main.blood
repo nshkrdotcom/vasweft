@@ -1,6 +1,6 @@
 namespace runtime_demo
 
-// A local experiment, not a new wire protocol. Each counter incarnation owns
+// A bounded runtime experiment. Each counter incarnation owns
 // its state. The supervisor owns the bounded mailbox and the name reservation.
 @derive(Copy)
 priv struct Message { token: Option<u32>, command: Command }
@@ -17,7 +17,7 @@ priv enum Delivery { Accepted, Stale, Full, Closed }
 @derive(Copy)
 priv enum Exit { Stopped { total: u64 }, Failed { total: u64 }, Closed { total: u64 } }
 @derive(Copy)
-priv enum Error { Unexpected }
+priv enum Error { Unexpected, RemoteRejectedBeforeAdmission }
 
 priv linear struct Mailbox {
     priv name: str,
@@ -235,12 +235,197 @@ priv fn drive_workers(registry: vasweft.endpoint.Registry, a: Mailbox, b: Mailbo
     results
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, vasweft.endpoint.Error, Error, std.tasks.Timeout, vasweft.sequence.Error } {
+// Separate application protocol, not an extension of native ping or Shunt.
+// Long frame, 25-byte payload: 'V','S',1,op,token:u32,name:u8,
+// generation:u64,value:u64. Network byte order; one outstanding call.
+@derive(Copy)
+priv struct Packet { op: u8, token: u32, name: u8, generation: u64, value: u64 }
+
+priv fn encode(p: Packet) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes([86u8, 83, 1, p.op])
+    bytes.push_u32_be(p.token)
+    bytes.push_byte(p.name)
+    bytes.push_u64_be(p.generation)
+    bytes.push_u64_be(p.value)
+    bytes
+}
+
+priv fn decode(data: [u8]) -> Packet fails { vasweft.Error } {
+    if data.len() != 25 || data[0] != 86 || data[1] != 83 || data[2] != 1 { fail .Invalid }
+    let cursor = vasweft.Cursor { pos: 3 }
+    let op = cursor.byte(data)?
+    let token = cursor.u32be(data)?
+    let name = cursor.byte(data)?
+    let generation = cursor.u64be(data)?
+    let value = cursor.u64be(data)?
+    Packet { op, token, name, generation, value }
+}
+
+priv fn receive(fd: std.os.Fd) -> Packet needs { std.sys.Net } fails { std.sys.IoError, vasweft.Error } {
+    let bytes = vasweft.recv_frame_exact(fd, .Long, 25)?
+    decode(bytes.view_of())?
+}
+
+priv fn transmit(fd: std.os.Fd, p: Packet) needs { std.sys.Net } fails { std.sys.IoError, vasweft.Error } {
+    let bytes = encode(p)
+    vasweft.send_frame(fd, .Long, bytes.view_of())?
+}
+
+// The connection owns its own token stream. Worker tokens remain private to
+// the local exchange. Unknown names, malformed packets and replay abort the
+// connection. Only stale generation is an explicit pre-admission rejection.
+priv fn respond(registry: vasweft.endpoint.Registry, mailbox: Mailbox, mut batch: vasweft.sequence.Batch, p: Packet) -> Packet fails { Error, CallError, vasweft.sequence.Error } {
+    if p.op == 65 {
+        if p.generation != 0 || p.value != 0 { fail .Unexpected }
+        return Packet { op: 129, token: p.token, name: p.name, generation: mailbox.generation, value: 0 }
+    }
+    if p.op != 66 { fail .Unexpected }
+    if p.generation != mailbox.generation || registry.resolve(mailbox.name) != .Some(p.generation) {
+        return Packet { op: 131, token: p.token, name: p.name, generation: p.generation, value: 0 }
+    }
+    let total = exchange(registry, mailbox, mut batch, p.generation, .Add { amount: p.value }, 1000000000)?
+    Packet { op: 130, token: p.token, name: p.name, generation: p.generation, value: total }
+}
+
+priv fn remote_session(fd: std.os.Fd, registry: vasweft.endpoint.Registry, a: Mailbox, b: Mailbox) -> u32 needs { std.sys.Net } fails { Error, CallError, vasweft.sequence.Error, vasweft.Error, std.sys.IoError } {
+    let wire = vasweft.sequence.batch(35, 35)?
+    let sa = vasweft.sequence.batch(34, 34)?
+    let sb = vasweft.sequence.batch(34, 34)?
+    while !wire.done() {
+        let request = receive(fd)?
+        if std.tasks.scope_cancelled() { fail .Unexpected }
+        let token = wire.begin()?
+        if request.token != token { fail .Unexpected }
+        // This finite two-name experiment advertises both generations first.
+        // Thereafter the client may issue at most 32 adds and one finish.
+        if token <= 2 {
+            if request.op != 65 || request.name != token.to_u8() { fail .Unexpected }
+        } else if request.op != 66 && request.op != 67 { fail .Unexpected }
+        if request.op == 67 {
+            if request.name != 0 || request.generation != 0 || request.value != 0 { fail .Unexpected }
+            // End the connection-owned token stream. The owner acknowledges
+            // this terminal reservation only after both workers are retired.
+            return token
+        }
+        // The final slot is reserved for explicit termination.
+        if token == 35 { fail .Unexpected }
+        let reply = match request.name {
+            1 => respond(registry, a, mut sa, request)?,
+            2 => respond(registry, b, mut sb, request)?,
+            _ => fail .Unexpected
+        }
+        if std.tasks.scope_cancelled() { fail .Unexpected }
+        transmit(fd, reply)?
+        wire.complete(token)?
+    }
+    fail .Unexpected
+}
+
+priv fn serve_workers(fd: std.os.Fd, registry: vasweft.endpoint.Registry, a: Mailbox, b: Mailbox, ac: std.sync.Channel<Message>, ar: std.sync.Channel<Reply>, bc: std.sync.Channel<Message>, br: std.sync.Channel<Reply>) -> u32 needs { std.sys.Net, std.tasks.Tasks } fails { Error } {
+    let ag = a.generation
+    let bg = b.generation
+    scope {
+        let ca = fork { counter(ac, ar, ag) }
+        let cb = fork { counter(bc, br, bg) }
+        let result: Option<u32> = try remote_session(fd, registry, a, b)
+        // No admitted work is replayed. Even EOF/timeout abandons the whole
+        // connection-owned registry; close both channels before joining.
+        a.channel.close(); a.replies.close(); b.channel.close(); b.replies.close()
+        let ea = std.tasks.Task.join_ok(move ca)
+        let eb = std.tasks.Task.join_ok(move cb)
+        let .Some(token) = result else { fail .Unexpected }
+        let .Closed { total: _ } = ea else { fail .Unexpected }
+        let .Closed { total: _ } = eb else { fail .Unexpected }
+        token
+    }
+}
+
+priv fn serve_remote(port: u16) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Error, vasweft.endpoint.Error, vasweft.Error } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let actual = std.sys.Net.local_port(listener)?
+    std.sys.Stdio.write_out("ready on loopback:$actual\n")?
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let registry = vasweft.endpoint.registry(2)?
+    let token = {
+        let a = start(mut registry, "counter", 1)?
+        defer { let _ = retire(mut registry, move a) }
+        let b = start(mut registry, "sibling", 1)?
+        defer { let _ = retire(mut registry, move b) }
+        serve_workers(fd, registry, a, b, a.channel, a.replies, b.channel, b.replies)?
+    }
+    if std.tasks.scope_cancelled() || registry.resolve("counter").is_some() || registry.resolve("sibling").is_some() { fail .Unexpected }
+    transmit(fd, Packet { op: 132, token, name: 0, generation: 0, value: 0 })?
+}
+
+priv fn remote_exchange(fd: std.os.Fd, mut wire: vasweft.sequence.Batch, op: u8, name: u8, generation: u64, value: u64) -> Packet needs { std.sys.Net } fails { Error, vasweft.Error, vasweft.sequence.Error, std.sys.IoError } {
+    let token = wire.begin()?
+    transmit(fd, Packet { op, token, name, generation, value })?
+    let reply = receive(fd)?
+    if std.tasks.scope_cancelled() || reply.token != token || reply.name != name { fail .Unexpected }
+    match op {
+        65 => { if reply.op != 129 || reply.generation == 0 || reply.value != 0 { fail .Unexpected } },
+        66 => {
+            if reply.generation != generation { fail .Unexpected }
+            if reply.op == 131 && reply.value == 0 { fail .RemoteRejectedBeforeAdmission }
+            if reply.op != 130 { fail .Unexpected }
+        },
+        67 => { if reply.op != 132 || reply.generation != 0 || reply.value != 0 { fail .Unexpected } },
+        _ => fail .Unexpected
+    }
+    wire.complete(token)?
+    reply
+}
+
+priv fn dial_remote(port: u16, inputs: Vec<Input>) -> Vec<u64> needs { std.sys.Net } fails { Error, vasweft.Error, vasweft.sequence.Error, std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let wire = vasweft.sequence.batch(inputs.len() + 3, 35)?
+    let a = remote_exchange(fd, mut wire, 65, 1, 0, 0)?.generation
+    let b = remote_exchange(fd, mut wire, 65, 2, 0, 0)?.generation
+    if a == b { fail .Unexpected }
+    let results = Vec.new<u64>()
+    for item in inputs {
+        let name = if item.sibling { 2u8 } else { 1u8 }
+        let generation = if item.sibling { b } else { a }
+        let reply = remote_exchange(fd, mut wire, 66, name, generation, item.amount)?
+        results.push(reply.value)
+    }
+    let _ = remote_exchange(fd, mut wire, 67, 0, 0, 0)?
+    if !wire.done() { fail .Unexpected }
+    results
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, vasweft.Error, vasweft.endpoint.Error, Error, std.tasks.Timeout, vasweft.sequence.Error } {
     let args = std.os.args()
     if args.len() != 0 {
-        if args.len() < 3 || args.len() > 65 || args.len() % 2 != 1 || args[0] != "request" { return 2 }
+        let mode = args[0]
+        if mode != "request" && mode != "serve" && mode != "call" { return 2 }
+        let offset = if mode == "request" { 1u64 } else { 2u64 }
+        let port = 0u64
+        let budget = 5000u64
+        if mode != "request" {
+            if args.len() < 2 { return 2 }
+            let parsed: Option<u64> = try std.num.parse_u64(args[1])
+            let .Some(number) = parsed else { return 2 }
+            if number > 65535 || (mode == "call" && number == 0) { return 2 }
+            port = number
+            let default_ms = if mode == "serve" { "120000" } else { "5000" }
+            let parsed_budget: Option<u64> = try std.num.parse_u64(std.sys.Env.var("VASWEFT_RUNTIME_MS") ?? default_ms)
+            let .Some(ms) = parsed_budget else { return 2 }
+            if ms < 50 || ms > 600000 { return 2 }
+            budget = ms
+        }
+        if mode == "serve" {
+            if args.len() != 2 { return 2 }
+            provide { std.tasks.PoolTasks } { with_timeout(std.time.millis(budget.to_i64())) { serve_remote(port.to_u16())? } }
+            return 0
+        }
+        if args.len() < offset + 2 || args.len() > offset + 64 || (args.len() - offset) % 2 != 0 { return 2 }
         let inputs = Vec.new<Input>()
-        let i = 1u64
+        let i = offset
         while i < args.len() {
             let name = args[i]
             if name != "counter" && name != "sibling" { return 2 }
@@ -249,9 +434,13 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError
             inputs.push(Input { sibling: name == "sibling", amount: value })
             i += 2
         }
-        let results = provide { std.tasks.PoolTasks } { with_timeout(std.time.millis(5000)) { drive(inputs)? } }
+        let results = provide { std.tasks.PoolTasks } {
+            with_timeout(std.time.millis(budget.to_i64())) {
+                if mode == "call" { dial_remote(port.to_u16(), inputs)? } else { drive(inputs)? }
+            }
+        }
         for j in 0..results.len() {
-            let name = args[1 + j * 2]
+            let name = args[offset + j * 2]
             let total = results[j]
             std.sys.Stdio.write_out("$name: $total\n")?
         }
@@ -475,5 +664,39 @@ test "local failed call closes before replacement and stale callers cannot reach
             assert next.generation != stale
             assert fresh_call(registry, next, next.channel, next.replies, stale)?
         }
+    }
+}
+
+// These deterministic root tests require no real sockets or built binaries.
+test "runtime envelope exact width and network byte order" {
+    let expected = [86u8, 83, 1, 66, 1, 2, 3, 4, 2, 0, 0, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 0, 0, 3, 4]
+    let p = Packet { op: 66, token: 16909060, name: 2, generation: 258, value: 772 }
+    assert encode(p).view_of() == expected
+    let d = decode(expected)?
+    assert d.op == 66 && d.token == 16909060 && d.name == 2 && d.generation == 258 && d.value == 772
+    let short: Option<Packet> = try decode(expected[0..24])
+    let long = std.bytes.Bytes.new()
+    long.push_bytes(expected); long.push_byte(0)
+    let extra: Option<Packet> = try decode(long.view_of())
+    assert short.is_none() && extra.is_none()
+}
+
+test "simulated runtime client rejects a stale generation outcome without completing its token" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
+        std.sim.Env.seed(29)
+        let (client, peer) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move client)
+        defer std.sys.Net.close_quiet(move peer)
+        let batch = vasweft.sequence.batch(1, 1)?
+        transmit(peer, Packet { op: 131, token: 1, name: 1, generation: 81, value: 0 })?
+        let rejected = try { let _ = remote_exchange(client, mut batch, 66, 1, 81, 5)?; false } catch {
+            Error.RemoteRejectedBeforeAdmission => true,
+            _ => ?
+        }
+        assert rejected && !batch.done()
+        let sent = receive(peer)?
+        assert sent.op == 66 && sent.token == 1 && sent.name == 1 && sent.generation == 81 && sent.value == 5
+        let next: Option<u32> = try batch.begin()
+        assert next.is_none()
     }
 }

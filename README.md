@@ -18,8 +18,9 @@ Vasweft explores how reusable, protocol-independent building blocks can serve
 both native Blood programs and existing Erlang/Elixir systems. Its first
 experiment is a hidden Erlang distribution endpoint (Shunt) and a native Blood
 peer, sharing bounded framing, byte cursors, a sequential request lifecycle,
-and the Blood standard library's real and simulated networking. A local
-supervision demo shares a bounded endpoint registry with the Shunt listener.
+and the Blood standard library's real and simulated networking. A bounded
+runtime demo shares an endpoint registry with the Shunt listener and now
+supports caller-driven requests between two native processes.
 
 The longer-term research direction is composable distributed runtimes, with
 BEAM compatibility as one possible projection rather than the core architecture.
@@ -37,7 +38,8 @@ endpoint registry and the native wire protocol. The probe also uses the core
 lifecycle directly; the echo listener uses the endpoint registry for peer-name
 reservations. Shunt remains responsible for PID and ETF correlation. The local
 `runtime-demo` uses the registry and request lifecycle with Blood tasks and
-bounded request/reply channels, without a network connection. Downward arrows show the main package dependencies; apps
+bounded request/reply channels, either locally or through its own loopback
+request adapter. Downward arrows show the main package dependencies; apps
 also use Blood std directly. The top bidirectional arrows show wire
 interoperability. This depicts the current experiment, not a proposed full
 actor runtime.
@@ -99,8 +101,10 @@ for both socket fixtures into Blood tests; the wire fixtures, independent
 Python oracle and stock OTP tests remain unchanged. Turn 027 passed 46 Blood
 tests, both 20-case native and both 38-case Shunt integration runs, both
 88-case independent wire runs, six builds, zero lint and live OTP/native
-acceptance. The next experiment adds local caller-driven requests; run the
-expanded tests, including the new call tests on the native engine.
+acceptance. Turn 028 passed 53 root Blood tests, seven tagged local call tests
+on the native engine, all repeated socket suites, six builds, zero lint and
+live OTP/native acceptance. Turn 029 introduces the first two-process native
+service experiment and a separate independent Blood runtime socket suite.
 Run the expanded suites after changes.
 See the limitations below before experimenting.
 
@@ -112,6 +116,7 @@ Requirements: Blood **0.0.29**, Clang 16+, Linux x86-64 (tested); Python 3 for e
 ./scripts/build.sh
 ./scripts/test-fixture.sh native  # 20 real native socket tests
 ./scripts/test-fixture.sh shunt   # 38 real Shunt socket tests
+./scripts/test-fixture.sh runtime # 23 real runtime service socket tests
 python3 tests/wire.py
 python3 tests/live.py             # opt-in, needs stock OTP and Elixir
 ```
@@ -144,9 +149,12 @@ replies, exact and one-over ETF dispatch budgets across siblings/list tails/map
 keys and values, opaque binary bytes, session isolation and registration loss
 while a reply is withheld. It uses only disposable loopback
 sockets and a fixture-specific cookie. The standalone `tests/process-fixture`
-package contains 58 named integration tests using Blood's `std.sys.spawn_io`,
+package contains 81 named integration tests using Blood's `std.sys.spawn_io`,
 timed reads, exit-status waits and owned child cleanup. It imports neither
-runtime package. The Bash entry point only selects the suite and supplies the
+runtime package. The runtime lane checks actual two-process calls and both
+roles against independently encoded fixed-width frames, including stale
+generations, token mismatch, length/version rejection, limits and disconnects.
+The Bash entry point only selects the suite and supplies the
 binary directory. The child environment contains the test-specific values and
 an explicit `BLOOD_THREADS` override if set, not real Erlang cookies. The
 separate wire suite uses independent Python sockets and hashlib; neither Blood
@@ -173,7 +181,7 @@ external executables can change without test-source changes. Unit and
 simulated tests keep their existing engine selection and replay behavior.
 The standalone integration package is deliberately not a root workspace
 member, so ordinary `blood test` from the root needs no built executables.
-Run both tagged integration suites after building, twice for full acceptance.
+Run all three tagged integration suites after building, twice for full acceptance.
 Independent Python wire and stock OTP acceptance remain separate and are not
 parallelized by a custom scheduler. Blood's own job policy is authoritative;
 its exact automatic worker count and resource limits can vary by environment.
@@ -272,11 +280,78 @@ worker rather than blocking it. Tests cover the failure paths, stale callers
 across replacement, and both deterministic and native execution.
 
 The mailbox/worker policy is application code, not a generalized actor API.
-There is no transport, remote mailbox, durable state, crash recovery after
-process loss, dynamic restart tree, or delivery guarantee. This is a local
-composition experiment beyond the wire protocols, with a finite CLI input
-batch rather than a long-running addressable server. The build script checks
-both compiled demo modes and invalid input.
+There is no durable state, crash recovery after process loss, dynamic restart
+tree, or delivery guarantee. The build script checks both local modes and
+invalid input.
+
+## Native service experiment across processes
+
+```sh
+# Terminal 1 (0 requests an OS-assigned port; the actual port is printed)
+./build/runtime-demo serve 9902
+# Terminal 2
+./build/runtime-demo call 9902 counter 2 sibling 7 counter 3 sibling 4
+# counter: 2
+# sibling: 7
+# counter: 5
+# sibling: 11
+```
+
+This is a separate, application-owned protocol, not a new native-ping opcode
+or a Shunt extension. It reuses `vasweft.recv_frame_exact`, `send_frame`,
+`Cursor`, `sequence.Batch` and the same local registry, mailboxes and worker
+code. The server accepts one loopback connection, owns two fresh workers for
+that session, and exits at the end. The caller discovers both registry-local
+generations, issues up to 32 sequential additions, then explicitly finishes.
+The finish acknowledgment follows closing, joining and retiring both workers.
+Both sides enforce a single cooperative total deadline, including accept/dial
+and every exchange (`VASWEFT_RUNTIME_MS`, 50–600000 ms; defaults 120000 for
+serve and 5000 for call). Each admitted local call has the existing one-second
+reply budget. The client validates all arguments before connecting and prints
+totals only after a complete successful session.
+
+### Experimental runtime wire envelope v1
+
+Every frame uses a four-byte big-endian length of exactly 25, followed by:
+
+| Bytes | Meaning |
+|---|---|
+| 0–2 | ASCII `VS`, version byte `1` |
+| 3 | Operation |
+| 4–7 | Connection-local sequential token (u32) |
+| 8 | Name selector: `1` counter, `2` sibling, `0` finish only |
+| 9–16 | Registry-local generation (u64) |
+| 17–24 | Value (u64) |
+
+All multibyte fields are big-endian. Discovery (`0x41`) uses zero generation
+and value, first token 1/name 1, then token 2/name 2; reply `0x81` returns
+the current nonzero generation and zero value. Add (`0x42`) carries the
+discovered generation and amount; reply `0x82` echoes name, token and
+generation and returns the total. `0x83` echoes a rejected stale/foreign
+generation with zero value, without admission. Other protocol errors close
+the connection. Finish (`0x43`) and acknowledgment (`0x84`) have zero name,
+generation and value. Tokens advance across names. The last possible token
+is 35 and must be finish; no more than 32 adds (including rejected adds).
+The server may finish earlier.
+
+Wrong lengths are rejected before reading a body. Duplicate/future tokens,
+unknown names, invalid discovery, wrong version and unexpected opcodes abort
+the connection. The client validates reply operation, token, name and
+generation, uses discovered rather than hard-coded generations, and never
+retries. A matching stale rejection has a distinct pre-admission error;
+missing or malformed replies after a request was sent are not proof of
+non-execution. An admitted mutation can precede loss of its reply. EOF,
+error or timeout closes the owning session and joins/retires its workers;
+state is volatile and no queued work is replayed.
+
+This is **not** a persistent or multi-client server, cluster discovery,
+remote supervision, authentication or exactly-once delivery. Numeric
+generations restart with a fresh registry and are only valid within the
+connection's owner. The client is trusted only for loopback experimentation;
+no TLS, cross-host exposure, unsolicited messages or multiplexing. The
+server processes requests serially; the official client never pipelines.
+The new independent Blood tests exercise both socket roles and two compiled
+processes. No Python code was added.
 
 ## Four networking experiments
 
@@ -457,7 +532,7 @@ apps/echo/handler.blood    demo echo/ping and info application layer
 apps/echo/main.blood       listener, EPMD lifetime, four scoped session workers
 apps/peer/main.blood       bounded native TCP client and server batch
 apps/probe/main.blood      bounded sequential Erlang-distribution client
-apps/runtime-demo/main.blood  local supervision and bounded correlated calls
+apps/runtime-demo/main.blood  local workers and experimental native service adapter
 ```
 
 The shared Vasweft package includes checked framing, byte access, sequential
@@ -488,7 +563,7 @@ No Erlang types or dependency in `packages/vasweft`.
 - ETF is a structural scanner with raw payload preservation, not a complete typed term model or canonicalizing encoder. UTF-8 atoms are length-bounded but not fully semantically validated. Unsupported fun/compressed/record/cache terms are rejected on the echo path. Mandatory flags are advertised to attempt modern OTP negotiation despite this subset; full compatibility is not claimed.
 - The outbound client accepts a matching `SEND` reply for the current synthetic PID and expected application payload (exact binary for echo, fixed description tuple for describe). At most 32 sequential requests per connection; no pipelining, mailbox, arbitrary remote calls, or remote process creation. Wrong-PID and unrelated control traffic is ignored; a malformed or wrong-payload reply to the current PID aborts the batch. The deadline cannot be extended by ticks, unrelated messages, or a successful earlier exchange. PID correlation is not cryptographic authentication of an application response.
 - The demo handles named echo/ping and `vasweft_info`; unknown destination/control operations are ignored. Modern control PIDs for handled names must identify the authenticated node and creation; the echo-specific embedded reply PID must exactly match the sender. Handlers run synchronously on a session worker and are not separately deadline-bounded; long/blocking application code can occupy that slot. The service contract does not bound arbitrary handler allocations or confer an independent security sandbox. No actual Erlang processes, links, monitors, aliases, remote spawn, fragments, atom caches, or Erlang supervision are provided. Node-down detection in the live test is performed by stock OTP when the socket closes.
-- The local runtime demo is an in-process, bounded experiment with a scripted one-restart mode and a finite caller-driven named request mode. It does not recover from traps, OS process loss or arbitrary user-code failure, and does not promise remote delivery or persistence. Blood ownership checking is pre-alpha.
+- The runtime demo has an in-process scripted one-restart mode, a finite local request mode and a one-connection loopback remote request mode. It does not recover from traps, OS process loss or arbitrary user-code failure; remote sessions do not restart workers. It does not promise delivery after disconnect or persistence. Blood ownership checking is pre-alpha.
 - MD5 is used only because Erlang distribution requires it; it is not a modern security protocol. `std.Redacted` avoids accidental logging; no memory-zeroization promise.
 
 ## References
