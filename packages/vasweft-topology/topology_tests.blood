@@ -1,0 +1,90 @@
+namespace vasweft_topology
+
+priv fn peer(port: u16) -> vasweft_runtime.client.Peer { vasweft_runtime.client.Peer { name: "worker", address: std.sys.SocketAddr.localhost(port) } }
+priv fn observation(inc: u64, revision: u64, generation: u64) -> vasweft_runtime.discovery.Health {
+    let entries = Vec.new<vasweft.endpoint.Entry>()
+    if generation != 0 { entries.push(vasweft.endpoint.Entry { name: "work", generation }) }
+    .Observed(vasweft_runtime.discovery.Catalog { owner: vasweft_runtime.message.Identity { name: "worker", incarnation: vasweft_runtime.message.Incarnation { high: 1, low: inc } }, snapshot: vasweft.endpoint.Snapshot { revision, entries } })
+}
+
+@tag("topology_property")
+test "stamped topology rejects reordered observations and keeps uncertainty separate" (seed: u64, mut tape: std.Tape) {
+    let s = state(2)?
+    let (slot, _) = s.configure(peer(1001))?
+    let .Some(view) = s.at(slot) else { assert false; return }
+    let epoch = view.epoch
+    let .Some(initial) = s.issue(slot, epoch) else { assert false; return }
+    let events = s.apply(initial, observation(1, 1, 1))
+    assert events.len() == 2 && candidates(s.views(), "work").len() == 1
+    let revision = 1u64
+    let incarnation = 1u64
+    let reachable = true
+    for _ in 0..48 {
+        let .Some(old) = s.issue(slot, epoch) else { assert false; return }
+        let .Some(fresh) = s.issue(slot, epoch) else { assert false; return }
+        let action = tape.pick(5)
+        if action == 0 {
+            let events = s.apply(fresh, .Unreachable)
+            for event in events { assert event.kind != .EndpointRetired && event.kind != .EndpointInvalidated }
+            reachable = false
+        } else if action == 1 {
+            // Older revision from the same incarnation cannot change routes.
+            let events = s.apply(fresh, observation(incarnation, revision - 1, 0))
+            assert events.is_empty()
+        } else if action == 2 {
+            incarnation += 1
+            revision = 1
+            let events = s.apply(fresh, observation(incarnation, revision, revision))
+            let invalidated = false
+            let changed = false
+            for event in events {
+                if event.kind == .EndpointInvalidated { invalidated = true }
+                if event.kind == .IncarnationChanged { assert invalidated; changed = true }
+            }
+            assert invalidated && changed
+            reachable = true
+        } else {
+            revision += 1
+            let _ = s.apply(fresh, observation(incarnation, revision, revision))
+            reachable = true
+        }
+        let events = s.apply(old, observation(9000 + seed % 100, 1, 1))
+        assert events.is_empty()
+        let routes = candidates(s.views(), "work")
+        assert routes.len() == (if reachable { 1u64 } else { 0u64 })
+        if reachable { assert routes[0].endpoint.node.incarnation.low == incarnation && routes[0].endpoint.generation == revision }
+        let .Some(current) = s.at(slot) else { assert false; return }
+        let .Some(catalog) = current.catalog else { assert false; return }
+        assert catalog.snapshot.revision == revision && catalog.owner.incarnation.low == incarnation
+    }
+    let .Some(old) = s.issue(slot, epoch) else { assert false; return }
+    let (new_slot, _) = s.configure(peer(1002))?
+    assert slot == new_slot
+    assert s.apply(old, observation(1000, 1, 1)).is_empty()
+    assert candidates(s.views(), "work").is_empty()
+    let .Some(updated) = s.at(slot) else { assert false; return }
+    assert updated.epoch != epoch && updated.reachability == .Pending
+    let _ = s.remove("worker")
+    assert s.views().is_empty()
+}
+
+@tag("topology_property")
+test "bounded journal never hides a gap and returns a coherent resync baseline" {
+    let t = topology(2, 2)?
+    defer Topology.close(move t)
+    let (sub, baseline) = t.subscribe()
+    defer Subscription.close(move sub)
+    assert baseline.is_empty()
+    t.configure(peer(1001))?
+    t.configure(peer(1002))?
+    t.configure(peer(1003))?
+    let gap = sub.poll(t)
+    assert gap is .ObservationGap(_)
+    if gap is .ObservationGap(views) { assert views.len() == 1 && views[0].peer.address.port() == 1003 }
+    assert sub.poll(t) is .Idle
+    assert t.remove("worker")
+    let next = sub.poll(t)
+    assert next is .Events(_)
+    if next is .Events(events) { assert events.len() == 1 && events[0].kind == .PeerRemoved }
+    assert sub.poll(t) is .Idle
+}

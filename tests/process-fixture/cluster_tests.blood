@@ -98,3 +98,43 @@ test "configured nodes discover service catalogs and route without guessing acro
         assert node_result(["route", "caller", "echo", "alive", "alpha", aa])? == "ok alive\n"
     }
 }
+
+priv fn wait_event(mut child: std.sys.IoChild, mut out: std.bytes.Bytes, expected: str) fails { std.sys.IoError, std.Malformed, Error } {
+    let deadline = std.perf.now_ns() + 8000000000
+    loop {
+        if std.text.contains(std.text.replace(out.to_str()?, "\r\n", "\n"), expected) { return }
+        let now = std.perf.now_ns()
+        if now >= deadline || out.len() > 16384 { fail .BadReadiness }
+        if child.read_stdout_within(mut out, deadline - now)? == 0 { fail .BadReadiness }
+    }
+}
+
+@tag("cluster_socket")
+@timeout(ms: 45000)
+test "live catalog subscriber observes task-owned service retirement and replacement" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        let a = std.sys.spawn_io(node_command(["host-managed", "alpha", "127.0.0.1:0", "ledger,echo"]), std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move a)
+        let aout = std.bytes.Bytes.new()
+        let ap = ready(mut a, "ready:", mut aout)?
+        let aa = "127.0.0.1:$ap"
+        let ref = node_result(["ref", "caller", "alpha", aa.clone(), "ledger"])?
+        let fields = std.text.splitn(std.text.trim(ref), " ", 3)
+        assert fields.len() == 3
+        let generation = fields[2].clone()
+        let w = std.sys.spawn_io(node_command(["watch", "watcher", "alpha", aa.clone()]), std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move w)
+        let wout = std.bytes.Bytes.new()
+        wait_event(mut w, mut wout, "event registered alpha ledger $generation\n")?
+        assert node_result(["call", "caller", "alpha", aa.clone(), "ledger", "put old value"])? == "ok stored\n"
+        assert node_result(["call", "caller", "alpha", aa.clone(), "ledger", "replace"])? == "ok replacing\n"
+        wait_event(mut w, mut wout, "event retired alpha ledger $generation\n")?
+        // The initial two registrations consume generations one and two.
+        wait_event(mut w, mut wout, "event registered alpha ledger 3\n")?
+        assert node_result(["invoke-ref", "caller", "alpha", aa.clone(), "ledger", fields[0].clone(), fields[1].clone(), generation, "get old"])? == "stale \n"
+        assert node_result(["call", "caller", "alpha", aa.clone(), "ledger", "put fresh value", "ledger", "get fresh"])? == "ok stored\nok value\n"
+        assert node_result(["call", "caller", "alpha", aa.clone(), "ledger", "retire"])? == "ok retiring\n"
+        wait_event(mut w, mut wout, "event retired alpha ledger 3\n")?
+        assert node_result(["call", "caller", "alpha", aa, "echo", "sibling alive"])? == "ok sibling alive\n"
+    }
+}

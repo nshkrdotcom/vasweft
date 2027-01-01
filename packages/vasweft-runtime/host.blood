@@ -5,83 +5,187 @@ pub enum Error { Configuration, WrongPeer, Busy, Closed }
 
 @derive(Copy)
 pub struct Limits {
-    pub connections: u64 = 8,
+    pub connections: u64 = 16,
     pub executions: u64 = 32,
     pub per_connection: u64 = 8,
+    pub watchers: u64 = 8,
     pub idle_ms: i64 = 30000,
     pub work_ms: i64 = 10000
 }
 priv fn valid_limits(limits: Limits) -> bool {
     limits.connections > 0 && limits.connections <= 64 && limits.executions > 0 && limits.executions <= 1024 &&
-    limits.per_connection > 0 && limits.per_connection <= vasweft_runtime.message.MAX_IN_FLIGHT && limits.idle_ms > 0 && limits.work_ms > 0
+    limits.per_connection > 0 && limits.per_connection <= vasweft_runtime.message.MAX_IN_FLIGHT &&
+    limits.watchers > 0 && limits.watchers <= 64 && limits.idle_ms > 1 && limits.work_ms > 0
 }
 
-/// The owner supplies the lifetime. Registration and retirement are atomic
-/// with respect to admission; already admitted work may finish after retirement.
+priv linear struct Binding {
+    generation: u64,
+    queue: std.sync.Sink<vasweft_runtime.mailbox.Work>
+}
+priv linear struct Waiter { id: u64, wake: std.sync.Sink<u64> }
+priv linear struct RegistryState {
+    registry: vasweft.endpoint.Registry,
+    bindings: Vec<Binding>,
+    waiters: Vec<Waiter>
+}
+priv fn take_waiters(mut state: RegistryState) -> Vec<Waiter> {
+    let out = Vec.new<Waiter>()
+    while !state.waiters.is_empty_linear() {
+        let item: Option<Waiter> = try state.waiters.pop()
+        let .Some(w) = move item else { break }
+        out.push(move w)
+    }
+    move out
+}
+priv fn wake_waiters(move waiters: Vec<Waiter>) {
+    std.Vec.drain_with(move waiters, |move w| {
+        let Waiter { id: _, wake } = move w
+        let _ = wake.try_send(1)
+        std.sync.Sink.release(move wake)
+    })
+}
+/// Catalog and optional execution bindings are one atomic owner-local state.
+/// Watches have their own permits and one-shot revision notifications.
 pub struct Node {
     pub identity: vasweft_runtime.message.Identity,
-    priv names: std.sync.Mutex<vasweft.endpoint.Registry>,
+    priv names: std.sync.Shared<std.sync.Mutex<RegistryState>>,
     priv permits: std.sync.Semaphore,
+    priv watchers: std.sync.Semaphore,
     priv limits: Limits
 }
 pub fn node(name: str, capacity: u64, limits: Limits = Limits {}) -> Node needs { std.sys.Random } fails { Error, vasweft.endpoint.Error, std.os.Errno } {
     if !vasweft_runtime.message.valid_name(name) || !valid_limits(limits) || capacity > vasweft_runtime.message.MAX_SERVICES { fail .Configuration }
     let identity = vasweft_runtime.message.Identity { name: name.clone(), incarnation: vasweft_runtime.message.incarnation()? }
     let registry = vasweft.endpoint.registry(capacity)?
-    Node { identity, names: std.sync.Mutex.new(move registry), permits: std.sync.Semaphore.new(limits.executions), limits }
+    Node { identity, names: std.sync.Shared.new_mutex(RegistryState { registry, bindings: Vec.new<Binding>(), waiters: Vec.new<Waiter>() }), permits: std.sync.Semaphore.new(limits.executions), watchers: std.sync.Semaphore.new(limits.watchers), limits }
 }
-/// Owner-issued registration token. A remote reference is not a lease.
-@sealed pub struct EndpointLease {
+/// Linear owner-issued registration token. A remote reference is not a lease.
+/// Owners must consume the lease, normally with a scoped deferred retirement.
+@sealed pub linear struct EndpointLease {
     priv node: vasweft_runtime.message.Identity,
     priv name: str,
-    priv generation: u64
+    priv generation: u64,
+    priv owner: std.sync.Shared<std.sync.Mutex<RegistryState>>
 }
 pub fn EndpointLease.reference(lease: EndpointLease) -> vasweft_runtime.message.Endpoint {
     vasweft_runtime.message.Endpoint { node: lease.node.clone(), name: lease.name.clone(), generation: lease.generation }
 }
 pub fn Node.register(n: Node, name: str) -> EndpointLease fails { Error, vasweft.endpoint.Error } {
     if !vasweft_runtime.message.valid_name(name) { fail .Configuration }
-    let generation = n.names.with { mut names => names.claim(name)? }
-    EndpointLease { node: n.identity.clone(), name: name.clone(), generation }
+    let (generation, waiters) = n.names.with_mutex { mut state =>
+        let generation = state.registry.claim(name)?
+        (generation, take_waiters(mut state))
+    }
+    wake_waiters(move waiters)
+    EndpointLease { node: n.identity.clone(), name: name.clone(), generation, owner: n.names.share() }
+}
+/// Register an owned mailbox without a shadow application dispatch table.
+/// The registration and binding become visible at the same admission fence.
+pub fn Node.register_mailbox(n: Node, name: str, queue: std.sync.Channel<vasweft_runtime.mailbox.Work>) -> EndpointLease fails { Error, vasweft.endpoint.Error } {
+    if !vasweft_runtime.message.valid_name(name) || queue.is_closed() { fail .Configuration }
+    let (generation, waiters) = n.names.with_mutex { mut state =>
+        let generation = state.registry.claim(name)?
+        state.bindings.push(Binding { generation, queue: queue.sink() })
+        (generation, take_waiters(mut state))
+    }
+    wake_waiters(move waiters)
+    EndpointLease { node: n.identity.clone(), name: name.clone(), generation, owner: n.names.share() }
 }
 pub fn Node.resolve(n: Node, name: str) -> Option<vasweft_runtime.message.Endpoint> {
-    let .Some(generation) = n.names.with { mut names => names.resolve(name) } else { return .None }
-    let node = vasweft_runtime.message.Identity { name: n.identity.name.clone(), incarnation: n.identity.incarnation }
-    .Some(vasweft_runtime.message.Endpoint { node, name: name.clone(), generation })
+    let .Some(generation) = n.names.with_mutex { mut state => state.registry.resolve(name) } else { return .None }
+    .Some(vasweft_runtime.message.Endpoint { node: n.identity.clone(), name: name.clone(), generation })
 }
-pub fn Node.retire(n: Node, move lease: EndpointLease) -> bool {
-    if lease.node.name != n.identity.name || lease.node.incarnation != n.identity.incarnation { return false }
-    n.names.with { mut names => names.release(lease.name, lease.generation) }
+pub fn EndpointLease.retire(move lease: EndpointLease) -> bool {
+    let EndpointLease { node: _, name, generation, owner } = move lease
+    defer std.sync.Shared.release_mutex_with(move owner, |move state| { close_registry(move state) })
+    let (retired, waiters) = owner.with_mutex { mut state =>
+        if !state.registry.release(name, generation) { return (false, Vec.new<Waiter>()) }
+        if state.bindings.find_index(|b| { b.generation == generation }) is .Some(i) {
+            let removed: Option<Binding> = try state.bindings.swap_remove(i)
+            if (move removed) is .Some(b) {
+                let Binding { generation: _, queue } = move b
+                std.sync.Sink.release(move queue)
+            }
+        }
+        (true, take_waiters(mut state))
+    }
+    wake_waiters(move waiters)
+    retired
+}
+priv fn close_registry(move state: RegistryState) {
+    let RegistryState { registry: _, bindings, waiters } = move state
+    std.Vec.drain_with(move bindings, |move b| { let Binding { generation: _, queue } = move b; std.sync.Sink.release(move queue) })
+    wake_waiters(move waiters)
 }
 pub fn Node.close(move n: Node) {
-    let Node { identity: _, names, permits: _, limits: _ } = move n
-    let _ = std.sync.Mutex.into_inner(move names)
+    let Node { identity: _, names, permits: _, watchers: _, limits: _ } = move n
+    std.sync.Shared.release_mutex_with(move names, |move state| { close_registry(move state) })
 }
 
-/// One common admission fence and execution budget for every projection.
-/// Never hold a registry lock while running application code or doing I/O.
-priv fn dispatch(identity: vasweft_runtime.message.Identity, names: std.sync.Mutex<vasweft.endpoint.Registry>, permits: std.sync.Semaphore, limits: Limits, endpoint: vasweft_runtime.message.Endpoint, payload: [u8]) -> Outcome needs { Handler, std.tasks.Tasks } {
-    if endpoint.node.name != identity.name || endpoint.node.incarnation != identity.incarnation { return rejected(.Stale) }
+priv linear enum Target { Missing, Direct, Mailbox(std.sync.Sink<vasweft_runtime.mailbox.Work>) }
+priv fn dispatch(n: Node, endpoint: vasweft_runtime.message.Endpoint, payload: [u8]) -> Outcome needs { Handler, std.tasks.Tasks } {
+    if endpoint.node.name != n.identity.name || endpoint.node.incarnation != n.identity.incarnation { return rejected(.Stale) }
     if payload.len() > vasweft_runtime.message.MAX_PAYLOAD || !vasweft_runtime.message.valid_name(endpoint.name) { return rejected(.Invalid) }
-    if (names.with { mut registry => registry.resolve(endpoint.name) }) != .Some(endpoint.generation) { return rejected(.Stale) }
-    if !permits.try_acquire_one() { return rejected(.Busy) }
-    defer permits.release(1)
-    // Recheck at admission. Once admitted, retirement does not undo work.
-    if (names.with { mut registry => registry.resolve(endpoint.name) }) != .Some(endpoint.generation) { return rejected(.Stale) }
-    let result: Option<Outcome> = try { with_timeout(std.time.millis(limits.work_ms)) { Handler.handle(endpoint.name, endpoint.generation, payload) } }
-    let .Some(value) = result else { return uncertain(.Deadline) }
-    if value.payload().len() > vasweft_runtime.message.MAX_PAYLOAD { return uncertain(.Oversize) }
-    value
+    if !n.permits.try_acquire_one() { return rejected(.Busy) }
+    defer n.permits.release(1)
+    let target: Target = n.names.with_mutex { mut state =>
+        if state.registry.resolve(endpoint.name) != .Some(endpoint.generation) { return .Missing }
+        for i in 0..state.bindings.len_linear() {
+            let b = state.bindings[i]
+            if b.generation == endpoint.generation { return .Mailbox(b.queue.share()) }
+        }
+        .Direct
+    }
+    // A binding share belongs to the admitted invocation, even after retirement.
+    // No lock spans I/O, handler execution, or waiting for a mailbox result.
+    let result: Outcome = match move target {
+        .Missing => rejected(.Stale),
+        .Direct => {
+            let result: Option<Outcome> = try { with_timeout(std.time.millis(n.limits.work_ms)) { Handler.handle(endpoint.name, endpoint.generation, payload) } }
+            result ?? uncertain(.Deadline)
+        },
+        .Mailbox(queue) => {
+            defer std.sync.Sink.release(move queue)
+            vasweft_runtime.mailbox.submit(queue, endpoint.generation, payload, n.limits.work_ms.to_u64() * 1000000)
+        }
+    }
+    if result.payload().len() > vasweft_runtime.message.MAX_PAYLOAD { return uncertain(.Oversize) }
+    result
 }
 
-/// Coherent discovery snapshot from the same admission registry.
 pub fn Node.catalog(n: Node) -> vasweft.endpoint.Snapshot {
-    n.names.with { mut names => names.snapshot() }
+    n.names.with_mutex { mut state => state.registry.snapshot() }
+}
+pub enum CatalogChange { Changed(vasweft.endpoint.Snapshot), Unchanged(u64), Busy, Invalid }
+/// No polling: register a one-shot waiter atomically with the revision check.
+/// A mutation detaches waiters under the lock and signals them outside it.
+pub fn Node.watch(n: Node, since: u64, wait_ms: u32) -> CatalogChange {
+    if wait_ms == 0 || wait_ms > vasweft_runtime.message.MAX_WATCH_MS || wait_ms.to_i64() >= n.limits.idle_ms { return .Invalid }
+    if !n.watchers.try_acquire_one() { return .Busy }
+    defer n.watchers.release(1)
+    let wake = std.sync.Channel.new<u64>(1)
+    defer { wake.close(); std.sync.Channel.release(move wake) }
+    let id = std.sync.next_unique_id()
+    let snapshot = n.names.with_mutex { mut state =>
+        let snapshot = state.registry.snapshot()
+        if snapshot.revision == since { state.waiters.push(Waiter { id, wake: wake.sink() }) }
+        snapshot
+    }
+    if snapshot.revision < since { return .Invalid }
+    if snapshot.revision > since { return .Changed(snapshot) }
+    defer n.names.with_mutex { mut state =>
+        if state.waiters.find_index(|w| { w.id == id }) is .Some(i) {
+            let removed: Option<Waiter> = try state.waiters.swap_remove(i)
+            if (move removed) is .Some(w) { let Waiter { id: _, wake } = move w; std.sync.Sink.release(move wake) }
+        }
+    }
+    let _ = wake.recv_timeout(wait_ms.to_u64() * 1000000)
+    let current = n.catalog()
+    if current.revision == since { .Unchanged(since) } else { .Changed(current) }
 }
 
-/// Local and alternate-protocol callers execute through the very same host.
 pub fn Node.invoke(n: Node, endpoint: vasweft_runtime.message.Endpoint, payload: [u8]) -> Outcome needs { Handler, std.tasks.Tasks } {
-    dispatch(n.identity, n.names, n.permits, n.limits, endpoint, payload)
+    dispatch(n, endpoint, payload)
 }
 
 priv layer ContractEcho: Handler {
@@ -92,8 +196,6 @@ priv layer ContractEcho: Handler {
     }
 }
 
-/// Use the real host and endpoint codec under Blood's deterministic effects.
-/// This is a local contract check, not a claim of full concurrent DST coverage.
 @tag("runtime_contract")
 test "owner leases and alternate projections share exact admission fencing" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, std.tasks.Tasks.Deterministic, ContractEcho } {
@@ -102,20 +204,42 @@ test "owner leases and alternate projections share exact admission fencing" {
         defer Node.close(move n)
         let lease = n.register("work")?
         let ref = lease.reference()
-        let wire = vasweft_runtime.message.encode_endpoint(ref)?
-        let decoded = vasweft_runtime.message.decode_endpoint(wire.view_of())?
+        let wire = vasweft_runtime.message.encode_endpoint(ref) ?? std.bytes.Bytes.new()
+        assert wire.len() > 0
+        let maybe_decoded: Option<vasweft_runtime.message.Endpoint> = try vasweft_runtime.message.decode_endpoint(wire.view_of())
+        assert maybe_decoded.is_some()
+        let decoded = maybe_decoded ?? ref.clone()
         let result = n.invoke(decoded, [0u8, 255, 12])
         assert result.status() == .Completed && result.payload().view_of() == [0u8, 255, 12]
-        assert n.retire(move lease)
+        assert EndpointLease.retire(move lease)
         assert n.invoke(ref, [1u8]).status() == .Stale
         let replacement = n.register("work")?
         assert replacement.reference().generation != ref.generation
         assert n.invoke(ref, [2u8]).status() == .Stale
         assert n.invoke(replacement.reference(), [3u8]).status() == .Completed
-        let sibling = node("one", 2)?
-        defer Node.close(move sibling)
-        let other = sibling.register("work")?
-        assert !n.retire(move other)
-        assert n.invoke(replacement.reference(), [4u8]).status() == .Completed
+        assert EndpointLease.retire(move replacement)
+    }
+}
+
+@tag("runtime_contract")
+test "revision watches distinguish unchanged empty and changed catalogs" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
+        std.sim.Env.seed(73)
+        let n = node("watch", 2)?
+        defer Node.close(move n)
+        assert n.watch(0, 1) is .Unchanged(0)
+        assert n.watch(1, 1) is .Invalid
+        assert n.watch(0, 0) is .Invalid
+        let _registered = {
+            let lease = n.register("worker")?
+            defer EndpointLease.retire(move lease)
+            let changed = n.watch(0, 1)
+            assert changed is .Changed(_)
+            if changed is .Changed(s) { assert s.revision == 1 && s.entries.len() == 1 }
+        }
+        let empty = n.watch(1, 1)
+        assert empty is .Changed(_)
+        if empty is .Changed(s) { assert s.revision == 2 && s.entries.is_empty() }
+        assert n.watch(2, 1) is .Unchanged(2)
     }
 }

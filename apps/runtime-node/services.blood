@@ -36,15 +36,23 @@ priv fn ledger(mut entries: Map<str, str>, payload: [u8]) -> vasweft_runtime.Out
     }
 }
 
-pub fn ledger_worker(queue: std.sync.Channel<vasweft_runtime.mailbox.Work>, generation: u64) {
+pub fn ledger_worker(queue: std.sync.Channel<vasweft_runtime.mailbox.Work>, generation: u64, managed: bool) -> bool {
     defer queue.close()
     let entries = Map.new<str, str>()
     while !std.tasks.scope_cancelled() {
         let next: Option<vasweft_runtime.mailbox.Work> = try queue.recv()
-        let .Some(work) = move next else { return }
+        let .Some(work) = move next else { return false }
+        if managed && work.generation == generation {
+            let op = work.payload.to_str() ?? ""
+            if op == "replace" || op == "retire" {
+                work.complete(vasweft_runtime.completed(bytes(if op == "replace" { "replacing" } else { "retiring" })))
+                return op == "replace"
+            }
+        }
         let result = if work.generation == generation { ledger(mut entries, work.payload.view_of()) } else { vasweft_runtime.rejected(.Stale) }
         work.complete(move result)
     }
+    false
 }
 
 priv fn analyze(payload: [u8]) -> vasweft_runtime.Outcome {
@@ -65,17 +73,14 @@ priv fn remote(local: vasweft_runtime.message.Identity, peer: vasweft_runtime.cl
 
 /// The handler selects independent execution policies. The runtime has no
 /// dependency on these names, payloads, state or application topology.
-priv fn release_sink(move sink: std.sync.Sink<vasweft_runtime.mailbox.Work>) { std.sync.Sink.release(move sink) }
-pub layer Services(move queue: std.sync.Sink<vasweft_runtime.mailbox.Work>, move local: vasweft_runtime.message.Identity, move peers: Vec<vasweft_runtime.client.Peer>): vasweft_runtime.Handler needs { std.sys.Net, std.tasks.Tasks, std.sys.Stdio } {
-    defer release_sink(move queue)
-    fn handle(name: str, generation: u64, payload: [u8]) -> vasweft_runtime.Outcome {
+pub layer Services(move local: vasweft_runtime.message.Identity, move peers: Vec<vasweft_runtime.client.Peer>, topology: vasweft_topology.Topology): vasweft_runtime.Handler needs { std.sys.Net, std.tasks.Tasks, std.sys.Stdio } {
+    fn handle(name: str, _generation: u64, payload: [u8]) -> vasweft_runtime.Outcome {
         if name == "echo" {
             let out = std.bytes.Bytes.new()
             out.push_bytes(payload)
             return vasweft_runtime.completed(move out)
         }
         if name == "analyze" { return analyze(payload) }
-        if name == "ledger" { return vasweft_runtime.mailbox.submit(queue, generation, payload, 5000000000) }
         if name == "wait" {
             let text: Option<str> = try std.text.from_utf8_slice(payload)
             let .Some(input) = text else { return bad("invalid wait") }
@@ -92,7 +97,7 @@ pub layer Services(move queue: std.sync.Sink<vasweft_runtime.mailbox.Work>, move
         let .Some(input) = text else { return bad("invalid text") }
         let fields = std.text.splitn(input, " ", 2)
         if fields.len() != 2 { return bad("expected name and data") }
-        if name == "route" { return runtime_node.discovery.route(local, peers, fields[0], std.bytes.of_str(fields[1]).view_of()) }
+        if name == "route" { return runtime_node.discovery.route(local, topology, fields[0], std.bytes.of_str(fields[1]).view_of()) }
         if name == "relay" {
             if peers.len() < 1 || fields[0] == "relay" || fields[0] == "job" { return bad("relay unavailable") }
             return remote(local, peers[0], fields[0], std.bytes.of_str(fields[1]).view_of())
@@ -108,5 +113,28 @@ pub layer Services(move queue: std.sync.Sink<vasweft_runtime.mailbox.Work>, move
             return stats
         }
         bad("no handler")
+    }
+}
+
+/// The service owner, not the static ambient Handler, owns the actual mailbox
+/// and registration. Every generation has its own queue and state. The only
+/// replacement policy here is an explicit opt-in application command.
+pub fn ledger_owner(n: vasweft_runtime.Node, ready: std.sync.Channel<bool>, managed: bool) {
+    let first = true
+    while !std.tasks.scope_cancelled() {
+        let replace = {
+            let queue = std.sync.Channel.new<vasweft_runtime.mailbox.Work>(32)
+            defer vasweft_runtime.mailbox.close(move queue)
+            let registered: Option<vasweft_runtime.EndpointLease> = try n.register_mailbox("ledger", queue)
+            let .Some(lease) = move registered else {
+                if first { let _ = ready.try_send(false) }
+                return
+            }
+            defer vasweft_runtime.EndpointLease.retire(move lease)
+            let generation = lease.reference().generation
+            if first { let _ = ready.try_send(true); first = false }
+            ledger_worker(queue, generation, managed)
+        }
+        if !replace { return }
     }
 }

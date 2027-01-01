@@ -5,6 +5,7 @@ pub const MAX_NAME: u64 = 128
 pub const MAX_PAYLOAD: u64 = 65536
 pub const MAX_SERVICES: u64 = 256
 pub const MAX_IN_FLIGHT: u64 = 32
+pub const MAX_WATCH_MS: u32 = 10000
 pub const MAX_PACKET: u64 = MAX_PAYLOAD + MAX_NAME + 64
 
 @derive(Copy, std.Eq)
@@ -25,10 +26,12 @@ pub struct Response {
     pub payload: std.bytes.Bytes
 }
 
+@derive(Copy)
+pub enum RequestKind { Resolve, Call, Catalog, Watch { since_revision: u64, wait_ms: u32 } }
+
 pub struct Request {
     pub id: u64,
-    pub resolve: bool,
-    pub catalog: bool = false,
+    pub kind: RequestKind,
     pub name: str,
     pub incarnation: Incarnation,
     pub generation: u64,
@@ -91,33 +94,68 @@ pub fn decode_hello(packet: [u8]) -> Identity fails { vasweft.Error, std.Malform
     Identity { name, incarnation }
 }
 
-pub fn request(id: u64, resolve: bool, name: str, incarnation: Incarnation, generation: u64, payload: [u8]) -> std.bytes.Bytes fails { vasweft.Error } {
+pub fn request(id: u64, kind: RequestKind, name: str, incarnation: Incarnation, generation: u64, payload: [u8]) -> std.bytes.Bytes fails { vasweft.Error } {
     if id == 0 || payload.len() > MAX_PAYLOAD { fail .Invalid }
-    if resolve && (generation != 0 || payload.len() != 0) { fail .Invalid }
-    if !resolve && generation == 0 { fail .Invalid }
-    let bytes = header(if resolve { 3 } else { 4 })
+    let code = match kind {
+        .Resolve => { if generation != 0 || payload.len() != 0 { fail .Invalid }; 3u8 },
+        .Call => { if generation == 0 { fail .Invalid }; 4u8 },
+        .Catalog => { if generation != 0 || payload.len() != 0 || name != "catalog" { fail .Invalid }; 7u8 },
+        .Watch { since_revision: _, wait_ms } => {
+            if generation != 0 || payload.len() != 0 || name != "catalog" || wait_ms == 0 || wait_ms > MAX_WATCH_MS { fail .Invalid }
+            9u8
+        }
+    }
+    let bytes = header(code)
     bytes.push_u64_be(id)
     put_incarnation(mut bytes, incarnation)
     bytes.push_u64_be(generation)
     put_name(mut bytes, name)?
-    bytes.push_bytes(payload)
+    if kind is .Watch { since_revision, wait_ms } {
+        bytes.push_u64_be(since_revision)
+        bytes.push_u32_be(wait_ms)
+    } else { bytes.push_bytes(payload) }
     bytes
 }
 pub fn decode_request(packet: [u8]) -> Request fails { vasweft.Error, std.Malformed } {
-    if packet.len() < 4 || (packet[3] != 3 && packet[3] != 4 && packet[3] != 7) { fail vasweft.Error.Invalid }
-    let catalog = packet[3] == 7
-    let resolve = packet[3] == 3
+    if packet.len() < 4 { fail vasweft.Error.Invalid }
     let c = vasweft.Cursor {}
     check(mut c, packet, packet[3])?
     let id = c.u64be(packet)?
     let incarnation = read_incarnation(mut c, packet)?
     let generation = c.u64be(packet)?
     let name = read_name(mut c, packet)?
-    let payload = std.bytes.Bytes.new()
     let rest = packet[c.pos..packet.len()]
-    if id == 0 || rest.len() > MAX_PAYLOAD || (resolve && (generation != 0 || rest.len() != 0)) || (catalog && (generation != 0 || rest.len() != 0 || name != "catalog")) || (!resolve && !catalog && generation == 0) { fail vasweft.Error.Invalid }
-    payload.push_bytes(rest)
-    Request { id, resolve, catalog, name, incarnation, generation, payload }
+    if id == 0 || rest.len() > MAX_PAYLOAD { fail vasweft.Error.Invalid }
+    let kind: RequestKind = match packet[3] {
+        3 => { if generation != 0 || rest.len() != 0 { fail vasweft.Error.Invalid }; .Resolve },
+        4 => { if generation == 0 { fail vasweft.Error.Invalid }; .Call },
+        7 => { if generation != 0 || rest.len() != 0 || name != "catalog" { fail vasweft.Error.Invalid }; .Catalog },
+        9 => {
+            if generation != 0 || rest.len() != 12 || name != "catalog" { fail vasweft.Error.Invalid }
+            let since_revision = c.u64be(packet)?
+            let wait_ms = c.u32be(packet)?
+            if wait_ms == 0 || wait_ms > MAX_WATCH_MS { fail vasweft.Error.Invalid }
+            .Watch { since_revision, wait_ms }
+        },
+        _ => { fail vasweft.Error.Invalid }
+    }
+    let payload = std.bytes.Bytes.new()
+    if kind is .Call { payload.push_bytes(rest) }
+    Request { id, kind, name, incarnation, generation, payload }
+}
+
+/// Distinguish an unchanged revision from an empty catalog.
+pub fn unchanged(revision: u64) -> std.bytes.Bytes {
+    let bytes = header(10)
+    bytes.push_u64_be(revision)
+    bytes
+}
+pub fn decode_unchanged(packet: [u8]) -> u64 fails { vasweft.Error } {
+    let c = vasweft.Cursor {}
+    check(mut c, packet, 10)?
+    let revision = c.u64be(packet)?
+    if c.pos != packet.len() { fail .Invalid }
+    revision
 }
 
 pub fn response(id: u64, status: Status, generation: u64, payload: [u8]) -> std.bytes.Bytes fails { vasweft.Error } {
@@ -151,7 +189,7 @@ pub fn decode_response(packet: [u8]) -> Response fails { vasweft.Error } {
 
 test "native envelope owns arbitrary binary payload and exact incarnation" {
     let inc = Incarnation { high: 17, low: 42 }
-    let wire = request(91, false, "jobs/analyze", inc, 7, [0u8, 255, 128])?
+    let wire = request(91, .Call, "jobs/analyze", inc, 7, [0u8, 255, 128])?
     let decoded = decode_request(wire.view_of())?
     assert decoded.id == 91 && decoded.incarnation == inc && decoded.generation == 7 && decoded.name == "jobs/analyze"
     assert decoded.payload.view_of() == [0u8, 255, 128]
@@ -185,13 +223,7 @@ pub fn decode_endpoint(packet: [u8]) -> Endpoint fails { vasweft.Error, std.Malf
 }
 
 pub fn catalog_request(id: u64, incarnation: Incarnation) -> std.bytes.Bytes fails { vasweft.Error } {
-    if id == 0 { fail .Invalid }
-    let bytes = header(7)
-    bytes.push_u64_be(id)
-    put_incarnation(mut bytes, incarnation)
-    bytes.push_u64_be(0)
-    put_name(mut bytes, "catalog")?
-    bytes
+    request(id, .Catalog, "catalog", incarnation, 0, [])?
 }
 
 /// Catalog payload is independent of the application codec. The handshake
@@ -240,7 +272,7 @@ test "catalog control frames are bounded and round trip actual registry state" {
     let inc = Incarnation { high: 4, low: 5 }
     let frame = catalog_request(42, inc)?
     let req = decode_request(frame.view_of())?
-    assert req.catalog && !req.resolve && req.id == 42 && req.incarnation == inc
+    assert req.kind is .Catalog && req.id == 42 && req.incarnation == inc
     encoded.push_byte(0)
     let malformed: Option<vasweft.endpoint.Snapshot> = try decode_catalog(encoded.view_of())
     assert malformed.is_none()

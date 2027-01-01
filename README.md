@@ -206,11 +206,13 @@ are deliberately horizontal:
 - `mailbox`: an optional task-backed policy with bounded admission and a
   distinct reply sink per admitted work item. Direct handlers need no mailbox.
 
-An application creates a `Node`, retains its sealed registration leases, supplies a shareable
+An application creates a `Node`, owns its sealed linear registration leases, supplies a shareable
 `Handler` implementation through a Blood layer, and owns the listener and
 scope running `serve`. The handler receives the registered name, exact
-local generation and opaque payload. A stateful consumer can own a mailbox
-and use `mailbox.submit`; it must join the consumer before final draining.
+local generation and opaque payload. A stateful consumer registers its mailbox with `Node.register_mailbox`; the
+registry owns the admission binding for that exact generation. The worker owns
+its lease and queue, consumes the lease with `EndpointLease.retire`, and closes
+and drains the queue on exit. No separate application dispatch map is needed.
 Clients `connect` to an explicit named peer, run `Session.run` once in their
 owning scope, resolve a service and `submit` an operation for an exact
 endpoint. Each ticket is consumed by `wait` or `abandon`. `batch` is only
@@ -228,7 +230,7 @@ letters, digits, slash, dot, underscore or hyphen; payloads are at most 64
 KiB. There is no requirement for a particular application serialization.
 
 A node may serve incoming connections while making outgoing requests.
-Defaults are eight concurrent connection owners, eight execution workers
+Defaults are sixteen concurrent connection owners, eight execution workers
 per connection, 32 global execution permits, 32 queued requests and 32
 queued responses per connection, 30 s read-idle and 10 s work/write
 budgets. The client has at most 32 pending operations by default. Full
@@ -241,7 +243,8 @@ values; local pre-admission causes remain distinct from generic remote rejection
 The owner must close a failed session and join its pump before releasing its
 resources. A timed-out ticket can occupy a pending slot until a reply or
 session closure. No automatic replay, global fencing, authentication,
-exactly-once execution, durable state or distributed membership is provided.
+exactly-once execution or durable state is provided. Optional topology management
+is a separate package.
 
 ### Working composition
 
@@ -287,7 +290,7 @@ exact reference and never silently redirects to a restarted node. Catalog
 snapshots are point-in-time, not globally atomic; admission rechecks the
 actual registry. Discovery does not authenticate peers or prove partition-safe
 uniqueness, and an unreachable peer is not necessarily dead. Each network
-phase has a bounded budget; no background polling or retry is imposed.
+phase has a bounded budget; no background polling or retry is imposed by this one-shot API.
 
 ```sh
 ./build/runtime-node host-services alpha 127.0.0.1:19001 echo,analyze
@@ -304,15 +307,68 @@ composition `ledger` and `analyze` have one observed destination each,
 Applications can choose other explicit routing policies without changing
 transport, endpoint admission or execution semantics.
 
+### Continuous topology and service lifetimes
+
+`packages/vasweft-topology` is optional and depends on the runtime, not the
+other way around. Its pure `State` reducer accepts stamped observations;
+`Topology` owns synchronization, a bounded lifecycle journal and membership
+controls, while `Topology.run` owns the effectful per-peer observation loops
+in a caller-owned Blood task scope. Configure, retarget or remove a peer by
+logical name. Configuration epochs and probe ordinals reject obsolete results;
+within one incarnation, older catalog revisions cannot overwrite newer ones.
+No lock spans network operations or subscriber waits.
+
+The native protocol now supports a kind-9 catalog watch (name `catalog`,
+zero generation, u64 big-endian revision and u32 big-endian wait in ms).
+A kind-8 catalog means changed, a kind-10 payload with a u64 revision means
+unchanged, including for an empty catalog. Waits are capped at 10 seconds and
+must be shorter than the server's read-idle budget. Each connection has a
+separate watch worker and one-slot watch queue, with eight global watch permits
+by default. Watchers still use connection and response capacity. Registering
+or retiring a lease detaches and signals the local waiters without polling.
+
+A topology's exact routes are candidates for application policy; `unique`
+requires a complete observed directory. A loss of contact withdraws candidates
+but does not retire endpoints. A different observed incarnation invalidates
+old references without asserting the old process is dead. Same-incarnation
+catalog removal is reported as retirement. Watches observe snapshots, not
+an exhaustive remote event log. Retry backoff concerns observation only, never
+replay of a potentially executed operation.
+
+`Topology.subscribe()` returns a linear cursor and coherent initial snapshot.
+`Subscription.next`/`poll` read the bounded shared journal; a lagging subscriber
+receives `ObservationGap` with a fresh snapshot instead of a misleading event
+suffix. The cursor is explicitly closed. A consumer need not allocate a queue
+per event or block the producer. `Topology.close` follows termination of its
+owning driver and subscriber tasks. Membership remains explicit, not gossip,
+consensus, authenticated authority or a proof of failure.
+
+A real application can observe service replacement without restarting the node:
+
+```sh
+./build/runtime-node host-managed alpha 127.0.0.1:19001 ledger,echo
+./build/runtime-node watch watcher alpha 127.0.0.1:19001
+./build/runtime-node call caller alpha 127.0.0.1:19001 ledger replace
+./build/runtime-node call caller alpha 127.0.0.1:19001 ledger retire
+```
+
+The opt-in loopback-only `host-managed` mode implements application-owned
+replacement/retirement policy; it is not a general remote management protocol.
+`replacing`/`retiring` acknowledge the requested transition, not its completion.
+The lifecycle stream exposes the observed transition; replacement creates a
+fresh mailbox and volatile state. The ordinary hosted routing service now uses
+continuous topology rather than performing a whole-directory scan per call.
+
+
 ## Shared native and Erlang execution
 
 `packages/shunt-runtime` is an optional adapter over the same runtime host and
 Shunt. The Shunt package remains usable independently. The native wire and
 ETF projection share the `Node.invoke` admission boundary, exact endpoint
 references, handler and optional mailbox state; neither transport implements
-a second execution model. `Node.register` returns a sealed `EndpointLease`.
-Its reference is transferable, but retirement requires the local lease and
-matching node incarnation and generation. This is local ownership, not
+a second execution model. `Node.register` returns a sealed linear `EndpointLease`.
+Its reference is transferable, but retirement consumes the lease issued by the
+exact owner registry and removes its matching generation and mailbox binding. This is local ownership, not
 partition-safe distributed authority or authentication.
 
 The example node can expose its services to both transports at once:

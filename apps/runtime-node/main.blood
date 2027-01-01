@@ -1,31 +1,47 @@
 namespace runtime_node
 
-priv fn host(name: str, address: std.sys.SocketAddr, move peers: Vec<vasweft_runtime.client.Peer>, services: Vec<str>, config: Option<runtime_node.federation.Config>) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { vasweft_runtime.Error, vasweft.endpoint.Error, std.os.Errno, std.sys.IoError, shunt.Error, vasweft.Error, std.tasks.Timeout } {
+priv fn host(name: str, address: std.sys.SocketAddr, move peers: Vec<vasweft_runtime.client.Peer>, services: Vec<str>, config: Option<runtime_node.federation.Config>, managed: bool) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { vasweft_runtime.Error, vasweft_topology.Error, vasweft.endpoint.Error, std.os.Errno, std.sys.IoError, shunt.Error, vasweft.Error, std.tasks.Timeout } {
     let n = vasweft_runtime.node(name, 32)?
     defer vasweft_runtime.Node.close(move n)
-    let generation = 0u64
+    let topology = vasweft_topology.topology(vasweft_topology.MAX_PEERS)?
+    defer vasweft_topology.Topology.close(move topology)
+    for peer in peers { topology.configure(peer)? }
+    let has_peers = !peers.is_empty()
+    let leases = Vec.new<vasweft_runtime.EndpointLease>()
+    defer std.Vec.drain_with(move leases, |move lease| { let _ = vasweft_runtime.EndpointLease.retire(move lease) })
+    let has_ledger = false
     for service in services {
+        if service == "ledger" { has_ledger = true; continue }
         let lease = n.register(service)?
-        if service == "ledger" { generation = lease.reference().generation }
+        leases.push(move lease)
     }
-    let queue = vasweft_runtime.mailbox.open(32)?
-    defer vasweft_runtime.mailbox.close(move queue)
     let listener = std.sys.Net.listen(address, std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener)?
-    let local = vasweft_runtime.message.Identity { name: n.identity.name.clone(), incarnation: n.identity.incarnation }
-    let sink = queue.sink()
-    provide { runtime_node.services.Services(move sink, move local, move peers) } {
+    serve_host(n, topology, listener, port, move peers, has_peers, has_ledger, config, managed)?
+}
+
+priv fn serve_host(n: vasweft_runtime.Node, topology: vasweft_topology.Topology, listener: std.os.Fd, port: u16, move peers: Vec<vasweft_runtime.client.Peer>, has_peers: bool, has_ledger: bool, config: Option<runtime_node.federation.Config>, managed: bool) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { vasweft_runtime.Error, std.sys.IoError, shunt.Error, vasweft.Error, std.tasks.Timeout } {
+    let local = n.identity.clone()
+    let ready = std.sync.Channel.new<bool>(1)
+    defer { ready.close(); std.sync.Channel.release(move ready) }
+    provide { runtime_node.services.Services(move local, move peers, topology) } {
         scope {
-            let worker = fork { runtime_node.services.ledger_worker(queue, generation) }
+            let worker = fork { if has_ledger { runtime_node.services.ledger_owner(n, ready, managed) } }
             defer std.tasks.Task.cancel(move worker)
+            if has_ledger {
+                let result = ready.recv_timeout(5000000000)
+                if !result.is_ok() || !(result is .Ok(true)) { fail vasweft_runtime.Error.Configuration }
+            }
+            let observer = fork { if has_peers { topology.run(n.identity)? } }
+            defer std.tasks.Task.cancel(move observer)
+            if has_peers { let _ = topology.await_initial(5000) }
             if config is .Some(federated) {
                 runtime_node.federation.serve(listener, n, federated, port)?
             } else {
                 std.sys.Stdio.write_out("ready:$port\n")?
                 vasweft_runtime.serve(listener, n)
             }
-            queue.close()
         }
     }
 }
@@ -102,24 +118,29 @@ priv fn call_session(session: vasweft_runtime.client.Session, args: Vec<str>) ->
     0
 }
 
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.os.Errno, vasweft.Error, vasweft_runtime.Error, vasweft.endpoint.Error, std.tasks.Timeout, shunt.Error } {
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.os.Errno, vasweft.Error, vasweft_runtime.Error, vasweft_topology.Error, vasweft.endpoint.Error, std.tasks.Timeout, shunt.Error } {
     let args = std.os.args()
     if args.len() == 0 { return 2 }
     let mode = args[0]
+    if mode == "watch" {
+        if args.len() < 4 { return 2 }
+        provide { std.tasks.PoolTasks } { return runtime_node.topology.watch(args)? }
+    }
     if mode == "discover" || mode == "route" {
         if (mode == "discover" && args.len() < 4) || (mode == "route" && args.len() < 6) { return 2 }
         provide { std.tasks.PoolTasks } { return runtime_node.discovery.inspect(args)? }
     }
-    if mode == "host" || mode == "federate" || mode == "host-services" {
-        let first_peer = if mode == "host" { 3u64 } else if mode == "host-services" { 4u64 } else { 5u64 }
+    if mode == "host" || mode == "federate" || mode == "host-services" || mode == "host-managed" {
+        let first_peer = if mode == "host" { 3u64 } else if mode == "host-services" || mode == "host-managed" { 4u64 } else { 5u64 }
         if args.len() < first_peer { return 2 }
         let config: Option<runtime_node.federation.Config> = if mode == "federate" { runtime_node.federation.config(args[3], args[4]) } else { .None }
         if mode == "federate" && config.is_none() { return 2 }
         let .Some(peers) = runtime_node.discovery.peers(args, first_peer) else { return 2 }
-        let names: Option<Vec<str>> = if mode == "host-services" { runtime_node.discovery.service_list(args[3]) } else { .Some(["echo", "analyze", "ledger", "wait", "relay", "job", "route"]) }
+        let names: Option<Vec<str>> = if mode == "host-services" || mode == "host-managed" { runtime_node.discovery.service_list(args[3]) } else { .Some(["echo", "analyze", "ledger", "wait", "relay", "job", "route"]) }
         let .Some(services) = names else { return 2 }
         let address = std.sys.SocketAddr.parse(args[2])?
-        provide { std.tasks.PoolTasks } { host(args[1], address, move peers, services, config)? }
+        if mode == "host-managed" && address.ip().text() != "127.0.0.1" { return 2 }
+        provide { std.tasks.PoolTasks } { host(args[1], address, move peers, services, config, mode == "host-managed")? }
         return 0
     }
     if mode == "ref" && args.len() != 5 { return 2 }

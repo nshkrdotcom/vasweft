@@ -1368,8 +1368,18 @@ class RuntimeEnvelope(unittest.TestCase):
         self.assertEqual(set(entries.values()), set(range(1, 8)))
         sock.sendall(request(7, 6, b"catalog", 0, incarnation=obsolete))
         self.assertEqual(recv_frame(sock, 4), response(6, 3, 0))
+        # Revision watches use a separate control lane, not an RPC worker.
+        # A watch from an older revision returns the current full catalog.
+        sock.sendall(request(9, 7, b"catalog", 0, u64(revision - 1) + struct.pack(">I", 1000)))
+        self.assertEqual(recv_frame(sock, 4), response(7, 0, 0, catalog[21:]))
+        # The equal-revision wait must not delay a subsequent call.
+        sock.settimeout(5)
+        sock.sendall(request(9, 8, b"catalog", 0, u64(revision) + struct.pack(">I", 2000)) +
+                     request(4, 9, b"echo", generation, b"during-watch"))
+        self.assertEqual(recv_frame(sock, 4), response(9, 0, generation, b"during-watch"))
+        self.assertEqual(recv_frame(sock, 4), response(8, 0, 0, b"VW\x01\x0a" + u64(revision)))
         # A duplicate request id is a protocol violation, not re-execution.
-        sock.sendall(request(4, 6, b"echo", generation, b"duplicate"))
+        sock.sendall(request(4, 9, b"echo", generation, b"duplicate"))
         assert_socket_closed(self, sock)
 
 
