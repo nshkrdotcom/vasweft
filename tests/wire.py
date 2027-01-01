@@ -2065,8 +2065,9 @@ class ProjectionFixture(EchoFixture):
                "ERL_EPMD_PORT": str(self.epmd.getsockname()[1])}
         self.proc = subprocess.Popen([str(BIN / "federated-worker"), *host_args,
                                       "shunt_echo", "127.0.0.1"], env=env,
-                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
         self.addCleanup(stop, self.proc)
+        self.addCleanup(self.proc.stdin.close)
         self.registration, _ = self.epmd.accept()
         self.addCleanup(self.registration.close)
         self.registration.settimeout(3)
@@ -2176,10 +2177,175 @@ class FederatedRuntime(ProjectionFixture):
             self.assertEqual(recv_frame(native, 4), b"VW\x02\x05" + u64(6) + b"\x03" + u64(0))
             self.registration.shutdown(socket.SHUT_WR)
             assert_socket_closed(self, beam)
+            # The projection reports its failure only after its owned
+            # listener/registration have closed. A parked listener is not
+            # a retired projection, even if no acceptor remains.
+            import select
+            self.assertTrue(select.select([self.proc.stdout], [], [], 3)[0])
+            self.assertTrue(self.proc.stdout.readline().startswith(b"shunt projection stopped"))
+            with self.assertRaises(ConnectionRefusedError):
+                with connect(self.port):
+                    pass
+            assert_socket_closed(self, self.registration)
             native.sendall(request(4, 7, gen, b"get cross"))
             self.assertEqual(recv_frame(native, 4), native_reply(7, gen, b"native"))
             native.sendall(request(4, 8, sibling_gen, b"get cross", b"staging"))
             self.assertEqual(recv_frame(native, 4), native_reply(8, sibling_gen, b"sibling"))
+
+
+class ControlledFederation(ProjectionFixture):
+    def setUp(self):
+        self.start_projection(["--control", "50", "federated", "127.0.0.1:0"])
+
+    def command(self, text, *events):
+        import select
+        self.proc.stdin.write(text + b"\n")
+        for expected in events:
+            self.assertTrue(select.select([self.proc.stdout], [], [], 5)[0], expected)
+            self.assertEqual(self.proc.stdout.readline(), expected + b"\n")
+
+    def native(self, sock, kind, ident, inc, generation=0, data=b""):
+        sock.sendall(frame(b"VW\x02" + bytes([kind]) + u64(ident) + inc + u64(generation) + u64(5000) + u16(6) + b"ledger" + data, 4))
+        return recv_frame(sock, 4)
+
+    def projected(self, beam, verb, tag, *args):
+        beam.sendall(frame(reg("vasweft", tup(atom("vasweft"), atom(verb), pid(), binary(tag), *(binary(a) for a in args))), 4))
+        return recv_frame(beam, 4)
+
+    def outcome(self, tag, status, data=b""):
+        return response(tup(atom("vasweft"), binary(tag), atom(status), binary(data)))
+
+    def endpoints(self, native, beam):
+        native.sendall(frame(b"VW\x02\x01" + bytes(range(16)) + u16(6) + b"oracle", 4))
+        hello = recv_frame(native, 4)
+        self.assertEqual(hello[20:], u16(9) + b"federated")
+        inc = hello[4:20]
+        found = self.native(native, 3, 1, inc)
+        gen = int.from_bytes(found[13:21], "big")
+        self.assertGreater(gen, 0)
+        self.assertEqual(found, b"VW\x02\x05" + u64(1) + b"\x00" + u64(gen))
+        ref = b"VW\x01\x06" + inc + u16(9) + b"federated" + u16(6) + b"ledger" + u64(gen)
+        self.assertEqual(self.projected(beam, "resolve", b"r", b"ledger"), self.outcome(b"r", "resolved", ref))
+        return inc, gen, ref
+
+    def refused_listener(self, port):
+        with self.assertRaises(ConnectionRefusedError):
+            with connect(port):
+                pass
+
+    def test_stop_native_preserves_shunt_state_and_then_quiesces(self):
+        with self.handshake() as beam, connect(self.native_port) as native:
+            inc, gen, ref = self.endpoints(native, beam)
+            self.assertEqual(self.native(native, 4, 2, inc, gen, b"put owner retained"), b"VW\x02\x05" + u64(2) + b"\x00" + u64(gen) + b"stored")
+            self.command(b"stop-native", b"native-stopped")
+            assert_socket_closed(self, native)
+            self.refused_listener(self.native_port)
+            self.assertEqual(self.projected(beam, "call", b"a", ref, b"get owner"), self.outcome(b"a", "ok", b"retained"))
+            self.command(b"quiesce", b"quiescing", b"drained")
+            self.assertEqual(self.projected(beam, "resolve", b"b", b"ledger"), self.outcome(b"b", "rejected"))
+            self.assertEqual(self.projected(beam, "call", b"c", ref, b"delete owner"), self.outcome(b"c", "rejected"))
+            self.command(b"stop", b"shunt-stopped", b"native-stopped", b"stopped")
+            assert_socket_closed(self, beam)
+            assert_socket_closed(self, self.registration)
+            self.refused_listener(self.port)
+            self.assertEqual(self.proc.wait(timeout=5), 0)
+
+    def test_stop_shunt_preserves_native_state_and_then_quiesces(self):
+        with self.handshake() as beam, connect(self.native_port) as native:
+            inc, gen, ref = self.endpoints(native, beam)
+            self.assertEqual(self.projected(beam, "call", b"a", ref, b"put owner retained"), self.outcome(b"a", "ok", b"stored"))
+            self.command(b"stop-shunt", b"shunt-stopped")
+            assert_socket_closed(self, beam)
+            assert_socket_closed(self, self.registration)
+            self.refused_listener(self.port)
+            self.assertEqual(self.native(native, 4, 2, inc, gen, b"get owner"), b"VW\x02\x05" + u64(2) + b"\x00" + u64(gen) + b"retained")
+            self.command(b"quiesce", b"quiescing", b"drained")
+            self.assertEqual(self.native(native, 3, 3, inc), b"VW\x02\x05" + u64(3) + b"\x02" + u64(0))
+            self.assertEqual(self.native(native, 4, 4, inc, gen, b"delete owner"), b"VW\x02\x05" + u64(4) + b"\x02" + u64(0))
+            self.command(b"stop", b"shunt-stopped", b"native-stopped", b"stopped")
+            assert_socket_closed(self, native)
+            self.refused_listener(self.native_port)
+            self.assertEqual(self.proc.wait(timeout=5), 0)
+
+    def test_shared_quiescence_rejects_both_projections_without_retiring_streams(self):
+        with self.handshake() as beam, connect(self.native_port) as native:
+            inc, gen, ref = self.endpoints(native, beam)
+            self.command(b"quiesce", b"quiescing", b"drained")
+            self.assertEqual(self.native(native, 3, 2, inc), b"VW\x02\x05" + u64(2) + b"\x02" + u64(0))
+            self.assertEqual(self.native(native, 4, 3, inc, gen, b"put denied native"), b"VW\x02\x05" + u64(3) + b"\x02" + u64(0))
+            self.assertEqual(self.projected(beam, "resolve", b"a", b"ledger"), self.outcome(b"a", "rejected"))
+            self.assertEqual(self.projected(beam, "call", b"b", ref, b"put denied beam"), self.outcome(b"b", "rejected"))
+            self.command(b"stop", b"shunt-stopped", b"native-stopped", b"stopped")
+            assert_socket_closed(self, beam)
+            assert_socket_closed(self, native)
+            assert_socket_closed(self, self.registration)
+            self.refused_listener(self.port)
+            self.refused_listener(self.native_port)
+            self.assertEqual(self.proc.wait(timeout=5), 0)
+
+
+class FederationStartup(unittest.TestCase):
+    def test_no_cookie_or_epmd_required_and_joined_eof_stop(self):
+        import select
+        env = {**os.environ, "ERL_EPMD_PORT": "invalid"}
+        env.pop("SHUNT_COOKIE", None)
+        proc = subprocess.Popen([str(BIN / "federated-worker"), "--control", "50", "federated", "127.0.0.1:0"],
+                                env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+        self.addCleanup(stop, proc)
+        self.addCleanup(proc.stdin.close)
+        self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
+        ready = proc.stdout.readline()
+        self.assertTrue(ready.startswith(b"ready:"), ready)
+        port = int(ready.split(b":", 1)[1])
+        self.assertEqual(proc.stdout.readline(), b"shunt-disabled\n")
+        with connect(port) as native:
+            native.sendall(frame(b"VW\x02\x01" + bytes(range(16)) + u16(6) + b"oracle", 4))
+            inc = recv_frame(native, 4)[4:20]
+            native.sendall(frame(b"VW\x02\x03" + u64(1) + inc + u64(0) + u64(5000) + u16(6) + b"ledger", 4))
+            found = recv_frame(native, 4)
+            gen = int.from_bytes(found[13:21], "big")
+            self.assertGreater(gen, 0)
+            self.assertEqual(found, b"VW\x02\x05" + u64(1) + b"\x00" + u64(gen))
+            proc.stdin.close()
+            for expected in (b"shunt-stopped\n", b"native-stopped\n", b"stopped\n"):
+                self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
+                self.assertEqual(proc.stdout.readline(), expected)
+            assert_socket_closed(self, native)
+            self.assertEqual(proc.wait(timeout=5), 0)
+            with self.assertRaises(ConnectionRefusedError):
+                with connect(port):
+                    pass
+
+
+    def test_failed_selected_shunt_setup_never_activates_native(self):
+        import select
+        port = free_port()
+        with socket.socket() as epmd:
+            epmd.bind(("127.0.0.1", 0))
+            epmd.listen()
+            epmd.settimeout(5)
+            env = {**os.environ, "SHUNT_COOKIE": secrets.token_hex(16),
+                   "ERL_EPMD_PORT": str(epmd.getsockname()[1])}
+            proc = subprocess.Popen([str(BIN / "federated-worker"), "federated", f"127.0.0.1:{port}", "shunt_echo", "127.0.0.1"],
+                                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.addCleanup(stop, proc)
+            registration, _ = epmd.accept()
+            with registration, connect(port) as native:
+                registration.settimeout(3)
+                self.assertEqual(recv_frame(registration, 2)[0], 120)
+                native.sendall(frame(b"VW\x02\x01" + bytes(range(16)) + u16(6) + b"oracle", 4))
+                # Neither selected listener is activated until setup of both
+                # is successful; this connected native peer has sent hello.
+                self.assertFalse(select.select([native, proc.stdout], [], [], 0.15)[0])
+                registration.sendall(b"v\x01")
+                out, err = proc.communicate(timeout=5)
+                self.assertEqual(proc.returncode, 1, (out, err))
+                self.assertNotIn(b"ready:", out)
+                assert_socket_closed(self, native)
+                assert_socket_closed(self, registration)
+            with self.assertRaises(ConnectionRefusedError):
+                with connect(port):
+                    pass
 
 
 if __name__ == "__main__":

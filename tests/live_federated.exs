@@ -31,4 +31,21 @@ true = sibling != ref
 {"ok stored\n", 0} = System.cmd(bin, ["call", "otp-sibling-writer", "federated", address, "staging", "put otp staged"])
 {:ok, "staged"} = call.(:call, [sibling, "get otp"])
 {:ok, "native"} = call.(:call, [ref, "get otp"])
+# Retain a native exact reference so a later native connection must actually
+# complete a rejected invocation, not just fail to connect or resolve.
+{encoded, 0} = System.cmd(bin, ["ref", "otp-lifecycle", "federated", address, "ledger"])
+[high, low, generation] = String.split(encoded)
+:erlang.monitor_node(target, true)
 IO.puts("OTP shared native ledger, exact reference and typed outcomes OK; independent pooled sibling OK")
+"quiesced\n" = IO.gets("")
+{:rejected, ""} = call.(:resolve, ["ledger"])
+{:rejected, ""} = call.(:call, [ref, "delete otp"])
+{"rejected \n", 0} = System.cmd(bin, ["invoke-ref", "otp-lifecycle", "federated", address, "ledger", high, low, generation, "delete otp"])
+IO.puts("OTP federation waiting for Shunt down")
+receive do
+  {:nodedown, ^target} -> :ok
+after
+  5000 -> raise "federated Shunt down timeout"
+end
+{"rejected \n", 0} = System.cmd(bin, ["invoke-ref", "otp-lifecycle", "federated", address, "ledger", high, low, generation, "delete otp"])
+IO.puts("OTP federation nodedown; native admission still closed")

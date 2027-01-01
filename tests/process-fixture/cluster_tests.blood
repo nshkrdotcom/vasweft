@@ -181,3 +181,26 @@ test "local control quiesces a real host and joins forced teardown" {
         assert finish(mut client, mut pending, 0, 6000000000, "admitted caller")? == "unknown \n"
     }
 }
+
+@tag("cluster_socket")
+@timeout(ms: 30000)
+test "native only federation needs no Shunt configuration and joins owner stop" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        let host = std.sys.spawn_io(command("federated-worker", ["--control", "50", "federated", "127.0.0.1:0"], ["ERL_EPMD_PORT=invalid", "SHUNT_COOKIE="]), std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move host)
+        let out = std.bytes.Bytes.new()
+        let port = ready(mut host, "ready:", mut out)?
+        wait_event(mut host, mut out, "shunt-disabled\n")?
+        let address = "127.0.0.1:$port"
+        assert node_result(["call", "caller", "federated", address.clone(), "ledger", "put retained value"])? == "ok stored\n"
+        let reference = node_result(["ref", "caller", "federated", address.clone(), "ledger"])?
+        let fields = std.text.splitn(std.text.trim(reference), " ", 3)
+        assert fields.len() == 3
+        host.write_all(std.bytes.of_str("quiesce\n").view_of())?
+        wait_event(mut host, mut out, "quiescing\ndrained\n")?
+        assert node_result(["invoke-ref", "caller", "federated", address, "ledger", fields[0].clone(), fields[1].clone(), fields[2].clone(), "delete retained"])? == "rejected \n"
+        host.write_all(std.bytes.of_str("stop\n").view_of())?
+        let result = finish(mut host, mut out, 0, 6000000000, "controlled native federation")?
+        assert std.text.contains(result, "shunt-stopped\nnative-stopped\nstopped\n")
+    }
+}

@@ -160,12 +160,44 @@ handler or knowing any other host binding variant. Federation chooses a single
 Pulse pool with two workers and two independent states (`ledger` and `staging`),
 registered before either listener announces readiness. Native TCP and Shunt
 resolve the same exact references and reach the same corresponding state.
-EPMD loss retires only the Shunt projection. This application needs neither
-terminal notification channels, automatic replacement nor catalog observation.
+Each selected listener owns its own socket and Shunt owns its own EPMD
+registration. A shared one-shot start flag enables request processing only
+after both selected listener setups succeed; a failed selected setup closes
+all acquired descriptors without announcing readiness. EPMD loss joins Shunt
+sessions and closes its listener and registration, leaving native RPC and the
+pool alive. Omitting the final `ALIVE HOST` arguments selects native-only
+operation without reading Shunt configuration or contacting EPMD. This is
+runtime selection within the example; it does not remove Shunt from this
+binary's manifest. The independent typed bindings and local worker examples
+remain free of that dependency. This federation needs neither terminal
+notification channels, automatic replacement nor catalog observation.
 The cluster instead chooses a dedicated, supervised worker alongside its
 own heterogeneous direct bindings. `tests/live_federated.exs` and
 `FederatedRuntime` in the independent wire suite verify cross-protocol state
 sharing, sibling isolation and exact fencing.
+
+For an owner-controlled foreground host, select a bounded drain observation
+in milliseconds and keep its stdin open:
+
+```sh
+SHUNT_COOKIE=development-only ./build/federated-worker --control 50 federated 127.0.0.1:19002 worker 127.0.0.1
+# Or select only native TCP:
+./build/federated-worker --control 50 federated 127.0.0.1:19002
+```
+
+The local owner can issue `quiesce` (prints `quiescing`, then `drained` or
+`drain-pending`), `stop-shunt`, `stop-native`, and `stop`. Quiescence cuts
+admission for both projections but leaves their sessions available for
+explicit rejection and existing replies. Stopping just one projection
+cancels and joins its listener/session scope, closes its descriptors, and
+acknowledges `shunt-stopped` or `native-stopped` only after that cleanup;
+the sibling can keep using the same pooled states and exact references.
+Stopping an already absent projection is idempotent. No automatic restart.
+`stop` or EOF closes admission, requests both projection stops and exits after
+joining the remaining application scopes; final `stopped` follows pool
+teardown. This operator-driven local pipe is not a remote admin endpoint;
+its trusted owner selects when to stop. It does not guarantee preemption of
+arbitrary application cleanup or remote delivery of admitted replies.
 
 ### Owner-selected quiescence
 

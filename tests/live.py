@@ -32,8 +32,8 @@ def wait_for_epmd(port, process):
     raise TimeoutError("private EPMD did not start")
 
 
-def start(args, env, label, processes):
-    proc = subprocess.Popen(args, cwd=ROOT, env=env, stdout=subprocess.PIPE,
+def start(args, env, label, processes, control=False):
+    proc = subprocess.Popen(args, cwd=ROOT, env=env, stdin=subprocess.PIPE if control else None, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, bufsize=1)
     processes.append(proc)
     lines = queue.Queue()
@@ -225,21 +225,36 @@ def main():
         print("PASS: native Shunt client/acceptor, three description and three echo exchanges")
         # Both projections select the same two independent pooled states in one Blood node.
         federated_alive = "vasweft_fed_" + secrets.token_hex(4)
-        fed, fed_lines = start([str(BIN / "federated-worker"), "federated", "127.0.0.1:0",
-                                federated_alive, host], env, "blood-federation", procs)
+        fed, fed_lines = start([str(BIN / "federated-worker"), "--control", "50", "federated", "127.0.0.1:0",
+                                federated_alive, host], env, "blood-federation", procs, control=True)
         ready = expect(fed_lines, "ready:", 8)
         expect(fed_lines, "shunt:", 5)
         fed_env = {**env, "SHUNT_TARGET": f"{federated_alive}@{host}",
                    "VASWEFT_RUNTIME_BIN": str(BIN / "native-call"),
                    "VASWEFT_NATIVE_ADDRESS": "127.0.0.1:" + ready.split(":", 1)[1]}
         peer, peer_lines = start(["elixir", "--name", f"federated_probe_{secrets.token_hex(3)}@{host}",
-                                  "--cookie", cookie, str(ROOT / "tests/live_federated.exs")], fed_env, "otp-federation", procs)
+                                  "--cookie", cookie, str(ROOT / "tests/live_federated.exs")], fed_env, "otp-federation", procs, control=True)
         expect(peer_lines, "independent pooled sibling OK", 25)
+        fed.stdin.write("quiesce\n")
+        fed.stdin.flush()
+        expect(fed_lines, "quiescing", 5)
+        expect(fed_lines, "drained", 5)
+        peer.stdin.write("quiesced\n")
+        peer.stdin.flush()
+        expect(peer_lines, "OTP federation waiting for Shunt down", 10)
+        fed.stdin.write("stop-shunt\n")
+        fed.stdin.flush()
+        expect(fed_lines, "shunt-stopped", 5)
+        expect(peer_lines, "OTP federation nodedown; native admission still closed", 10)
         if peer.wait(timeout=5) != 0:
             raise RuntimeError("federated OTP consumer failed")
-        fed.terminate()
-        fed.wait(timeout=5)
-        print("PASS: stock OTP and native callers share two independent pooled states")
+        fed.stdin.write("stop\n")
+        fed.stdin.flush()
+        expect(fed_lines, "native-stopped", 5)
+        expect(fed_lines, "stopped", 5)
+        if fed.wait(timeout=5) != 0:
+            raise RuntimeError("federated host did not join")
+        print("PASS: stock OTP and native callers share two independent pooled states; quiescence and independent Shunt teardown")
         # Finally verify the new lifetime policy against the actual daemon.
         # The earlier OTP clients already finished. The held independent
         # distribution peer below cannot mask registration-loss cancellation.
@@ -262,6 +277,8 @@ def main():
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait(timeout=3)
+            if proc.stdin:
+                proc.stdin.close()
 
 
 if __name__ == "__main__":

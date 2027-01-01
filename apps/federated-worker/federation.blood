@@ -1,7 +1,7 @@
 namespace federated_worker.federation
 
 /// Application composition: one native host, one optional Shunt projection.
-/// Both are independently owned listeners, not a forwarding proxy.
+/// Both independently own their listeners and registrations, not a proxy.
 pub struct Config {
     pub alive: str,
     pub host: str,
@@ -15,25 +15,122 @@ pub fn config(alive: str, host: str) -> Option<Config> needs { std.sys.Env } {
     if secret.len() == 0 || secret.len() > 255 || p == 0 || p > 65535 || alive.len() == 0 || host != "127.0.0.1" { return .None }
     .Some(Config { alive: alive.clone(), host: host.clone(), cookie: std.Redacted.new(move secret), epmd_port: p.to_u16() })
 }
-priv fn projection(listener: shunt.host.Listener, cookie: std.Redacted<str>, work_ms: i64) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, vasweft_service.Remote } {
-    provide { shunt_runtime.Projection(work_ms), shunt.host.Quiet } {
-        let result: Option<()> = try listener.run(cookie)
-        if result.is_none() && !std.tasks.scope_cancelled() {
-            let _ = std.sys.Stdio.write_out("shunt projection stopped; native host remains available\n") ?? ()
-        }
+
+priv fn native_listener(address: std.sys.SocketAddr, ready: std.sync.Channel<u16>, start: std.sync.WaitFlag, stop: std.sync.WaitFlag, controlled: bool) -> bool needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote } fails { std.sys.IoError, vasweft_rpc.Error } {
+    let listener = std.sys.Net.listen(address, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    if !ready.try_send(std.sys.Net.local_port(listener)?).is_ok() { return false }
+    if !start.wait_cancel(.None) { return false }
+    provide { vasweft_service.Catalog.Disabled } {
+        if controlled {
+            race {
+                { let result: Option<()> = try vasweft_rpc.serve(listener, .TrustedNetwork, vasweft_rpc.Limits {}); result.is_some() },
+                stop.wait_cancel(.None)
+            }
+        } else { vasweft_rpc.serve(listener, .TrustedNetwork, vasweft_rpc.Limits {})?; true }
+    }
+}
+priv fn native_lane(address: std.sys.SocketAddr, ready: std.sync.Channel<u16>, start: std.sync.WaitFlag, stop: std.sync.WaitFlag, controlled: bool) -> bool needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote } {
+    defer ready.close()
+    let result: Option<bool> = try native_listener(address, ready, start, stop, controlled)
+    result is .Some(true)
+}
+
+priv fn shunt_listener(config: Config, ready: std.sync.Channel<str>, start: std.sync.WaitFlag, stop: std.sync.WaitFlag, controlled: bool) -> bool needs { std.sys.Net, std.sys.Random, std.tasks.Tasks, vasweft_service.Remote } fails { std.sys.IoError, shunt.Error, vasweft.Error, std.tasks.Timeout } {
+    let dist = shunt.host.open(config.alive, config.host, config.epmd_port)?
+    defer shunt.host.Listener.close(move dist)
+    if !ready.try_send(dist.identity.name.clone()).is_ok() { return false }
+    if !start.wait_cancel(.None) { return false }
+    provide { shunt_runtime.Projection(10000), shunt.host.Quiet } {
+        if controlled {
+            race {
+                { let result: Option<()> = try dist.run(config.cookie); result.is_some() },
+                stop.wait_cancel(.None)
+            }
+        } else { dist.run(config.cookie)?; true }
+    }
+}
+priv fn shunt_lane(config: Option<Config>, ready: std.sync.Channel<str>, start: std.sync.WaitFlag, stop: std.sync.WaitFlag, controlled: bool) -> bool needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, vasweft_service.Remote } {
+    defer ready.close()
+    let .Some(selected) = config else { let _ = ready.try_send(""); return true }
+    let result: Option<bool> = try shunt_listener(selected, ready, start, stop, controlled)
+    if !(result is .Some(true)) && !std.tasks.scope_cancelled() {
+        let _ = std.sys.Stdio.write_out("shunt projection stopped\n") ?? ()
+    }
+    result is .Some(true)
+}
+
+/// Owner-local commands. Joining a stopped projection does not retire bindings
+/// or the sibling projection. Service drain is independent of both joins.
+priv fn control(n: vasweft_service.Node<worker_projection.WorkerBinding>, wait_ms: u32, native_stop: std.sync.WaitFlag, shunt_stop: std.sync.WaitFlag, native_done: std.sync.WaitFlag, shunt_done: std.sync.WaitFlag) needs { std.sys.Stdio } fails { std.sys.IoError, vasweft_service.Error } {
+    let input = std.io.StdinLineReader.new(std.io.Options.bounded(32))
+    loop {
+        let next: Option<Option<str>> = try input.next_line()
+        let .Some(line) = next else { fail vasweft_service.Error.Configuration }
+        let command = line ?? "stop"
+        if command == "quiesce" {
+            let _ = n.quiesce()
+            std.sys.Stdio.write_out("quiescing\n")?
+            let drained = n.await_drained(wait_ms)
+            std.sys.Stdio.write_out(if drained is .Ok(true) { "drained\n" } else { "drain-pending\n" })?
+        } else if command == "stop-shunt" || command == "stop-native" || command == "stop" {
+            if command == "stop" { let _ = n.quiesce() }
+            if command != "stop-native" { shunt_stop.notify_all() }
+            if command != "stop-shunt" { native_stop.notify_all() }
+            // Completion is signalled only after the listener's nested scope
+            // joined and its owned descriptors were released. Re-observing
+            // a set flag is nonblocking and cannot restart a projection.
+            if command != "stop-native" {
+                if !shunt_done.wait_cancel(.None) { return }
+                std.sys.Stdio.write_out("shunt-stopped\n")?
+            }
+            if command != "stop-shunt" {
+                if !native_done.wait_cancel(.None) { return }
+                std.sys.Stdio.write_out("native-stopped\n")?
+            }
+            if command == "stop" { return }
+        } else { fail vasweft_service.Error.Configuration }
     }
 }
 
-/// Loopback-only Shunt registration. Loss of EPMD retires the Shunt projection;
-/// it does not stop the native listener or destroy the shared execution host.
-pub fn serve(listener: std.os.Fd, config: Config, port: u16, native_limits: vasweft_rpc.Limits, shunt_work_ms: i64) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, vasweft_service.Remote } fails { std.sys.IoError, shunt.Error, vasweft.Error, std.tasks.Timeout, vasweft_rpc.Error } {
-    if !vasweft_service.valid_budget_ms(shunt_work_ms) { fail vasweft_rpc.Error.Configuration }
-    let dist = shunt.host.open(config.alive, config.host, config.epmd_port)?
-    defer shunt.host.Listener.close(move dist)
-    std.sys.Stdio.write_out("ready:$port\nshunt:${dist.identity.name}\n")?
+/// Each projection opens and closes its own descriptors. Registration loss
+/// closes Shunt's listener even while the shared owner and native lane live.
+/// Only the explicitly controlled mode allocates long-lived stop waiters.
+pub fn serve(address: std.sys.SocketAddr, config: Option<Config>, n: vasweft_service.Node<worker_projection.WorkerBinding>, drain_ms: Option<u32>) -> bool needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, vasweft_service.Remote } fails { std.sys.IoError, vasweft_service.Error } {
+    let native_ready = std.sync.Channel.new<u16>(1)
+    defer { native_ready.close(); std.sync.Channel.release(move native_ready) }
+    let shunt_ready = std.sync.Channel.new<str>(1)
+    defer { shunt_ready.close(); std.sync.Channel.release(move shunt_ready) }
+    let start = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move start)
+    let native_stop = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move native_stop)
+    let shunt_stop = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move shunt_stop)
+    let native_done = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move native_done)
+    let shunt_done = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move shunt_done)
     scope {
-        let pump = fork { projection(dist, config.cookie, shunt_work_ms) }
-        defer std.tasks.Task.cancel(move pump)
-        provide { vasweft_service.Catalog.Disabled } { vasweft_rpc.serve(listener, .TrustedNetwork, native_limits)? }
+        let controlled = drain_ms.is_some()
+        let native = fork { defer native_done.notify_all(); native_lane(address, native_ready, start, native_stop, controlled) }
+        // Consume both handles on every startup failure, or transfer to the
+        // local command loop only after both selected listeners are ready.
+        let port: Option<u16> = try native_ready.recv()
+        let .Some(p) = port else { std.tasks.Task.cancel(move native); return false }
+        let beam = fork { defer shunt_done.notify_all(); shunt_lane(config, shunt_ready, start, shunt_stop, controlled) }
+        let name: Option<str> = try shunt_ready.recv()
+        let .Some(peer) = name else { std.tasks.Task.cancel(move beam); std.tasks.Task.cancel(move native); return false }
+        let projection_line = if peer.len() == 0 { "shunt-disabled" } else { "shunt:$peer" }
+        let announced: Option<()> = try std.sys.Stdio.write_out("ready:$p\n$projection_line\n")
+        if announced.is_none() { std.tasks.Task.cancel(move beam); std.tasks.Task.cancel(move native); return false }
+        start.notify_all()
+        defer std.tasks.Task.cancel(move beam)
+        if drain_ms is .Some(ms) {
+            defer std.tasks.Task.cancel(move native)
+            control(n, ms, native_stop, shunt_stop, native_done, shunt_done)?
+            return true
+        }
+        std.tasks.Task.join_ok(move native)
     }
 }

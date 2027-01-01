@@ -62,8 +62,15 @@ catalog atomically, releases detached bindings outside the lock, retains
 already admitted ownership through cleanup and is never reversible. Bounded
 await_drained observes actual withdrawal and admitted cleanup, not transport
 reply delivery, independent lease retirement, forced preemption or rollback.
-Only owner-local control selects joined teardown. No remotely callable shutdown
-or new lifecycle scheduler. Separate pre-admission rejection, completion and uncertainty;
+Only owner-local control selects joined teardown. In the concrete federation
+select optional Shunt at startup; each projection owns its listener and EPMD
+registration (where applicable), starts after all selected setups succeed,
+and closes after its session scope joins. Natural Shunt failure must not
+leave a parked listener or stop native admission. Explicit projection stop
+acknowledges actual closure; sibling state and the shared pool remain owned
+until the application stops. Admission drain remains independent of both
+projection and worker lifetimes. No remotely callable shutdown or new
+lifecycle scheduler. Separate pre-admission rejection, completion and uncertainty;
 never retry potentially completed mutations automatically. No promise of native
 process-fatal trap isolation, authenticated native identity or exactly-once.
 
