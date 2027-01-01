@@ -158,3 +158,26 @@ test "live catalog subscriber observes task-owned service retirement and replace
         assert node_result(["call", "caller", "alpha", aa, "echo", "sibling alive"])? == "ok sibling alive\n"
     }
 }
+
+@tag("cluster_socket")
+@timeout(ms: 30000)
+test "local control quiesces a real host and joins forced teardown" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        let host = std.sys.spawn_io(node_command(["host-drain", "alpha", "127.0.0.1:0", "ledger,wait,echo", "50"]), std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move host)
+        let out = std.bytes.Bytes.new()
+        let port = ready(mut host, "ready:", mut out)?
+        let address = "127.0.0.1:$port"
+        assert node_result(["call", "caller", "alpha", address.clone(), "ledger", "put retained value"])? == "ok stored\n"
+        let client = std.sys.spawn_io(node_command(["call", "caller", "alpha", address, "wait", "8000"]), std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move client)
+        admitted(mut host, mut out)?
+        host.write_all(std.bytes.of_str("quiesce\n").view_of())?
+        wait_event(mut host, mut out, "quiescing\ndrain-pending\n")?
+        host.write_all(std.bytes.of_str("stop\n").view_of())?
+        let result = finish(mut host, mut out, 0, 6000000000, "controlled host")?
+        assert std.text.contains(result, "stopped\n")
+        let pending = std.bytes.Bytes.new()
+        assert finish(mut client, mut pending, 0, 6000000000, "admitted caller")? == "unknown \n"
+    }
+}

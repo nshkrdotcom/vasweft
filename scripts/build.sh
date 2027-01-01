@@ -51,5 +51,5 @@ check_consumer() {
     printf 'PASS independent %s: %s\n' "$name" "$output"
 }
 check_consumer dispatch 'independent dispatch: typed jobs; selected fresh replacement' vendor/pulse packages/vasweft-execution
-check_consumer bindings 'independent bindings: typed admission; scoped retirement; sibling retained' packages/vasweft-identity packages/vasweft-service
+check_consumer bindings 'independent bindings: typed admission; scoped retirement; sibling retained; quiescent' packages/vasweft-identity packages/vasweft-service
 check_consumer observation 'independent observation: local catalogs; retarget; delayed result fenced' packages/vasweft-identity packages/vasweft-topology

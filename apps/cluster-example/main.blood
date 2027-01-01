@@ -49,7 +49,7 @@ priv fn run_ledger(n: vasweft_service.Node<cluster_example.services.Binding>, re
     }, { exit, _ => if exit is .ReplacementRequested { vasweft_execution.Decision.Restart } else { vasweft_execution.Decision.Stop } })
 }
 
-priv fn host(name: str, address: std.sys.SocketAddr, move peers: Vec<vasweft_topology.Peer<std.sys.SocketAddr>>, services: Vec<str>, managed: bool) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { vasweft_service.Error, vasweft_rpc.Error, vasweft_topology.Error, vasweft_identity.endpoint.Error, std.os.Errno, std.sys.IoError } {
+priv fn host(name: str, address: std.sys.SocketAddr, move peers: Vec<vasweft_topology.Peer<std.sys.SocketAddr>>, services: Vec<str>, managed: bool, drain_ms: Option<u32>) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { vasweft_service.Error, vasweft_rpc.Error, vasweft_topology.Error, vasweft_identity.endpoint.Error, std.os.Errno, std.sys.IoError } {
     let identity = vasweft_identity.reference.identity_from_entropy(name, std.sys.Random.bytes(16)?.view_of()) ?? { fail vasweft_service.Error.Configuration }
     let n = vasweft_service.node<cluster_example.services.Binding>(identity, 32)?
     defer vasweft_service.Node.close(move n)
@@ -71,10 +71,10 @@ priv fn host(name: str, address: std.sys.SocketAddr, move peers: Vec<vasweft_top
     let listener = std.sys.Net.listen(address, std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener)?
-    serve_host(n, topology, listener, port, move peers, has_peers, has_ledger, managed)?
+    serve_host(n, topology, listener, port, move peers, has_peers, has_ledger, managed, drain_ms)?
 }
 
-priv fn serve_host(n: vasweft_service.Node<cluster_example.services.Binding>, topology: vasweft_topology.Topology<std.sys.SocketAddr>, listener: std.os.Fd, port: u16, move peers: Vec<vasweft_topology.Peer<std.sys.SocketAddr>>, has_peers: bool, has_ledger: bool, managed: bool) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { vasweft_service.Error, vasweft_rpc.Error, std.sys.IoError } {
+priv fn serve_host(n: vasweft_service.Node<cluster_example.services.Binding>, topology: vasweft_topology.Topology<std.sys.SocketAddr>, listener: std.os.Fd, port: u16, move peers: Vec<vasweft_topology.Peer<std.sys.SocketAddr>>, has_peers: bool, has_ledger: bool, managed: bool, drain_ms: Option<u32>) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { vasweft_service.Error, vasweft_rpc.Error, std.sys.IoError } {
     let local = n.identity()
     let carriers = std.tasks.Tasks.carrier_limit()
     let width = std.tasks.Tasks.width()
@@ -94,8 +94,32 @@ priv fn serve_host(n: vasweft_service.Node<cluster_example.services.Binding>, to
             defer std.tasks.Task.cancel(move observer)
             if has_peers { let _ = topology.await_initial(5000) }
             std.sys.Stdio.write_out("ready:$port\n")?
-            vasweft_rpc.serve(listener, .TrustedNetwork, vasweft_rpc.Limits {})?
+            if drain_ms is .Some(ms) {
+                let server = fork { vasweft_rpc.serve(listener, .TrustedNetwork, vasweft_rpc.Limits {})? }
+                defer std.tasks.Task.cancel(move server)
+                control(n, ms)?
+                let _ = n.quiesce()
+            } else { vasweft_rpc.serve(listener, .TrustedNetwork, vasweft_rpc.Limits {})? }
         }
+    }
+}
+
+/// Optional application-owned local control pipe, never a remote service.
+/// Quiescence leaves the projections alive for catalog withdrawal and
+/// outstanding replies. A separate stop (or EOF) requests scoped teardown;
+/// draining callbacks is not a promise that all remote replies arrived.
+priv fn control(n: vasweft_service.Node<cluster_example.services.Binding>, wait_ms: u32) needs { std.sys.Stdio } fails { vasweft_service.Error, std.sys.IoError } {
+    let input = std.io.StdinLineReader.new(std.io.Options.bounded(32))
+    loop {
+        let next: Option<Option<str>> = try input.next_line()
+        let .Some(line) = next else { fail vasweft_service.Error.Configuration }
+        let .Some(command) = line else { return }
+        if command == "stop" { return }
+        if command != "quiesce" { fail vasweft_service.Error.Configuration }
+        let _ = n.quiesce()
+        std.sys.Stdio.write_out("quiescing\n")?
+        let drained = n.await_drained(wait_ms)
+        std.sys.Stdio.write_out(if drained is .Ok(true) { "drained\n" } else { "drain-pending\n" })?
     }
 }
 
@@ -115,15 +139,22 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.
         if (mode == "discover" && args.len() < 4) || (mode == "route" && args.len() < 6) { return 2 }
         provide { std.tasks.PoolTasks } { return cluster_example.discovery.inspect(args)? }
     }
-    if mode == "host" || mode == "host-services" || mode == "host-managed" {
-        let first_peer = if mode == "host" { 3u64 } else { 4u64 }
+    if mode == "host" || mode == "host-services" || mode == "host-managed" || mode == "host-drain" {
+        let first_peer = if mode == "host" { 3u64 } else if mode == "host-drain" { 5u64 } else { 4u64 }
         if args.len() < first_peer { return 2 }
         let .Some(peers) = cluster_example.discovery.peers(args, first_peer) else { return 2 }
-        let names: Option<Vec<str>> = if mode == "host-services" || mode == "host-managed" { cluster_example.discovery.service_list(args[3]) } else { .Some(["echo", "analyze", "ledger", "wait", "relay", "job", "route"]) }
+        let names: Option<Vec<str>> = if mode != "host" { cluster_example.discovery.service_list(args[3]) } else { .Some(["echo", "analyze", "ledger", "wait", "relay", "job", "route"]) }
         let .Some(services) = names else { return 2 }
         let address = std.sys.SocketAddr.parse(args[2])?
-        if mode == "host-managed" && address.ip().text() != "127.0.0.1" { return 2 }
-        provide { std.tasks.PoolTasks } { host(args[1], address, move peers, services, mode == "host-managed")? }
+        if (mode == "host-managed" || mode == "host-drain") && address.ip().text() != "127.0.0.1" { return 2 }
+        let drain_ms: Option<u32> = if mode == "host-drain" {
+            let ms: Option<u64> = try std.num.parse_u64(args[4])
+            let .Some(wait) = ms else { return 2 }
+            if wait == 0 || wait > vasweft_service.MAX_WATCH_MS.to_u64() { return 2 }
+            .Some(wait.to_u32())
+        } else { .None }
+        provide { std.tasks.PoolTasks } { host(args[1], address, move peers, services, mode == "host-managed", drain_ms)? }
+        if drain_ms.is_some() { std.sys.Stdio.write_out("stopped\n")? }
         return 0
     }
     2

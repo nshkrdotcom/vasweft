@@ -45,13 +45,16 @@ fn run() -> bool fails { vasweft_service.Error, vasweft_identity.endpoint.Error 
     if !good || !(owner.admit(first, read) is .Err(.Stale)) || !(owner.admit_named("meter", |resource, _selected| read(resource)) is .Err(.Missing)) { return false }
     let replacement = Resource.Meter(std.sync.Shared.new_mutex(0u64))
     defer vasweft_service.Binding.release(move replacement)
-    owner.with_registration("meter", replacement, |reference| {
+    let replaced = owner.with_registration("meter", replacement, |reference| {
         reference != first && owner.admit(first, read) is .Err(.Stale) &&
             owner.admit_named("meter", |resource, selected| { if selected == reference { read(resource) } else { 99u64 } }) is .Ok(0) && owner.admit(stable, read) is .Ok(42)
     }, vasweft_service.Admission.Bounded(1))?
+    if !replaced || !owner.quiesce() { return false }
+    let denied: Option<bool> = try owner.with_registration("meter", replacement, |_ref| true)
+    owner.catalog().entries.is_empty() && denied.is_none() && owner.admit(stable, read) is .Err(.Closed) && owner.await_drained(1) is .Ok(true)
 }
 pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, vasweft_service.Error, vasweft_identity.endpoint.Error } {
     if !run()? { return 1 }
-    std.sys.Stdio.write_out("independent bindings: typed admission; scoped retirement; sibling retained\n")?
+    std.sys.Stdio.write_out("independent bindings: typed admission; scoped retirement; sibling retained; quiescent\n")?
     0
 }

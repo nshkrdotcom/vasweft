@@ -5,7 +5,9 @@ no actors, network transport, randomness, serialization operations or topology. 
 application-defined linear enum binds a constant and a mutable shared
 resource. Calls have typed results. The example demonstrates rejection of a
 duplicate registration without running its callback, scoped retirement,
-exact-reference fencing, atomic current-name admission, replacement with fresh state and a surviving sibling.
+exact-reference fencing, atomic current-name admission, replacement with fresh state and a surviving sibling. Finally the owner
+selects irreversible quiescence, withdraws the remaining name, and verifies
+closed admission and completed drain without adding network or clock effects.
 
 ## Local source workspace
 
@@ -58,3 +60,11 @@ selects the current binding atomically and gives its callback the exact
 reference. Previously resolved references still use `admit` and never silently
 follow replacement. No replay,
 rollback or process-fatal trap isolation is implied.
+
+`Node.quiesce` is an owner-selected one-way cutoff, not a network service or a
+worker stop command. It withdraws all current names in one registry transaction
+and releases detached bindings outside the lock. Existing linear leases must
+still be consumed. Already admitted callbacks retain their exact resources;
+`await_drained(ms)` observes the completion of withdrawal and admitted cleanup,
+not delivery of results or a promise of forced termination. Timeout leaves the
+owner closed and does not cancel or roll back anything.

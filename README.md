@@ -167,6 +167,29 @@ own heterogeneous direct bindings. `tests/live_federated.exs` and
 `FederatedRuntime` in the independent wire suite verify cross-protocol state
 sharing, sibling isolation and exact fencing.
 
+### Owner-selected quiescence
+
+`Node.quiesce()` is irreversible for that owner lifetime. Under the same
+registry mutex as registration and admission, it closes the gate, withdraws
+all current entries and preserves the usual per-retirement revision increments.
+It releases the detached registry ownership outside the lock. Existing leases
+must still be consumed (their retire operation is now false). A callback that
+was admitted before the cutoff retains its exact binding and generation/global
+permits through cleanup; a new same-owner admission is rejected with `Closed`.
+The first transition returns true; subsequent calls return false. A new owner
+requires a new incarnation identity.
+
+`Node.await_drained(wait_ms)` is an application-local bounded observation
+(1–10000 ms), returning `Ok(true)` only after the quiescence withdrawal and
+admitted callback cleanup finish, `Ok(false)` while pending, or a typed rejection
+for invalid or cancelled observation. It does not cancel a callback, wait for
+independent lease-owner cleanup, join workers/listeners, or establish delivery of
+network replies. The initiating quiesce call itself releases detached bindings
+synchronously, so arbitrary binding cleanup is not made time-bounded. Keep
+binding release outside the registry lock and do not await a drain from an
+operation whose own completion is required by that drain. No network, actor,
+clock service or new package is needed to select this local policy.
+
 ### Optional topology example
 
 ```sh
@@ -181,6 +204,19 @@ sharing, sibling isolation and exact fencing.
 `host-services NAME ADDRESS echo,analyze` selects a subset. The loopback-only
 `host-managed NAME ADDRESS ledger,echo` selects bounded replacement with
 `vasweft_execution.supervise` and explicit replacement and retirement commands.
+For selected local process control, `host-drain NAME ADDRESS ledger,wait,echo 50`
+uses IPv4 loopback and a 50 ms drain-observation budget (1–10000 ms supported).
+The owning stdin pipe accepts `quiesce` and `stop` as separate lines. Quiescence
+atomically withdraws all registrations and rejects new admission and replacement;
+existing catalog observers and connections can still observe withdrawal and
+receive outstanding results. The host prints `quiescing`, then `drained` or
+`drain-pending`. A later `quiesce` observes again without reopening or mutating
+revision. `stop` or stdin EOF requests scoped cancellation and teardown;
+`stopped` is emitted after the owning host returns and its scopes and resources
+are joined. Drain does not promise reply delivery or forcibly terminate arbitrary
+callbacks; the local owner selects when to stop. No remote shutdown service or
+authentication claim is added. Keep the control pipe under the owner's authority.
+
 The topology application enables the catalog service; `watch` and `discover`
 select `vasweft_topology_rpc` to observe configured TCP peers.
 The same generic observation state, journal, selection and driver are usable

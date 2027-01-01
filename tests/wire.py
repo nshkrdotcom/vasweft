@@ -1406,6 +1406,56 @@ class RuntimeEnvelope(unittest.TestCase):
             self.assertEqual(recv_frame(sock, 4), b"VW\x02\x05" + u64(2) + b"\x00" + u64(gen) + b"progress")
         self.assertIsNone(proc.poll())
 
+    def test_local_quiescence_withdraws_catalog_and_drains_admitted_call(self):
+        import select
+        proc = subprocess.Popen([str(BIN / "cluster-example"), "host-drain", "draining", "127.0.0.1:0", "ledger,wait,echo", "50"],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+        self.addCleanup(stop, proc)
+        self.addCleanup(proc.stdin.close)
+
+        def event(expected):
+            self.assertTrue(select.select([proc.stdout], [], [], 5)[0], expected)
+            self.assertEqual(proc.stdout.readline(), expected)
+
+        self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
+        ready = proc.stdout.readline()
+        self.assertTrue(ready.startswith(b"ready:"), ready)
+        port = int(ready.split(b":", 1)[1])
+        with connect(port) as active, connect(port) as observer:
+            inc = self.runtime_hello(active, b"draining")
+            self.assertEqual(self.runtime_hello(observer, b"draining"), inc)
+            generation = self.runtime_resolve(active, inc, 1, b"wait")
+            echo = self.runtime_resolve(observer, inc, 1, b"echo")
+            observer.sendall(self.runtime_request(inc, 7, 2, b"catalog"))
+            catalog = recv_frame(observer, 4)
+            self.assertEqual(catalog[:25], b"VW\x02\x05" + u64(2) + b"\x00" + u64(0) + b"VW\x02\x08")
+            revision = int.from_bytes(catalog[25:33], "big")
+            self.assertEqual(int.from_bytes(catalog[33:35], "big"), 3)
+            observer.sendall(self.runtime_request(inc, 9, 3, b"catalog", payload=u64(revision) + u32(4000)))
+            active.sendall(self.runtime_request(inc, 4, 2, b"wait", generation, b"1800", budget=5000))
+            event(b"admitted wait\n")
+            proc.stdin.write(b"quiesce\n")
+            event(b"quiescing\n")
+            event(b"drain-pending\n")
+            empty = b"VW\x02\x08" + u64(revision + 3) + u16(0)
+            self.assertEqual(recv_frame(observer, 4), b"VW\x02\x05" + u64(3) + b"\x00" + u64(0) + empty)
+            # Both short controls and exact admission are still responsive.
+            observer.sendall(self.runtime_request(inc, 3, 4, b"echo"))
+            self.assertEqual(recv_frame(observer, 4), b"VW\x02\x05" + u64(4) + b"\x02" + u64(0))
+            observer.sendall(self.runtime_request(inc, 4, 5, b"echo", echo, b"must-not-enter"))
+            self.assertEqual(recv_frame(observer, 4), b"VW\x02\x05" + u64(5) + b"\x02" + u64(0))
+            self.assertEqual(recv_frame(active, 4), b"VW\x02\x05" + u64(2) + b"\x00" + u64(generation) + b"waited")
+            proc.stdin.write(b"quiesce\n")
+            event(b"quiescing\n")
+            event(b"drained\n")
+            observer.sendall(self.runtime_request(inc, 7, 6, b"catalog"))
+            self.assertEqual(recv_frame(observer, 4), b"VW\x02\x05" + u64(6) + b"\x00" + u64(0) + empty)
+            proc.stdin.write(b"stop\n")
+            event(b"stopped\n")
+            self.assertEqual(proc.wait(timeout=5), 0)
+            assert_socket_closed(self, active)
+            assert_socket_closed(self, observer)
+
     def test_registration_admission_isolates_sibling_and_reclaims_permit(self):
         import select
         proc, port = self.runtime_host("cluster-example", "host-services", "limited", "127.0.0.1:0", "limited-wait,echo")

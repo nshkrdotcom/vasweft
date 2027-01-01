@@ -401,3 +401,90 @@ priv fn watch_pressure() -> bool needs { std.tasks.Tasks } fails { Error, vaswef
 test "native watcher saturation preserves calls and cancellation reclaims watch permit" {
     provide { std.tasks.PoolTasks } { assert watch_pressure()? }
 }
+
+@tag("runtime_contract")
+test "quiescence atomically withdraws names and never reopens the owner" {
+    let n = node<Direct>(test_identity("quiescent"), 2, Limits { watchers: 0 })?
+    defer Node.close(move n)
+    let first = n.register("first", Direct {})?
+    errdefer EndpointLease.retire(move first)
+    let second = n.register("second", Direct {})?
+    let before = n.catalog().revision
+    assert n.await_drained(1) is .Err(.Invalid)
+    assert n.quiesce() && !n.quiesce()
+    assert n.catalog().revision == before + 2 && n.catalog().entries.is_empty()
+    assert n.resolve("first").is_none() && n.resolve("second").is_none()
+    assert n.admit(first.reference(), |_b| true) is .Err(.Closed)
+    assert n.admit_named("second", |_b, _ref| true) is .Err(.Closed)
+    let entered = false
+    let renewed: Option<bool> = try n.with_registration("first", Direct {}, |_ref| { entered = true; true })
+    assert renewed.is_none() && !entered
+    assert n.await_drained(1) is .Ok(true)
+    assert !EndpointLease.retire(move first)
+    assert !EndpointLease.retire(move second)
+    assert n.catalog().revision == before + 2
+}
+
+priv fn drain_contract(cancel: bool) -> bool needs { std.tasks.Tasks } fails { Error, vasweft_identity.endpoint.Error } {
+    let releases = std.sync.Channel.new<str>(2)
+    defer { releases.close(); std.sync.Channel.release(move releases) }
+    let entered = std.sync.Channel.new<bool>(1)
+    defer { entered.close(); std.sync.Channel.release(move entered) }
+    let gate = std.sync.Channel.new<bool>(1)
+    defer { gate.close(); std.sync.Channel.release(move gate) }
+    let n = node<ProbeBinding>(test_identity("draining"), 2, Limits { executions: 1, watchers: 1 })?
+    defer Node.close(move n)
+    let resource = probe("active", releases)
+    let lease_result: Option<EndpointLease<ProbeBinding>> = try n.register("active", resource, .Bounded(1))
+    Binding.release(move resource)
+    let .Some(lease) = move lease_result else { return false }
+    defer EndpointLease.retire(move lease)
+    let other = probe("idle", releases)
+    let idle_result: Option<EndpointLease<ProbeBinding>> = try n.register("idle", other)
+    Binding.release(move other)
+    let .Some(idle) = move idle_result else { return false }
+    defer EndpointLease.retire(move idle)
+    let endpoint = lease.reference()
+    let revision = n.catalog().revision
+    let phase = scope {
+        let active = fork { n.admit(endpoint, |binding| {
+            let _ = entered.try_send(true)
+            let _ = gate.recv_timeout(5000000000)
+            marker(binding)
+        }) }
+        let started = entered.recv_timeout(2000000000) is .Ok(true)
+        let watcher = fork { n.watch(revision, 8000) }
+        let acquired: Option<()> = try { with_timeout(std.time.millis(2000)) {
+            while n.watchers.available_permits() != 0 { std.tasks.sleep(std.time.millis(1))? }
+        } }
+        let withdrawn = n.quiesce()
+        let fenced = n.admit(endpoint, marker) is .Err(.Closed) && n.admit_named("idle", |b, _r| marker(b)) is .Err(.Closed)
+        let observed = watcher.join_ok()
+        let changed = if observed is .Ok(.Changed(s)) { s.revision == revision + 2 && s.entries.is_empty() } else { false }
+        let pending = n.await_drained(30) is .Ok(false)
+        let retained = releases.recv_timeout(2000000000) is .Ok("idle") && releases.try_recv().is_err()
+        let completed = if cancel {
+            // Cancellation requests unwind; scope exit is the join boundary.
+            std.tasks.Task.cancel(move active)
+            true
+        } else {
+            let waiter = fork { n.await_drained(2000) }
+            let _ = gate.try_send(true)
+            let result = active.join_ok()
+            let drained = waiter.join_ok()
+            result is .Ok("active") && drained is .Ok(true)
+        }
+        started && acquired.is_some() && withdrawn && fenced && changed && pending && retained && completed
+    }
+    phase && n.await_drained(2000) is .Ok(true) && n.permits.available_permits() == 1 && releases.recv_timeout(2000000000) is .Ok("active")
+}
+@tag("local_execution")
+@timeout(ms: 10000)
+test "native quiescence drains admitted ownership and wakes catalog watchers" {
+    provide { std.tasks.PoolTasks } { assert drain_contract(false)? }
+}
+@tag("local_execution")
+@timeout(ms: 10000)
+test "native quiescence observes cancellation cleanup without reopening admission" {
+    provide { std.tasks.PoolTasks } { assert drain_contract(true)? }
+}
