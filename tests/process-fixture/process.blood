@@ -54,15 +54,21 @@ priv fn ready(mut child: std.sys.IoChild, prefix: str, mut rest: std.bytes.Bytes
 
 // Wait using the standard library (which drains both pipes), then consume
 // captured stdout. The enclosing defer aborts/reaps on all structured exits.
-priv fn finish(mut child: std.sys.IoChild, mut rest: std.bytes.Bytes, expected: u8, budget_ns: u64) -> str fails { std.sys.IoError, std.Malformed, Error } {
+priv fn finish(mut child: std.sys.IoChild, mut rest: std.bytes.Bytes, expected: u8, budget_ns: u64, label: str = "child") -> str fails { std.sys.IoError, std.Malformed, Error } {
     let status = child.wait_within(budget_ns)?
     if status != .Some(.Code { code: expected }) {
+        dbg("$label: expected exit $expected")
         dbg(status)
         let err = std.bytes.Bytes.new()
         // A single bounded diagnostic read; never wait unbounded on failure.
         let diagnostic: Option<u64> = try child.read_stderr_within(mut err, 100000000)
         if diagnostic.is_none() { dbg("stderr diagnostic unavailable") }
-        dbg(err.to_str()?)
+        dbg("$label stderr:")
+        dbg(err.to_str() ?? "non-UTF8 stderr")
+        let diagnostic_out: Option<u64> = try child.read_stdout_within(mut rest, 100000000)
+        if diagnostic_out.is_none() { dbg("stdout diagnostic incomplete") }
+        dbg("$label stdout:")
+        dbg(rest.to_str() ?? "non-UTF8 stdout")
         fail .ChildFailed
     }
     while child.read_stdout_within(mut rest, 1000000000)? != 0 {}

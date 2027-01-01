@@ -29,6 +29,7 @@ pub fn ledger(worker: pulse.Ref<typed_worker.Command>, managed: bool, payload: [
     match typed_worker.request(worker, move operation, 10000000000) {
         .Busy => vasweft_service.rejected(.Busy),
         .Closed => vasweft_service.rejected(.Closed),
+        .Cancelled => vasweft_service.rejected(.Unavailable),
         .Unknown => vasweft_service.uncertain(.Interrupted),
         .Answer(result) => match result {
             .Stored => vasweft_service.completed(bytes("stored")),

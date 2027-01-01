@@ -88,10 +88,13 @@ observation is disabled. Its ordinary
 ```
 
 `apps/typed-worker` defines application `Operation`, linear `Command`, typed
-`Result`, state and handler. A `Tell` carries no reply. A request carries an
-owned typed sink. Pulse provides scoped actor execution and bounded `try_send`;
-rejected messages are reclaimed explicitly. `typed_worker.request` distinguishes
-Busy and Closed before admission from Unknown after admission. A caller timeout
+`Result`, state and handler. A `Tell` carries no reply. A request carries a
+linear `pulse.Reply<Result>`. Pulse provides scoped actor execution and bounded
+`try_send`; rejected messages are reclaimed explicitly. The small local
+`pulse.Ref.try_ask` extension reuses Pulse's existing reply slot and wait, with
+immediate admission rather than waiting for capacity. `typed_worker.request`
+distinguishes Busy, Closed and Cancelled before admission from Unknown after
+admission. A caller timeout
 is not worker cancellation. The native and deterministic tests establish queue
 saturation, old-reference rejection, failure observation, fresh replacement and
 surviving sibling state. `vasweft_execution.supervise` chooses bounded replacement
@@ -111,6 +114,16 @@ through an upstream Pulse pool of two workers. Replacing one entity starts
 with fresh state and fences its old reference; the other entities keep their
 state. This composition needs only Scheduler and application Stdio. It selects
 neither remote services nor a mandatory supervision policy.
+
+### Independent package consumption
+
+[`examples/dispatch`](examples/dispatch/README.md) is a separate workspace
+recipe for a bounded batch-processing worker. It uses only the public Pulse
+and `vasweft_execution` APIs, no Vasweft application code. It distinguishes
+application rejection from admission rejection, selects one fresh replacement
+on exhausted budget, and never replays work. The build lane constructs and
+runs this consumer from a fresh source workspace, with Scheduler and application
+Stdio only. See the recipe for Blood 0.0.29's local path dependency constraints.
 
 ### Federated typed worker
 

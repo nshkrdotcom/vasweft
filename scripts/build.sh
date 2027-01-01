@@ -35,3 +35,13 @@ printf 'PASS local-worker: %s\n' "$output"
 pooled=$(timeout 15s build/pooled-worker)
 [[ "$pooled" == 'pooled workers: replacement fresh; siblings retained state' ]]
 printf 'PASS pooled-worker: %s\n' "$pooled"
+# Demonstrate real package selection in a fresh independent workspace.
+consumer=$(mktemp -d)
+trap 'rm -rf -- "$consumer"' EXIT
+cp -a examples/dispatch/. "$consumer/"
+mkdir "$consumer/deps"
+cp -a vendor/pulse packages/vasweft-execution "$consumer/deps/"
+(cd "$consumer" && "$BLOOD_ABS" check && "$BLOOD_ABS" build dispatch.main -o dispatch)
+independent=$(timeout 15s "$consumer/dispatch")
+[[ "$independent" == 'independent dispatch: typed jobs; selected fresh replacement' ]]
+printf 'PASS independent consumer: %s\n' "$independent"

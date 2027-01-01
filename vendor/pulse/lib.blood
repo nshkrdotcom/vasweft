@@ -137,6 +137,31 @@ pub fn Ref.ask_timeout<M: ?Discard + std.Portable + std.Storable + Message, T: s
     wait_answer(slot, .Some(left))?
 }
 
+/// An immediate admission attempt with a bounded wait only after admission.
+/// Rejection is known not to have queued the question. An admitted question
+/// can still execute after its caller stops waiting; never retry it blindly.
+@derive(Copy, Eq, Show)
+pub enum TryAskError { Full, Closed, CancelledBeforeAdmission, AfterAdmission(Error) }
+
+pub fn Ref.try_ask<M: ?Discard + std.Portable + std.Storable + Message, T: std.Portable + std.Storable>(
+    r: Ref<M>,
+    timeout_ns: u64,
+    question: (move Reply<T>) -> M from { question },
+) -> Result<T, TryAskError> {
+    if std.tasks.scope_cancelled() { return .Err(.CancelledBeforeAdmission) }
+    let slot = new_slot<T>()
+    defer drop_slot(move slot) { move _old => () }
+    match r.try_send(question(move Reply<T> { slot: slot.share() })) {
+        .Ok(_) => {},
+        .Err(.Full { item }) => { Message.decline(move item); return .Err(.Full) },
+        .Err(.Closed { item }) => { Message.decline(move item); return .Err(.Closed) }
+    }
+    match try wait_answer(slot, .Some(timeout_ns)) {
+        .Ok(answer) => .Ok(answer),
+        .Err(reason) => .Err(.AfterAdmission(reason))
+    }
+}
+
 /// Like [[Ref.ask]], for an answer that is an address. It's yours: release it.
 ///
 /// If you stop waiting, because your task is cancelled, an address that still arrives is released.

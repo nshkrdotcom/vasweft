@@ -17,7 +17,8 @@ standard source and dependency implementations before writing abstractions.
   Erlang interoperability. Keep the native and Shunt projections independent in
   lifetime; do not embed either in worker logic.
 - `vendor/pulse` is the audited optional upstream snapshot. Preserve provenance
-  and license; do not develop a competing engine. The examples share typed
+  and license; the sole local extension is documented in UPSTREAM.md. Do not
+  develop a competing engine. The examples share typed
   worker logic, not a framework-specific counter runtime. Keep stateless,
   local, pooled, federated and topology compositions independently usable.
 - Greenfield: delete obsolete code and dependencies in coherent cutovers. No

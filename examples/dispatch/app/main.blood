@@ -1,0 +1,48 @@
+namespace dispatch
+
+// A bounded batch-processing worker, independently packaged and using only
+// public execution APIs. The application owns its work and its failure policy.
+@derive(Copy, std.Eq)
+pub enum JobError { TooLarge, Exhausted }
+pub enum Receipt { Processed { bytes: u64, checksum: u64 }, Rejected(JobError) }
+linear enum Job { Analyze { data: std.bytes.Bytes, reply: pulse.Reply<Receipt> } }
+impl pulse.Message for Job {
+    fn decline(move job: Job) {
+        let .Analyze { data: _, reply } = move job
+        reply.decline()
+    }
+}
+struct Budget { remaining: u64 }
+fn analyze(mut budget: Budget, move job: Job) {
+    let .Analyze { data, reply } = move job
+    if data.len() > 1024 { reply.send(.Rejected(.TooLarge)); return }
+    if budget.remaining == 0 { reply.send(.Rejected(.Exhausted)); return }
+    budget.remaining -= 1
+    let total = 0u64
+    for b in data.view_of() { total += b.to_u64() }
+    reply.send(.Processed { bytes: data.len(), checksum: total })
+}
+fn submit(worker: pulse.Ref<Job>, text: str) -> Result<Receipt, pulse.TryAskError> {
+    worker.try_ask<Job, Receipt>(2000000000, { move reply => Job.Analyze { data: std.bytes.Bytes.from_vec(std.bytes.of_str(text)), reply } })
+}
+fn run() -> bool needs { std.tasks.Tasks } {
+    let runs = 0u64
+    let good = true
+    let exit = vasweft_execution.supervise<JobError>(1, || {
+        runs += 1
+        pulse.spawn(Budget { remaining: 1 }, 4, analyze) { worker =>
+            good = good && submit(worker, "abc") is .Ok(.Processed { bytes: 3, checksum: 294 })
+            if runs == 1 {
+                good = good && submit(worker, "def") is .Ok(.Rejected(.Exhausted))
+                return vasweft_execution.Exit<JobError>.Failed(.Exhausted)
+            }
+            vasweft_execution.Exit<JobError>.Stopped
+        }
+    }, { why, _ => if why is .Failed(.Exhausted) { vasweft_execution.Decision.Restart } else { vasweft_execution.Decision.Stop } })
+    good && runs == 2 && exit is .Stopped
+}
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } { if !run() { return 1 } }
+    std.sys.Stdio.write_out("independent dispatch: typed jobs; selected fresh replacement\n")?
+    0
+}

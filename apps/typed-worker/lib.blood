@@ -5,15 +5,11 @@ namespace typed_worker
 pub enum Termination { Failed, Replace, Retire }
 pub enum Operation { Put { key: str, value: str }, Read(str), Delete(str), End(Termination) }
 pub enum Result { Stored, Found(str), Missing, Deleted, Full, Ending(Termination), Interrupted }
-pub linear enum Command { Tell(Operation), Ask { operation: Operation, reply: std.sync.Sink<Result> } }
+pub linear enum Command { Tell(Operation), Ask { operation: Operation, reply: pulse.Reply<Result> } }
 
-priv fn answer(move reply: std.sync.Sink<Result>, move value: Result) {
-    let _ = reply.try_send(move value)
-    std.sync.Sink.release(move reply)
-}
 impl pulse.Message for Command {
     fn decline(move command: Command) {
-        match move command { .Tell(_) => {}, .Ask { operation: _, reply } => answer(move reply, .Interrupted) }
+        match move command { .Tell(_) => {}, .Ask { operation: _, reply } => reply.decline() }
     }
 }
 
@@ -46,7 +42,7 @@ pub fn handle(mut state: State, move command: Command, done: std.sync.Channel<Te
         .Ask { operation, reply } => {
             let result = apply(mut state, operation)
             let reason = if result is .Ending(reason) { .Some(reason) } else { .None }
-            answer(move reply, move result)
+            reply.send(move result)
             reason
         }
     }
@@ -55,7 +51,7 @@ pub fn handle(mut state: State, move command: Command, done: std.sync.Channel<Te
 
 /// The caller selects whether to send a one-way message or request a reply.
 /// Preserve returned ownership on rejection and uncertainty after admission.
-pub enum Call { Answer(Result), Busy, Closed, Unknown }
+pub enum Call { Answer(Result), Busy, Closed, Cancelled, Unknown }
 pub fn tell(r: pulse.Ref<Command>, move operation: Operation) -> bool {
     match r.try_send(Command.Tell(move operation)) {
         .Ok(_) => true,
@@ -63,17 +59,13 @@ pub fn tell(r: pulse.Ref<Command>, move operation: Operation) -> bool {
     }
 }
 pub fn request(r: pulse.Ref<Command>, move operation: Operation, budget_ns: u64) -> Call {
-    let response = std.sync.Channel.new<Result>(1)
-    defer { response.close(); std.sync.Channel.release(move response) }
-    match r.try_send(Command.Ask { operation: move operation, reply: response.sink() }) {
-        .Ok(_) => {},
-        .Err(.Full { item }) => { pulse.Message.decline(move item); return .Busy },
-        .Err(.Closed { item }) => { pulse.Message.decline(move item); return .Closed }
-    }
-    match response.recv_timeout(budget_ns) {
+    match r.try_ask<Command, Result>(budget_ns, { move reply => Command.Ask { operation: operation.clone(), reply } }) {
         .Ok(.Interrupted) => .Unknown,
         .Ok(result) => .Answer(result),
-        .Err(_) => .Unknown
+        .Err(.Full) => .Busy,
+        .Err(.Closed) => .Closed,
+        .Err(.CancelledBeforeAdmission) => .Cancelled,
+        .Err(.AfterAdmission(_)) => .Unknown
     }
 }
 

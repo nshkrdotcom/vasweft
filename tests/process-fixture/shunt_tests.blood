@@ -8,11 +8,11 @@ priv fn shunt_case(role: str, scenario: str, authenticated: u64 = 0, registered:
     let cmd = if role == "echo" { command("echo", ["echo", "127.0.0.1"], env) } else { command("probe", ["probe", "target", "vasweft_info"], env) }
     let subject = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
     defer std.sys.IoChild.abort(move subject)
-    if finish(mut fixture, mut rest, 0, 6000000000)? != "PASS: $role $scenario\n" { fail .ChildFailed }
+    if finish(mut fixture, mut rest, 0, 6000000000, "fixture $role $scenario")? != "PASS: $role $scenario\n" { fail .ChildFailed }
     let expected_code = if success { 0u8 } else { 1u8 }
     let expected_replies = completed ?? (if success { count } else { 0u64 })
     let subject_out = std.bytes.Bytes.new()
-    let out = finish(mut subject, mut subject_out, expected_code, 6000000000)?
+    let out = finish(mut subject, mut subject_out, expected_code, 6000000000, "subject $role $scenario")?
     let lines = std.text.split(out, "\n")
     if std.text.count(out, "listening:") != registered ||
         std.text.count(out, "peer authenticated") != authenticated ||

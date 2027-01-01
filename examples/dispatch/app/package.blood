@@ -1,0 +1,10 @@
+Package {
+    name: "dispatch",
+    version: "0.1.0",
+    entry: "dispatch.main",
+    caps: [.Scheduler, .Stdio],
+    deps: [
+        Dep { name: "pulse", source: .Path { path: "../deps/pulse" }, caps: [.Scheduler] },
+        Dep { name: "vasweft_execution", source: .Path { path: "../deps/vasweft-execution" }, caps: [.Scheduler] }
+    ]
+}

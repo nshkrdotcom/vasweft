@@ -314,7 +314,9 @@ priv fn connected_echo(fd: std.os.Fd, scenario: str) needs { std.sys.Net } fails
     } else { fail .InvalidCase }
 }
 
-priv fn drive_echo(reg: std.os.Fd, port: u16, scenario: str) needs { std.sys.Net } fails { std.sys.IoError, FixtureError } {
+priv fn trace(stage: str) needs { std.sys.Stdio } { let _ = std.sys.Stdio.write_err_bytes("$stage\n") ?? () }
+
+priv fn drive_echo(reg: std.os.Fd, port: u16, scenario: str) needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError, FixtureError } {
     match scenario {
         "rejected" => std.sys.Net.send(reg, [118u8, 1])?,
         "bad-tag" => std.sys.Net.send(reg, [117u8, 0])?,
@@ -328,23 +330,29 @@ priv fn drive_echo(reg: std.os.Fd, port: u16, scenario: str) needs { std.sys.Net
             if legacy { fragmented(reg, [121u8, 0, 18, 52])? }
             else { fragmented(reg, [118u8, 0, 1, 2, 3, 4])? }
             if scenario == "bad-cookie" {
+                trace("bad-cookie: connect and reject wrong digest")
                 let bad = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
                 defer std.sys.Net.close_quiet(move bad)
                 echo_handshake(bad, creation, "fixture@127.0.0.1", true)?
+                trace("bad-cookie: wrong digest rejected; opening next peer")
             }
             let peer = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
             defer std.sys.Net.close_quiet(move peer)
             echo_handshake(peer, creation, "fixture@127.0.0.1", false)?
+            if scenario == "bad-cookie" || scenario == "budget-siblings" { trace("primary peer authenticated and tick acknowledged") }
             if scenario == "budget-siblings" {
                 // Keep a different authenticated session alive across the
                 // one-dispatch-over rejection, and verify it still routes.
+                trace("budget-siblings: open independent steady peer")
                 let steady = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
                 defer std.sys.Net.close_quiet(move steady)
                 echo_handshake(steady, creation, "another@127.0.0.1", false)?
                 let steady_pid = pid("another@127.0.0.1", 1, 0, 9)
                 expect_echo(steady, steady_pid.view_of(), [97u8, 42])?
+                trace("budget-siblings: steady peer routed; exercise primary budget")
                 connected_echo(peer, scenario)?
                 expect_echo(steady, steady_pid.view_of(), [97u8, 43])?
+                trace("budget-siblings: steady peer survived; close registration")
                 still_waiting(reg)?
                 std.sys.Net.shutdown_write(reg)?
                 closed(steady)?
