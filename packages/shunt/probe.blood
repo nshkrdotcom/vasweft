@@ -56,23 +56,3 @@ pub fn exchange(fd: std.os.Fd, local: shunt.Identity, dest: str, text: [u8]) nee
         } else if check_reply(packet.view_of(), local, text)? { return }
     }
 }
-
-test "probe exchange over simulated TCP preserves payload" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
-        std.sim.Env.seed(79)
-        let local = shunt.Identity { name: "probe@127.0.0.1", creation: 42 }
-        let text = [65u8, 0, 255]
-        let (a, b) = std.sim.SimNet.pair()?
-        defer std.sys.Net.close_quiet(move a)
-        defer std.sys.Net.close_quiet(move b)
-        let req = request(local, "echo", text)?
-        vasweft.send_frame(a, .Long, req.view_of())?
-        let received = vasweft.recv_frame(b, .Long)?
-        let .Some(reply) = shunt.dist.reply(received.view_of(), local)? else { assert false; return }
-        vasweft.send_frame(b, .Long, reply.view_of())?
-        let response = vasweft.recv_frame(a, .Long)?
-        assert check_reply(response.view_of(), local, text)?
-        let wrong = shunt.Identity { name: "probe@127.0.0.1", creation: 43 }
-        assert !check_reply(response.view_of(), wrong, text)?
-    }
-}

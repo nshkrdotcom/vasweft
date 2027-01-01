@@ -1,28 +1,24 @@
 namespace shunt.dist
 
-/// Parse a pass-through packet containing REG_SEND; return None for unsupported destinations.
-/// Echo requires the reply PID in the body to equal the authenticated control sender.
-pub fn reply(packet: [u8], peer: shunt.Identity) -> Option<std.bytes.Bytes> fails { shunt.Error, vasweft.Error } {
-    if packet.len() == 0 { return .Some(std.bytes.Bytes.new()) }
+/// A compiled application's registered-name policy, not an actor registry.
+/// Only names it accepts are decoded. Each operation receives borrowed bytes
+/// for one structurally checked ETF term and the authenticated control PID.
+/// The result is an optional single unversioned ETF term, sent only to that PID.
+/// Shareable layers may be used by concurrent sessions; calls within a session
+/// are serial. The layer owns any additional application policy.
+pub shareable service RegisteredHandler {
+    fn accepts(destination: [u8]) -> bool;
+    fn respond(destination: [u8], sender: [u8], payload: [u8]) -> Option<std.bytes.Bytes> fails { shunt.Error, vasweft.Error };
+}
+
+/// Encode a SEND to the already authenticated sender. Check the returned term
+/// before wrapping it and bound the complete reply, not just its payload.
+priv fn send_reply(sender: [u8], payload: [u8]) -> std.bytes.Bytes fails { shunt.Error, vasweft.Error } {
+    // Fixed overhead: pass-through/version, tuple, opcode, empty atom, version.
+    if sender.len() > vasweft.MAX_FRAME - 9 || payload.len() > vasweft.MAX_FRAME - 9 - sender.len() { fail vasweft.Error.Oversize }
     let c = vasweft.Cursor {}
-    if c.byte(packet)? != 112 || c.byte(packet)? != 131 { fail shunt.Error.Unsupported }
-    let arity = shunt.etf.tuple_arity(mut c, packet)?
-    if arity == 0 { fail shunt.Error.Malformed }
-    // Only REG_SEND (6) is served. Other control messages are not acted upon.
-    if c.byte(packet)? != 97 || c.byte(packet)? != 6 { return .None }
-    if arity != 4 { fail shunt.Error.Malformed }
-    let sender = shunt.etf.pid(mut c, packet)?
-    let _ = shunt.etf.atom(mut c, packet)?
-    let dest = shunt.etf.atom(mut c, packet)?
-    if dest != std.bytes.of_str("echo").view_of() { return .None }
-    if !shunt.etf.peer_pid(sender, peer)? { fail shunt.Error.Rejected }
-    if c.byte(packet)? != 131 { fail shunt.Error.Malformed }
-    let n = shunt.etf.tuple_arity(mut c, packet)?
-    if n != 3 && n != 4 { fail shunt.Error.Malformed }
-    if shunt.etf.atom(mut c, packet)? != std.bytes.of_str("shunt").view_of() { fail shunt.Error.Malformed }
-    let verb = shunt.etf.atom(mut c, packet)?
-    let embedded = shunt.etf.pid(mut c, packet)?
-    if embedded != sender { fail shunt.Error.Malformed }
+    let _ = shunt.etf.term(mut c, payload)?
+    if c.pos != payload.len() { fail shunt.Error.Malformed }
     let out = std.bytes.Bytes.new()
     out.push_byte(112)
     out.push_byte(131)
@@ -31,28 +27,95 @@ pub fn reply(packet: [u8], peer: shunt.Identity) -> Option<std.bytes.Bytes> fail
     shunt.etf.push_atom(mut out, "")?
     out.push_bytes(sender)
     out.push_byte(131)
-    if n == 3 && verb == std.bytes.of_str("ping").view_of() {
-        shunt.etf.push_small_tuple(mut out, 2)
-        shunt.etf.push_atom(mut out, "shunt")?
-        shunt.etf.push_atom(mut out, "pong")?
-    } else if n == 4 && verb == std.bytes.of_str("echo").view_of() {
-        let payload = shunt.etf.term(mut c, packet)?
-        shunt.etf.push_small_tuple(mut out, 3)
-        shunt.etf.push_atom(mut out, "shunt")?
-        shunt.etf.push_atom(mut out, "echo_reply")?
-        out.push_bytes(payload)
-    } else { fail shunt.Error.Malformed }
-    if c.pos != packet.len() { fail shunt.Error.Malformed }
-    .Some(out)
+    out.push_bytes(payload)
+    out
 }
 
-/// One session owns its socket. Apply deadlines to the complete frame, not
-/// individual reads, so a slowly trickling frame cannot renew its own budget.
-pub fn serve(fd: std.os.Fd, peer: shunt.Identity, receive_ms: i64, send_ms: i64) needs { std.sys.Net, std.tasks.Tasks } fails { shunt.Error, vasweft.Error, std.sys.IoError, std.tasks.Timeout } {
+/// Pass-through distribution envelope and registered-name routing only.
+/// Unknown destinations and unsupported operations remain ignored. Ticks do
+/// not reach the handler. Authentication and the response target are not under
+/// handler control. No BEAM process, mailbox, or RPC semantics are implied.
+pub fn reply(packet: [u8], peer: shunt.Identity) -> Option<std.bytes.Bytes> needs { RegisteredHandler } fails { shunt.Error, vasweft.Error } {
+    if packet.len() > vasweft.MAX_FRAME { fail vasweft.Error.Oversize }
+    if packet.len() == 0 { return .Some(std.bytes.Bytes.new()) }
+    let c = vasweft.Cursor {}
+    if c.byte(packet)? != 112 || c.byte(packet)? != 131 { fail shunt.Error.Unsupported }
+    let arity = shunt.etf.tuple_arity(mut c, packet)?
+    if arity == 0 { fail shunt.Error.Malformed }
+    if c.byte(packet)? != 97 || c.byte(packet)? != 6 { return .None }
+    if arity != 4 { fail shunt.Error.Malformed }
+    let sender = shunt.etf.pid(mut c, packet)?
+    let _ = shunt.etf.atom(mut c, packet)?
+    let dest = shunt.etf.atom(mut c, packet)?
+    if !RegisteredHandler.accepts(dest) { return .None }
+    if !shunt.etf.peer_pid(sender, peer)? { fail shunt.Error.Rejected }
+    if c.byte(packet)? != 131 { fail shunt.Error.Malformed }
+    let payload = shunt.etf.term(mut c, packet)?
+    if c.pos != packet.len() { fail shunt.Error.Malformed }
+    let .Some(response) = RegisteredHandler.respond(dest, sender, payload)? else { return .None }
+    .Some(send_reply(sender, response.view_of())?)
+}
+
+/// One session owns its socket. Apply deadlines to complete frames and the
+/// individual sends. Handler execution is synchronous and not deadline-bounded;
+/// keep handler work bounded.
+pub fn serve(fd: std.os.Fd, peer: shunt.Identity, receive_ms: i64, send_ms: i64) needs { std.sys.Net, std.tasks.Tasks, RegisteredHandler } fails { shunt.Error, vasweft.Error, std.sys.IoError, std.tasks.Timeout } {
     while true {
         let data = with_timeout(std.time.millis(receive_ms)) { vasweft.recv_frame(fd, .Long)? }
         if reply(data.view_of(), peer)? is .Some(r) {
             with_timeout(std.time.millis(send_ms)) { vasweft.send_frame(fd, .Long, r.view_of())? }
         }
+    }
+}
+
+priv layer TestEcho: RegisteredHandler {
+    fn accepts(destination: [u8]) -> bool { destination == std.bytes.of_str("raw").view_of() }
+    fn respond(_destination: [u8], _sender: [u8], payload: [u8]) -> Option<std.bytes.Bytes> fails { shunt.Error, vasweft.Error } {
+        let result = std.bytes.Bytes.new()
+        result.push_bytes(payload)
+        .Some(result)
+    }
+}
+
+priv layer BadOutput: RegisteredHandler {
+    fn accepts(_destination: [u8]) -> bool { true }
+    fn respond(_destination: [u8], _sender: [u8], _payload: [u8]) -> Option<std.bytes.Bytes> fails { shunt.Error, vasweft.Error } {
+        let result = std.bytes.Bytes.new()
+        result.push_bytes([97u8, 1, 97, 2])
+        .Some(result)
+    }
+}
+
+priv fn fixture(peer: shunt.Identity, dest: str, payload: [u8]) -> std.bytes.Bytes fails { shunt.Error } {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([112u8, 131, 104, 4, 97, 6])
+    shunt.etf.push_pid(mut b, peer, 1, 0)?
+    shunt.etf.push_atom(mut b, "")?
+    shunt.etf.push_atom(mut b, dest)?
+    b.push_byte(131)
+    b.push_bytes(payload)
+    b
+}
+
+test "registered handler receives a generic ETF term, without echo semantics" {
+    let peer = shunt.Identity { name: "peer@127.0.0.1", creation: 7 }
+    let packet = fixture(peer, "raw", [97u8, 23])?
+    provide { TestEcho } {
+        let .Some(r) = reply(packet.view_of(), peer)? else { assert false; return }
+        assert r.view_of()[r.len()-2..r.len()] == [97u8, 23]
+        let missing = fixture(peer, "other", [97u8, 23])?
+        assert reply(missing.view_of(), peer)?.is_none()
+        let extra = fixture(peer, "raw", [97u8, 23, 106])?
+        let bad: Option<Option<std.bytes.Bytes>> = try reply(extra.view_of(), peer)
+        assert bad.is_none()
+    }
+}
+
+test "a handler cannot return multiple ETF terms" {
+    let peer = shunt.Identity { name: "peer@127.0.0.1", creation: 7 }
+    let packet = fixture(peer, "raw", [97u8, 23])?
+    provide { BadOutput } {
+        let bad: Option<Option<std.bytes.Bytes>> = try reply(packet.view_of(), peer)
+        assert bad.is_none()
     }
 }

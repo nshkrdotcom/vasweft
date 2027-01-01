@@ -271,6 +271,30 @@ class Wire(unittest.TestCase):
             sock.sendall(frame(reg("echo", tup(atom("shunt"), atom("echo"), pid(), nested)), 4))
             self.assertEqual(recv_frame(sock, 4), response(tup(atom("shunt"), atom("echo_reply"), nested)))
 
+    def test_two_application_protocols_share_one_session(self):
+        with self.handshake() as sock:
+            # Bare atom, no embedded reply PID, and a different registered name.
+            describe = reg("vasweft_info", atom("describe"))
+            ping = reg("echo", tup(atom("shunt"), atom("ping"), pid()))
+            sock.sendall(frame(describe, 4) + frame(ping, 4))
+            self.assertEqual(recv_frame(sock, 4), response(tup(atom("vasweft"), atom("native"), small(1))))
+            self.assertEqual(recv_frame(sock, 4), response(tup(atom("shunt"), atom("pong"))))
+
+    def test_new_handler_cannot_be_reached_with_stale_creation(self):
+        stale = pid(creation=REMOTE_CREATION - 1)
+        with self.handshake() as sock:
+            sock.sendall(frame(reg("vasweft_info", atom("describe"), stale), 4))
+            self.assertEqual(sock.recv(1), b"")
+
+    def test_handler_rejects_trailing_terms_and_wrong_operation(self):
+        for payload in (atom("describe") + small(1), atom("unknown"), b"m" + u32(100)):
+            with self.handshake() as sock:
+                sock.sendall(frame(reg("vasweft_info", payload), 4))
+                self.assertEqual(sock.recv(1), b"")
+        with self.handshake() as sock:
+            sock.sendall(frame(reg("vasweft_info", atom("describe")), 4))
+            self.assertEqual(recv_frame(sock, 4), response(tup(atom("vasweft"), atom("native"), small(1))))
+
     def test_reject_bad_cookie_then_reconnect(self):
         with self.handshake(wrong_cookie=True): pass
         with self.handshake() as sock:

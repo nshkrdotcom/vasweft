@@ -28,6 +28,10 @@ peers. The native Blood protocol and deterministic network partition/heal and
 replay tests also pass. The outbound-client experiment adds EPMD lookup and a
 Blood-initiated hidden-node request; its suite includes 15 Blood tests, 28
 independent socket tests, and a reverse-direction stock OTP acceptance test.
+Turn 007 passed that reverse-direction live test on WSL2. Turn 008 moves
+application behavior into a supplied `RegisteredHandler` layer and adds a
+second named endpoint. Authoring validation includes 17 Blood tests and 31
+independent socket tests; run the extended live suite against OTP 29.
 See the limitations below before experimenting.
 
 ## Build and test
@@ -83,7 +87,21 @@ after
 end
 ```
 
-Expected: `{:shunt, :echo_reply, %{hello: [1, 2, 3]}}`. The live OTP harness confirms the equivalent nested-payload echo, hidden-node ping and node-down detection. No `rpc`, `GenServer.call`, remote spawn or code loading is supported.
+Expected: `{:shunt, :echo_reply, %{hello: [1, 2, 3]}}`. The live OTP harness confirms the equivalent nested-payload echo, hidden-node ping and node-down detection. The same connection also exposes a deliberately different application protocol:
+
+```elixir
+send({:vasweft_info, node}, :describe)
+receive do
+  {:vasweft, :native, 1} -> :ok
+after
+  5000 -> raise "description timeout"
+end
+```
+
+The native handler receives the bare atom and uses the authenticated control
+sender for its reply; it does not need an embedded PID. Both names are wired
+by the application at compile time. No `rpc`, `GenServer.call`, remote spawn
+or code loading is supported.
 
 ### B. Blood initiates a connection
 
@@ -148,13 +166,22 @@ packages/shunt/lib.blood   EPMD registration, identity, both handshake roles
 packages/shunt/epmd.blood  EPMD lookup
 packages/shunt/probe.blood one-shot registered-name echo request/reply
 packages/shunt/etf.blood   bounded structural ETF scanner, reply encoders
-packages/shunt/dist.blood  pass-through control messages and echo dispatch
+packages/shunt/dist.blood  authenticated envelopes, RegisteredHandler service
+apps/echo/handler.blood    demo echo/ping and info application layer
 apps/echo/main.blood       listener, EPMD lifetime, four scoped session workers
 apps/peer/main.blood       one-shot native TCP client and server
 apps/probe/main.blood      one-shot Erlang-distribution client
 ```
 
-The only common abstraction added is checked framing and byte access; native socket polymorphism comes from Blood itself. No Erlang types or dependency in `packages/vasweft`.
+The shared Vasweft package remains checked framing and byte access; native
+socket polymorphism comes from Blood itself. Shunt now has a shareable
+`RegisteredHandler` service: `accepts` selects registered names and `respond`
+receives borrowed sender/payload bytes for a structurally valid ETF term.
+It returns an optional unversioned ETF reply. The adapter validates that
+reply, bounds the complete frame, and sends it only to the authenticated
+control sender. `apps/echo` wires `echo.handler.Demo` using `provide`. This
+is a synchronous application seam, not a mailbox, actor registry, or generic
+remote call API. No Erlang types or dependency in `packages/vasweft`.
 
 ## Limits / safety
 
@@ -165,7 +192,7 @@ The only common abstraction added is checked framing and byte access; native soc
 - 1 MiB frame limit, 64-level ETF nesting and bounded aggregate arity. No application-level outbound queue. Limits are not a production security audit.
 - ETF is a structural scanner with raw payload preservation, not a complete typed term model or canonicalizing encoder. UTF-8 atoms are length-bounded but not fully semantically validated. Unsupported fun/compressed/record/cache terms are rejected on the echo path. Mandatory flags are advertised to attempt modern OTP negotiation despite this subset; full compatibility is not claimed.
 - The outbound client accepts a matching `SEND` reply for one synthetic PID and binary payload; it does not implement a mailbox, generic requests, or remote process creation. Other control traffic is ignored; the deadline cannot be extended by ticks or unrelated messages.
-- Only named echo and ping requests; unknown destination/control operations are ignored. Modern control PIDs must identify the authenticated node and creation; the embedded reply PID must exactly match the sender. No actual Erlang processes, links, monitors, aliases, remote spawn, fragments, atom caches, or supervision are provided. Node-down detection in the live test is performed by stock OTP when the socket closes.
+- The demo handles named echo/ping and `vasweft_info`; unknown destination/control operations are ignored. Modern control PIDs for handled names must identify the authenticated node and creation; the echo-specific embedded reply PID must exactly match the sender. Handlers run synchronously on a session worker and are not separately deadline-bounded; long/blocking application code can occupy that slot. The service contract does not bound arbitrary handler allocations or confer an independent security sandbox. No actual Erlang processes, links, monitors, aliases, remote spawn, fragments, atom caches, or supervision are provided. Node-down detection in the live test is performed by stock OTP when the socket closes.
 - MD5 is used only because Erlang distribution requires it; it is not a modern security protocol. `std.Redacted` avoids accidental logging; no memory-zeroization promise.
 
 ## References

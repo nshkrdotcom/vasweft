@@ -1,0 +1,49 @@
+{
+  "$schema": "https://raw.githubusercontent.com/hashgraph-online/awesome-blood/main/schema/blood-resource-v1.1.0.schema.json",
+  "specVersion": "1.1.0",
+  "name": "Vasweft",
+  "kind": "package",
+  "summary": "Experimental native Blood building blocks for distributed runtimes, with bounded framing, Erlang distribution interoperability, and simulated networking tests.",
+  "url": "https://github.com/nshkrdotcom/vasweft",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nshkrdotcom/vasweft"
+  },
+  "documentation": "https://github.com/nshkrdotcom/vasweft#readme",
+  "license": "MIT",
+  "blood": {
+    "testedVersions": ["0.0.29"],
+    "notes": "Workspace pins Blood 0.0.29; other compiler versions are not established. Tested on Linux x86-64 (Ubuntu WSL2)."
+  },
+  "platforms": ["linux"],
+  "maturity": "experimental",
+  "topics": [
+    "distributed-systems",
+    "networking",
+    "erlang",
+    "elixir",
+    "interoperability",
+    "simulation",
+    "protocols",
+    "native-code"
+  ],
+  "maintainers": [{ "github": "nshkrdotcom" }],
+  "usage": {
+    "summary": "From the workspace root on Linux, install Blood 0.0.29 and Clang 16 or newer. Python 3 runs the independent wire tests; live acceptance additionally needs Erlang/OTP and Elixir.",
+    "commands": [
+      { "label": "Build, check, test and lint", "command": "bash scripts/build.sh" },
+      { "label": "Independent socket tests", "command": "python3 tests/wire.py" },
+      { "label": "Live Erlang/OTP acceptance", "command": "python3 tests/live.py" }
+    ]
+  },
+  "safety": {
+    "notes": [
+      "Experimental software, not a complete BEAM or production-ready distributed runtime.",
+      "Use IPv4 loopback and disposable cookies only; no TLS or production cluster connections.",
+      "ETF and Erlang distribution support is intentionally limited; the implementation has not undergone a production security audit."
+    ]
+  },
+  "links": [
+    { "label": "Project README and limitations", "url": "https://github.com/nshkrdotcom/vasweft#readme", "kind": "documentation" }
+  ]
+}

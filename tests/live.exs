@@ -33,6 +33,15 @@ after
   5000 -> raise "echo timeout"
 end
 
+# A second application protocol uses a bare atom, not the echo convention.
+send({:vasweft_info, target}, :describe)
+receive do
+  {:vasweft, :native, 1} -> IO.puts("OTP named handler OK")
+  other -> raise "unexpected description: #{inspect(other)}"
+after
+  5000 -> raise "named handler timeout"
+end
+
 if System.get_env("SHUNT_EXPECT_DOWN") == "1" do
   IO.puts("VASWEFT_WAITING_FOR_DOWN")
   receive do

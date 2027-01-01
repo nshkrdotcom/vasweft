@@ -1,0 +1,63 @@
+namespace echo.handler
+
+/// Application-specific behavior lives here, not in the distribution package.
+/// The same endpoint can expose distinct message conventions per name.
+pub layer Demo: shunt.dist.RegisteredHandler {
+    fn accepts(destination: [u8]) -> bool {
+        destination == std.bytes.of_str("echo").view_of() || destination == std.bytes.of_str("vasweft_info").view_of()
+    }
+    fn respond(destination: [u8], sender: [u8], payload: [u8]) -> Option<std.bytes.Bytes> fails { shunt.Error, vasweft.Error } {
+        if destination == std.bytes.of_str("vasweft_info").view_of() {
+            // This protocol deliberately has no shunt tuple or embedded PID.
+            let c = vasweft.Cursor {}
+            if shunt.etf.atom(mut c, payload)? != std.bytes.of_str("describe").view_of() || c.pos != payload.len() { fail shunt.Error.Malformed }
+            let out = std.bytes.Bytes.new()
+            shunt.etf.push_small_tuple(mut out, 3)
+            shunt.etf.push_atom(mut out, "vasweft")?
+            shunt.etf.push_atom(mut out, "native")?
+            shunt.etf.push_small_int(mut out, 1)
+            return .Some(out)
+        }
+        let c = vasweft.Cursor {}
+        let n = shunt.etf.tuple_arity(mut c, payload)?
+        if n != 3 && n != 4 { fail shunt.Error.Malformed }
+        if shunt.etf.atom(mut c, payload)? != std.bytes.of_str("shunt").view_of() { fail shunt.Error.Malformed }
+        let verb = shunt.etf.atom(mut c, payload)?
+        let embedded = shunt.etf.pid(mut c, payload)?
+        if embedded != sender { fail shunt.Error.Malformed }
+        let out = std.bytes.Bytes.new()
+        if n == 3 && verb == std.bytes.of_str("ping").view_of() {
+            shunt.etf.push_small_tuple(mut out, 2)
+            shunt.etf.push_atom(mut out, "shunt")?
+            shunt.etf.push_atom(mut out, "pong")?
+        } else if n == 4 && verb == std.bytes.of_str("echo").view_of() {
+            let term = shunt.etf.term(mut c, payload)?
+            shunt.etf.push_small_tuple(mut out, 3)
+            shunt.etf.push_atom(mut out, "shunt")?
+            shunt.etf.push_atom(mut out, "echo_reply")?
+            out.push_bytes(term)
+        } else { fail shunt.Error.Malformed }
+        if c.pos != payload.len() { fail shunt.Error.Malformed }
+        .Some(out)
+    }
+}
+
+test "probe exchange over simulated TCP preserves payload" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, Demo } {
+        std.sim.Env.seed(79)
+        let local = shunt.Identity { name: "probe@127.0.0.1", creation: 42 }
+        let text = [65u8, 0, 255]
+        let (a, b) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move a)
+        defer std.sys.Net.close_quiet(move b)
+        let req = shunt.probe.request(local, "echo", text)?
+        vasweft.send_frame(a, .Long, req.view_of())?
+        let received = vasweft.recv_frame(b, .Long)?
+        let .Some(reply) = shunt.dist.reply(received.view_of(), local)? else { assert false; return }
+        vasweft.send_frame(b, .Long, reply.view_of())?
+        let response = vasweft.recv_frame(a, .Long)?
+        assert shunt.probe.check_reply(response.view_of(), local, text)?
+        let wrong = shunt.Identity { name: "probe@127.0.0.1", creation: 43 }
+        assert !shunt.probe.check_reply(response.view_of(), wrong, text)?
+    }
+}
