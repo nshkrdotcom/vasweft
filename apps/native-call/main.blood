@@ -4,10 +4,22 @@ pub fn status_name(status: vasweft_rpc.message.Status) -> str {
     match status { .Completed => "ok", .ApplicationError => "application-error", .Rejected => "rejected", .Stale => "stale", .Busy => "busy", .Unknown => "unknown" }
 }
 
-priv fn run_calls(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.os.Errno, vasweft.Error, vasweft_rpc.Error, std.tasks.Timeout } {
+priv fn run_calls(args: Vec<str>, health: vasweft_rpc.client.HealthLimits) -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.os.Errno, vasweft.Error, vasweft_rpc.Error, std.tasks.Timeout } {
     let local = vasweft_identity.reference.identity_from_entropy(args[1], std.sys.Random.bytes(16)?.view_of()) ?? { fail vasweft.Error.Invalid }
     let address = std.sys.SocketAddr.parse(args[3])?
-    let session = vasweft_rpc.client.connect(address, local, args[2], 5000)?
+    if args[0] == "direct" {
+        let peer = vasweft_rpc.client.Peer { name: args[2].clone(), address }
+        let outcome = match move peer.connect(local, 5000, vasweft_rpc.message.MAX_IN_FLIGHT, health) {
+            .Ok(connection) => match connection.call_named(args[4], std.bytes.of_str(args[5]).view_of(), 10000) {
+                .NotResolved(cause) => vasweft_service.rejected(cause),
+                .Invoked(result) => result
+            },
+            .Err(cause) => vasweft_service.rejected(cause)
+        }
+        std.sys.Stdio.write_out("${status_name(vasweft_rpc.status(outcome))} ${outcome.payload().to_str()?}\n")?
+        return 0
+    }
+    let session = vasweft_rpc.client.connect(address, local, args[2], 5000, vasweft_rpc.message.MAX_IN_FLIGHT, health)?
     let result = vasweft_rpc.client.Connection.with_running(move session) { running =>
         let completed: Option<u8> = try call_session(running, args)
         completed
@@ -80,6 +92,16 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.
     if mode == "ref" && args.len() != 5 { return 2 }
     if mode == "invoke-ref" && args.len() != 9 { return 2 }
     if (mode == "call" || mode == "arrivals") && (args.len() < 6 || args.len() % 2 != 0 || args.len() > 4 + 2 * vasweft_rpc.message.MAX_IN_FLIGHT) { return 2 }
-    if mode != "ref" && mode != "invoke-ref" && mode != "call" && mode != "arrivals" { return 2 }
-    provide { std.tasks.PoolTasks } { run_calls(args)? }
+    if mode == "direct" && args.len() != 6 { return 2 }
+    if mode != "ref" && mode != "invoke-ref" && mode != "call" && mode != "arrivals" && mode != "direct" { return 2 }
+    let read_ms: Option<u64> = try std.num.parse_u64(std.sys.Env.var("VASWEFT_RPC_READ_MS") ?? "30000")
+    let write_ms: Option<u64> = try std.num.parse_u64(std.sys.Env.var("VASWEFT_RPC_WRITE_MS") ?? "10000")
+    let in_flight_ms: Option<u64> = try std.num.parse_u64(std.sys.Env.var("VASWEFT_RPC_IN_FLIGHT_MS") ?? "30000")
+    let .Some(read) = read_ms else { return 2 }
+    let .Some(write) = write_ms else { return 2 }
+    let .Some(in_flight) = in_flight_ms else { return 2 }
+    let max = (std.i64.MAX / 1000000).to_u64()
+    if read == 0 || write == 0 || in_flight == 0 || read > max || write > max || in_flight > max { return 2 }
+    let health = vasweft_rpc.client.HealthLimits { read_ms: read.to_i64(), write_ms: write.to_i64(), in_flight_ms: in_flight.to_i64() }
+    provide { std.tasks.PoolTasks } { run_calls(args, health)? }
 }

@@ -14,7 +14,7 @@ test "stamped topology rejects reordered observations and keeps uncertainty sepa
     let .Some(view) = s.at(slot) else { assert false; return }
     let epoch = view.epoch
     let .Some(initial) = s.issue(slot, epoch) else { assert false; return }
-    let events = s.apply(initial, observation(1, 1, 1))
+    let events = s.apply(initial, observation(1, 1, 1), 0)
     assert events.len() == 2 && candidates(s.views(), "work").len() == 1
     let revision = 1u64
     let incarnation = 1u64
@@ -24,17 +24,17 @@ test "stamped topology rejects reordered observations and keeps uncertainty sepa
         let .Some(fresh) = s.issue(slot, epoch) else { assert false; return }
         let action = tape.pick(5)
         if action == 0 {
-            let events = s.apply(fresh, .Unreachable)
+            let events = s.apply(fresh, .Unreachable, 0)
             for event in events { assert event.kind != .EndpointRetired && event.kind != .EndpointInvalidated }
             reachable = false
         } else if action == 1 {
             // Older revision from the same incarnation cannot change routes.
-            let events = s.apply(fresh, observation(incarnation, revision - 1, 0))
+            let events = s.apply(fresh, observation(incarnation, revision - 1, 0), 0)
             assert events.is_empty()
         } else if action == 2 {
             incarnation += 1
             revision = 1
-            let events = s.apply(fresh, observation(incarnation, revision, revision))
+            let events = s.apply(fresh, observation(incarnation, revision, revision), 0)
             let invalidated = false
             let changed = false
             for event in events {
@@ -45,10 +45,10 @@ test "stamped topology rejects reordered observations and keeps uncertainty sepa
             reachable = true
         } else {
             revision += 1
-            let _ = s.apply(fresh, observation(incarnation, revision, revision))
+            let _ = s.apply(fresh, observation(incarnation, revision, revision), 0)
             reachable = true
         }
-        let events = s.apply(old, observation(9000 + seed % 100, 1, 1))
+        let events = s.apply(old, observation(9000 + seed % 100, 1, 1), 0)
         assert events.is_empty()
         let routes = candidates(s.views(), "work")
         assert routes.len() == (if reachable { 1u64 } else { 0u64 })
@@ -60,7 +60,7 @@ test "stamped topology rejects reordered observations and keeps uncertainty sepa
     let .Some(old) = s.issue(slot, epoch) else { assert false; return }
     let (new_slot, _) = s.configure(peer(1002))?
     assert slot == new_slot
-    assert s.apply(old, observation(1000, 1, 1)).is_empty()
+    assert s.apply(old, observation(1000, 1, 1), 0).is_empty()
     assert candidates(s.views(), "work").is_empty()
     let .Some(updated) = s.at(slot) else { assert false; return }
     assert updated.epoch != epoch && updated.reachability == .Pending
@@ -101,9 +101,9 @@ test "observation attempts cannot cross topology owners" {
     let .Some(vb) = b.at(0) else { assert false; return }
     let .Some(foreign) = a.issue(0, va.epoch) else { assert false; return }
     let .Some(own) = b.issue(0, vb.epoch) else { assert false; return }
-    b.apply(foreign, observation(1, 1, 1))
+    b.apply(foreign, observation(1, 1, 1), 10)
     assert b.candidates("work").is_empty() && b.unique("work") is .Incomplete
-    b.apply(own, observation(2, 1, 1))
+    b.apply(own, observation(2, 1, 1), 20)
     assert b.candidates("work").len() == 1
     assert b.candidates("work")[0].endpoint.node.incarnation.low == 2
     assert a.candidates("work").is_empty()
@@ -134,7 +134,7 @@ priv fn gated_retarget() -> bool needs { std.tasks.Tasks } fails { Error } {
                     let address = view.peer.locator
                     defer { let _ = retired.try_send(address) }
                     if current.issue(slot, view.epoch) is .Some(attempt) {
-                        current.apply(attempt, observation(address, 1, 1))
+                        current.apply(attempt, observation(address, 1, 1), address)
                     }
                     let _ = entered.try_send(address)
                     let _ = try hold.recv()
@@ -163,4 +163,29 @@ test "retarget joins an active observer before replacing its locator" {
 @timeout(ms: 10000)
 test "native retarget joins an active observer before replacing its locator" {
     provide { std.tasks.PoolTasks } { assert gated_retarget()? }
+}
+
+@tag("topology_property")
+test "confirmation freshness changes without a catalog revision or journal event" {
+    let s = state<u64>(1)?
+    let (slot, _) = s.configure(peer(7))?
+    let .Some(initial) = s.at(slot) else { assert false; return }
+    let epoch = initial.epoch
+    let .Some(first) = s.issue(slot, epoch) else { assert false; return }
+    assert s.apply(first, observation(1, 1, 1), 10).len() == 2
+    let .Some(old) = s.issue(slot, epoch) else { assert false; return }
+    let .Some(fresh) = s.issue(slot, epoch) else { assert false; return }
+    assert s.apply(fresh, observation(1, 1, 1), 20).is_empty()
+    assert s.apply(old, observation(1, 2, 2), 30).is_empty()
+    let .Some(view) = s.at(slot) else { assert false; return }
+    assert view.confirmed_at_ns == .Some(20u64)
+    let .Some(regressed) = s.issue(slot, epoch) else { assert false; return }
+    assert s.apply(regressed, observation(1, 0, 0), 40).is_empty()
+    let .Some(failed) = s.issue(slot, epoch) else { assert false; return }
+    assert s.apply(failed, .Unreachable, 50).len() == 1
+    let .Some(view) = s.at(slot) else { assert false; return }
+    assert view.confirmed_at_ns == .Some(20u64) && view.reachability == .Unreachable
+    let _ = s.configure(peer(8))?
+    let .Some(view) = s.at(slot) else { assert false; return }
+    assert view.confirmed_at_ns.is_none() && view.catalog.is_some()
 }

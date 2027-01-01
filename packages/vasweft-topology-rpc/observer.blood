@@ -8,16 +8,19 @@ pub struct ObserveLimits {
     pub connect_ms: i64 = 2000,
     pub watch_ms: u32 = 1000,
     pub budget_ms: i64 = 3000,
+    /// Require successful watch progress across this stable interval.
+    pub stable_ms: u64 = 1000,
     pub min_retry_ms: u64 = 100,
     pub max_retry_ms: u64 = 3000
 }
 priv fn valid(l: ObserveLimits) -> bool {
     l.connect_ms > 0 && l.connect_ms <= 30000 && l.watch_ms > 0 && l.watch_ms <= vasweft_service.MAX_WATCH_MS &&
-    l.budget_ms > l.watch_ms.to_i64() && l.budget_ms <= 30000 && l.min_retry_ms > 0 && l.min_retry_ms <= l.max_retry_ms && l.max_retry_ms <= 60000
+    l.stable_ms > 0 && l.stable_ms <= 60000 && l.budget_ms > l.watch_ms.to_i64() && l.budget_ms <= 30000 && l.min_retry_ms > 0 && l.min_retry_ms <= l.max_retry_ms && l.max_retry_ms <= 60000
 }
 priv fn report(t: vasweft_topology.Topology<std.sys.SocketAddr>, slot: u64, epoch: u64, health: vasweft_topology.Health) -> bool {
+    if std.tasks.scope_cancelled() { return false }
     let .Some(probe) = t.issue(slot, epoch) else { return false }
-    t.apply(probe, health)
+    t.apply(probe, health, std.perf.now_ns())
     true
 }
 /// A successful connection retains its own watch revision. Reconnection must
@@ -28,24 +31,29 @@ priv fn watch_session(t: vasweft_topology.Topology<std.sys.SocketAddr>, slot: u6
         .Err(cause) => { let _ = report(t, slot, epoch, catalog_failure(cause)); return false }
     }
     if !report(t, slot, epoch, .Observed(vasweft_topology.Catalog { owner: session.peer_identity(), snapshot: initial.clone() })) { return false }
-    let revision = initial.revision
+    let confirmed = initial.clone()
+    let owner = session.peer_identity()
+    let started = std.perf.now_ns()
+    let healthy = false
     while !std.tasks.scope_cancelled() {
-        let .Some(probe) = t.issue(slot, epoch) else { return true }
-        match session.watch(revision, limits.watch_ms, limits.budget_ms) {
-            .Ok(.Changed(snapshot)) => {
-                revision = snapshot.revision
-                t.apply(probe, .Observed(vasweft_topology.Catalog { owner: session.peer_identity(), snapshot }))
-            },
+        let .Some(probe) = t.issue(slot, epoch) else { return healthy }
+        let changed = session.watch(confirmed.revision, limits.watch_ms, limits.budget_ms)
+        if std.tasks.scope_cancelled() { return healthy }
+        match changed {
+            .Ok(.Changed(snapshot)) => { confirmed = snapshot.clone() },
             .Ok(.Unchanged(_)) => {},
             .Err(cause) => {
-                // Watch saturation is not application admission failure;
-                // neither an absent reply nor a refusal is a fresh catalog.
-                t.apply(probe, catalog_failure(cause))
-                return true
+                // A successful handshake and catalog alone are not healthy
+                // progress. Repeated Busy/drop must retain growing backoff.
+                t.apply(probe, catalog_failure(cause), std.perf.now_ns())
+                return healthy
             }
         }
+        // Equal revision confirms the same catalog without a journal event.
+        t.apply(probe, .Observed(vasweft_topology.Catalog { owner: owner.clone(), snapshot: confirmed.clone() }), std.perf.now_ns())
+        if std.perf.now_ns() - started >= limits.stable_ms * 1000000 { healthy = true }
     }
-    true
+    healthy
 }
 
 priv fn connect_and_watch(t: vasweft_topology.Topology<std.sys.SocketAddr>, slot: u64, view: vasweft_topology.View<std.sys.SocketAddr>, local: vasweft_identity.reference.Identity, limits: ObserveLimits) -> bool needs { std.tasks.Tasks, std.sys.Net } {
@@ -61,13 +69,15 @@ priv fn retry(t: vasweft_topology.Topology<std.sys.SocketAddr>, slot: u64, view:
     let delay = limits.min_retry_ms
     let attempt = 0u64
     while !std.tasks.scope_cancelled() {
-        if connect_and_watch(t, slot, view, local, limits) { delay = limits.min_retry_ms }
+        let healthy = connect_and_watch(t, slot, view, local, limits)
+        if std.tasks.scope_cancelled() { return }
+        delay = retry_base(delay, healthy, limits)
         let slack = limits.max_retry_ms - delay
         let spread = std.num.min(delay / 4, slack)
         let jitter = (local.incarnation.low % 65521 + view.epoch % 65521 + slot * 37 + attempt % 65521) % (spread + 1)
         let slept: Option<()> = try std.tasks.sleep(std.time.millis((delay + jitter).to_i64()))
         if slept.is_none() { return }
-        if delay < limits.max_retry_ms { delay = std.num.min(limits.max_retry_ms, delay * 2) }
+        delay = retry_next(delay, limits)
         attempt = (attempt + 1) % 65521
     }
 }
@@ -80,4 +90,20 @@ pub fn run(t: vasweft_topology.Topology<std.sys.SocketAddr>, local: vasweft_iden
             let _ = t.drive_slot(driver, i, { current, slot, view => retry(current, slot, view, local, limits) })
         })
     }?
+}
+
+priv fn retry_base(delay: u64, healthy: bool, limits: ObserveLimits) -> u64 {
+    if healthy { limits.min_retry_ms } else { delay }
+}
+priv fn retry_next(delay: u64, limits: ObserveLimits) -> u64 { std.num.min(limits.max_retry_ms, delay * 2) }
+
+test "observer failures preserve exponential backoff until stable watch progress" {
+    let l = ObserveLimits { min_retry_ms: 100, max_retry_ms: 350 }
+    let delay = l.min_retry_ms
+    for expected in [100u64, 200, 350, 350] {
+        delay = retry_base(delay, false, l)
+        assert delay == expected
+        delay = retry_next(delay, l)
+    }
+    assert retry_base(delay, true, l) == 100
 }

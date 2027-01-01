@@ -72,10 +72,11 @@ pub fn Topology.issue<A: std.Clone + std.Eq + std.Portable + std.Storable>(t: To
     let .Some(probe) = t.shared.with { mut shared => shared.state.issue(slot, epoch) } else { return .None }
     .Some(Attempt<A> { owner: t.id, probe })
 }
-pub fn Topology.apply<A: std.Clone + std.Eq + std.Portable + std.Storable>(t: Topology<A>, attempt: Attempt<A>, health: Health) {
+pub fn Topology.apply<A: std.Clone + std.Eq + std.Portable + std.Storable>(t: Topology<A>, attempt: Attempt<A>, health: Health, confirmed_at_ns: u64) {
     if attempt.owner != t.id { return }
     let wake = t.shared.with { mut shared =>
-        let events = shared.state.apply(attempt.probe, health)
+        if std.tasks.scope_cancelled() { return Option<std.sync.Shared<std.sync.WaitFlag>>.None }
+        let events = shared.state.apply(attempt.probe, health, confirmed_at_ns)
         append(mut shared, events, t.history)
     }
     notify(move wake)

@@ -230,14 +230,17 @@ priv layer BoundaryProbe(owner: vasweft_identity.reference.Identity): Remote {
 }
 
 test "independent remote layers share exact reference and byte bounds" {
+    assert !valid_budget_ms(0) && !valid_budget_ms(-1) && !valid_budget_ms(std.i64.MAX)
+    assert valid_budget_ms(std.i64.MAX / 1000000)
     let owner = test_identity("projection")
     provide { BoundaryProbe(owner), std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, std.tasks.Tasks.Deterministic } {
         std.sim.Env.seed(76)
-        assert resolve_remote("alias").is_none()
-        assert resolve_remote("foreign").is_none()
-        assert resolve_remote("zero").is_none()
-        assert resolve_remote("").is_none()
-        let .Some(ref) = resolve_remote("work") else { assert false; return }
+        assert resolve_remote("work", 0).is_none()
+        assert resolve_remote("alias", 1000).is_none()
+        assert resolve_remote("foreign", 1000).is_none()
+        assert resolve_remote("zero", 1000).is_none()
+        assert resolve_remote("", 1000).is_none()
+        let .Some(ref) = resolve_remote("work", 1000) else { assert false; return }
         let foreign = vasweft_identity.reference.Endpoint { node: test_identity("projection", 2), name: "work", generation: 1 }
         let invalid = vasweft_identity.reference.Endpoint { node: owner.clone(), name: "work", generation: 0 }
         assert invoke_remote(foreign, [], 1000) is .RejectedBeforeAdmission { cause: .Stale }
@@ -270,4 +273,54 @@ test "local named admission never redirects a retained exact reference" {
     assert current.generation != old.generation
     assert n.admit(old, |_binding| 0u64) is .Err(.Stale)
     assert n.admit_named("work", |_binding, selected| selected == current) is .Ok(true)
+}
+
+/// Actual native cancellation is observable through scope_cancelled; the VM
+/// does not implement that primitive. This layer would signal if a cancelled
+/// projection or local binding callback were entered.
+priv layer GatedBoundary(owner: vasweft_identity.reference.Identity, entered: std.sync.Channel<bool>, gate: std.sync.Channel<bool>): Remote {
+    fn identity() -> vasweft_identity.reference.Identity { owner.clone() }
+    fn resolve(name: str) -> Option<vasweft_identity.reference.Endpoint> {
+        let _ = entered.try_send(true)
+        if name == "blocked" { let _ = gate.recv_timeout(5000000000) }
+        .Some(vasweft_identity.reference.Endpoint { node: owner.clone(), name: name.clone(), generation: 1 })
+    }
+    fn invoke(_endpoint: vasweft_identity.reference.Endpoint, _payload: [u8]) -> Outcome {
+        let _ = entered.try_send(true)
+        completed(std.bytes.Bytes.new())
+    }
+}
+
+@tag("local_execution")
+test "cancelled projection and typed admission do not enter a callback" {
+    provide { std.tasks.PoolTasks } {
+        let owner = test_identity("cancel-boundary")
+        let n = node<Direct>(owner, 1)?
+        defer Node.close(move n)
+        let lease = n.register("work", Direct {})?
+        defer EndpointLease.retire(move lease)
+        let ref = lease.reference()
+        let entered = std.sync.Channel.new<bool>(8)
+        defer { entered.close(); std.sync.Channel.release(move entered) }
+        let gate = std.sync.Channel.new<bool>(1)
+        defer { gate.close(); std.sync.Channel.release(move gate) }
+        provide { GatedBoundary(owner, entered, gate) } {
+            let cancelled = scope {
+                let task = fork { () }
+                std.tasks.Task.cancel(move task)
+                let exact = n.admit(ref, |_binding| { let _ = entered.try_send(true); 1u64 })
+                let named = n.admit_named("work", |_binding, _selected| { let _ = entered.try_send(true); 1u64 })
+                std.tasks.scope_cancelled() && exact is .Err(.Cancelled) && named is .Err(.Cancelled) &&
+                    n.watch(1, 100) is .Err(.Cancelled) && resolve_remote("work", 2000).is_none() &&
+                    invoke_remote(ref, [], 2000) is .RejectedBeforeAdmission { cause: .Cancelled }
+            }
+            assert cancelled && entered.try_recv().is_err()
+            assert n.admit(ref, |_binding| 2u64) is .Ok(2u64)
+            // A resolver which waits on a cancellation-aware gate is bounded
+            // by the selected projection budget, not the 5s gate timeout.
+            assert resolve_remote("blocked", 100).is_none()
+            assert resolve_remote("work", 2000).is_some()
+            assert invoke_remote(ref, [], 2000) is .Confirmed { .. }
+        }
+    }
 }

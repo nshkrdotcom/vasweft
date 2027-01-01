@@ -34,7 +34,7 @@ fn run() -> bool needs { std.tasks.Tasks } fails { vasweft_identity.endpoint.Err
                 let _ = t.drive_slot(driver, 0, { current, slot, view =>
                     if current.issue(slot, view.epoch) is .Some(attempt) {
                         let result = if view.peer.locator == .Original { first.clone() } else { second.clone() }
-                        current.apply(attempt, result)
+                        current.apply(attempt, result, 0)
                     }
                 })
             }?
@@ -48,7 +48,7 @@ fn run() -> bool needs { std.tasks.Tasks } fails { vasweft_identity.endpoint.Err
         t.configure(peer(.Replacement))?
         if !t.await_initial(2000) { return false }
         // A delayed result from the retired locator cannot restore its route.
-        t.apply(delayed, first)
+        t.apply(delayed, first, 0)
         let .Unique(fresh) = t.unique("measure") else { return false }
         if fresh.peer.locator != .Replacement || fresh.endpoint.generation != next || fresh.endpoint == old.endpoint { return false }
         let .Events(events) = sub.poll(t) else { return false }

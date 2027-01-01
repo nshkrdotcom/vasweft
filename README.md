@@ -205,7 +205,7 @@ registry lock, then runs an application-selected typed callback outside that
 lock under a scoped admission permit. Retain must be nonblocking and must not
 reenter the node; release runs outside the lock. Retirement fences future
 admission, but the old resource remains owned until admitted callbacks end.
-Cancellation observed before binding selection rejects admission as Unavailable;
+Cancellation observed before binding selection rejects admission as Cancelled;
 cancellation after selection is not rollback. The retained binding and execution
 permit are released when the admitted callback unwinds. For owner-local logical
 selection, `Node.admit_named<B,T>` atomically selects the current registration,
@@ -238,7 +238,12 @@ projection built on typed admission. Both native TCP and Shunt use
 owner, nonzero generation, request length and response length, including
 custom `Remote` layers that do not use `Node`. A completed oversized response
 is uncertain, not rejected before admission. The layer still owns atomic
-binding admission; the shared boundary applies the caller's work deadline.
+binding admission; the shared boundary applies the projection's selected work
+budget to resolution and invocation. A custom layer must keep identity reads
+nonblocking. Native listeners select `Limits.work_ms`; Shunt callers provide
+`shunt_runtime.Projection(work_ms)` independently. This is a cooperative task
+deadline, not preemption of arbitrary application code. The application selects
+its worker reply budget independently of transport work budgets.
 Remote projections encode outcomes; typed local computation never constructs one.
 
 Native protocol v1 uses a four-byte bounded length frame, `VW` version 1,
@@ -249,24 +254,58 @@ bounded watches identify registration changes. Disabled observation is a
 rejection, not an empty catalog. `Session.catalog`, `Session.watch` and
 `Session.resolve_endpoint` return typed results: an unavailable reply is not
 remote rejection or saturation. The TCP observation adapter withdraws routes
-on an unavailable stream or reply rather than reporting catalog refusal.
+on an unavailable stream or reply rather than reporting catalog refusal. A
+continuous observer does not publish a new failure observation when its own
+cancellation has already been observed. Initial catalog success does not reset
+retry delay: a valid watch response after the selected stable interval does.
+Valid unchanged replies refresh `View.confirmed_at_ns` (local monotonic time)
+without catalog or journal changes. It is last confirmation, not membership
+or a wall-clock timestamp; retargeting clears it and unreachability retains it.
 Session clients own pending tickets; `wait` or `abandon` consumes each one.
 `Ticket.wait` returns a received wire response or local uncertainty
 (`Deadline` or `Interrupted`); `Session.invoke` preserves these separately
 from a received `Unknown` (`Remote`). Raw batch output still synthesizes
 `Unknown` for noncompletion. Abandoning or timing out a ticket does not cancel
 remote work or free its correlation slot until the reply arrives or the
-session closes.
+session closes. Observed native cancellation before enqueue rejects with
+`Cancelled` without consuming a correlation ID or sending a frame (including
+raw `submit` and `batch`). Cancellation racing actual admission is not rollback.
+`scope_cancelled` is not implemented by the pinned BIR VM; these cancellation
+guards are qualified on the native engine.
 Arrival order is not operation order. The client validates millisecond budgets
 before converting to signed nanoseconds. Default
 limits: 16 connection owners, 8 workers per connection, 32 global execution
-permits, 32 pending requests, 8 watchers when selected, 30 s idle and 10 s work/write budgets.
+permits, 32 pending requests, 8 watchers when selected, 30 s server idle and
+independent 10 s server work and frame-write budgets. Per connection, short
+Resolve/Catalog controls have a bounded 32-frame lane and their own worker;
+watch has a separate one-frame lane and worker. The default 32-frame output
+queue never blocks reply producers: a full queue retires the whole connection,
+including its admitted tasks, instead of silently dropping a correlated reply.
+Queued bytes are bounded by frame count times the maximum encoded packet, plus
+active producers/writer and OS socket buffers. A transient full output queue
+can shed a healthy peer; this is a selected fail-closed overload policy.
+The `stateless-service` example accepts optional connection-count, output-frame
+count and write-millisecond arguments for controlled pressure experiments. Client `HealthLimits` independently selects
+30 s complete-frame read, 10 s complete-frame write and 30 s oldest unresolved
+reservation by default. The latter includes local queue residence and abandoned
+tickets even if other replies arrive. Any limit retires the entire session:
+no ID recycling, retry or silent loss. A healthy but idle client also retires
+when its read deadline expires; there is no heartbeat. The native-call tool
+selects these limits with `VASWEFT_RPC_READ_MS`, `VASWEFT_RPC_WRITE_MS` and
+`VASWEFT_RPC_IN_FLIGHT_MS` (positive milliseconds). These are cooperative
+native cancellation policies, not hard real-time or end-to-end call deadlines.
 The caller owns listeners and leases and joins their scopes. For ordinary client
 composition, `connect` returns a linear `Connection`, which owns the
-handshaken socket but no pending-request state. Consume it using
+handshaken socket but no pending-request state. `Peer.connect` offers the same
+linear owner as a typed result, distinguishing invalid configuration, wrong
+peer identity (`Stale`), observed cancellation, deadline, invalid reply, and unavailable transport.
+Topology and both exchange modes use this boundary. For multiplexing consume it using
 `vasweft_rpc.client.Connection.with_running(move connection) { running => ... }`,
-which creates a single pump, cancels and joins it, and closes the socket before
-returning. The callback borrows the sealed `Session`; `peer_identity()` returns
+which transfers the linear socket to a single pump. Reader, writer and
+oldest-in-flight monitor share its scope; retirement closes admission, completes
+unresolved tickets as interruption, discards unsent frames and joins pump tasks
+before the owner closes the socket, even if the borrowing callback continues.
+The enclosing scope joins the pump before disposing session state. The callback borrows the sealed `Session`; `peer_identity()` returns
 a value copy. Pump start, stop and session disposal are private. An unused
 connection can be consumed by `Connection.close`. The callback must consume or
 transfer its independently owned tickets and return failures as values. A
@@ -274,10 +313,25 @@ pending transferred ticket returns `Err(.Interrupted)` when the connection
 ends, unless a reply has already arrived. Use `Session.resolve_endpoint` to
 retain an exact reference, `Session.invoke` for that reference, or
 `Session.invoke_named` to resolve once and call within the same live scope.
-The one-connection `invoke_named` convenience delegates to the same contract.
+For one-shot work, `Connection.call_named` consumes the owned connection and
+returns `NamedResult.NotResolved(cause)` or `NamedResult.Invoked(outcome)`.
+It resolves once, then invokes the exact reference directly on that stream,
+with no pump, ticket queues or correlation table. `invoke_named` and
+`invoke_exact` use this sequential exchange; the `native-call direct` example
+selects it explicitly. Each exchange is bounded by the strictest of its caller,
+read, write and in-flight limits, conservatively applied to the whole exchange.
+Wrong reply ID or generation retires the stream; any failure after possible
+call transmission is uncertain. No retry or resynchronization.
 Resolution failure is before application admission; native v1's generic
 negative response does not distinguish absence from refused disclosure.
-Each phase has its own budget. No implicit rediscovery or replay.
+Each phase (dial, handshake, read-only resolution, application reply) has its
+own budget; this convenience does not promise a single end-to-end deadline.
+Cancellation observed before a new phase prevents that phase from submitting
+work. Native v1 and Shunt retain their original wire-status mappings. No implicit
+rediscovery or replay. The cluster job/relay example identifies a downstream
+refusal as an outer application failure with service/stage/cause; a downstream
+uncertain outcome stays uncertain. It does not imply the outer handler was
+never admitted.
 
 Both native RPC and
 Shunt serialize only the blocking accept on each listener; accepted connections
@@ -285,7 +339,11 @@ retain concurrent independent owners.
 
 Known pre-admission rejection, completed application failure and uncertainty are
 different outcomes. Timeout or lost reply is never proof of no execution, and
-there is no automatic replay. Identity is not authentication. No durability,
+there is no automatic replay. Identity is not authentication. Native v1 is plaintext, its hello is unauthenticated,
+and the expected peer name is only a logical fence. Use only controlled networks
+and trusted peers; no confidentiality, authenticated identity or authorization
+is provided by native RPC. Do not expose the listeners to untrusted networks.
+No durability,
 replication, consensus, universal runtime builder or process-crash isolation is
 provided. `vendor/pulse/UPSTREAM.md` records the exact optional upstream source.
 

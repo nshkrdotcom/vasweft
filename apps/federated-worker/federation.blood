@@ -15,8 +15,8 @@ pub fn config(alive: str, host: str) -> Option<Config> needs { std.sys.Env } {
     if secret.len() == 0 || secret.len() > 255 || p == 0 || p > 65535 || alive.len() == 0 || host != "127.0.0.1" { return .None }
     .Some(Config { alive: alive.clone(), host: host.clone(), cookie: std.Redacted.new(move secret), epmd_port: p.to_u16() })
 }
-priv fn projection(listener: shunt.host.Listener, cookie: std.Redacted<str>) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, vasweft_service.Remote } {
-    provide { shunt_runtime.Projection, shunt.host.Quiet } {
+priv fn projection(listener: shunt.host.Listener, cookie: std.Redacted<str>, work_ms: i64) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, vasweft_service.Remote } {
+    provide { shunt_runtime.Projection(work_ms), shunt.host.Quiet } {
         let result: Option<()> = try listener.run(cookie)
         if result.is_none() && !std.tasks.scope_cancelled() {
             let _ = std.sys.Stdio.write_out("shunt projection stopped; native host remains available\n") ?? ()
@@ -26,13 +26,14 @@ priv fn projection(listener: shunt.host.Listener, cookie: std.Redacted<str>) nee
 
 /// Loopback-only Shunt registration. Loss of EPMD retires the Shunt projection;
 /// it does not stop the native listener or destroy the shared execution host.
-pub fn serve(listener: std.os.Fd, config: Config, port: u16) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, vasweft_service.Remote } fails { std.sys.IoError, shunt.Error, vasweft.Error, std.tasks.Timeout, vasweft_rpc.Error } {
+pub fn serve(listener: std.os.Fd, config: Config, port: u16, native_limits: vasweft_rpc.Limits, shunt_work_ms: i64) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, vasweft_service.Remote } fails { std.sys.IoError, shunt.Error, vasweft.Error, std.tasks.Timeout, vasweft_rpc.Error } {
+    if !vasweft_service.valid_budget_ms(shunt_work_ms) { fail vasweft_rpc.Error.Configuration }
     let dist = shunt.host.open(config.alive, config.host, config.epmd_port)?
     defer shunt.host.Listener.close(move dist)
     std.sys.Stdio.write_out("ready:$port\nshunt:${dist.identity.name}\n")?
     scope {
-        let pump = fork { projection(dist, config.cookie) }
+        let pump = fork { projection(dist, config.cookie, shunt_work_ms) }
         defer std.tasks.Task.cancel(move pump)
-        provide { vasweft_service.Catalog.Disabled } { vasweft_rpc.serve(listener, vasweft_rpc.Limits {})? }
+        provide { vasweft_service.Catalog.Disabled } { vasweft_rpc.serve(listener, native_limits)? }
     }
 }

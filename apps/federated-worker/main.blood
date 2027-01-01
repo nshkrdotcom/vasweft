@@ -6,7 +6,7 @@ priv layer Ledger(n: vasweft_service.Node<worker_projection.WorkerBinding>): vas
     fn identity() -> vasweft_identity.reference.Identity { n.identity() }
     fn resolve(name: str) -> Option<vasweft_identity.reference.Endpoint> { n.resolve(name) }
     fn invoke(endpoint: vasweft_identity.reference.Endpoint, payload: [u8]) -> vasweft_service.Outcome {
-        n.invoke(endpoint, payload, { binding, _name, _generation, data => binding.invoke(false, data) })
+        n.invoke(endpoint, payload, { binding, _name, _generation, data => binding.invoke(false, data, 10000000000) })
     }
 }
 priv fn serve_registered(listener: std.os.Fd, n: vasweft_service.Node<worker_projection.WorkerBinding>, config: federated_worker.federation.Config, port: u16, ledger: pulse.Ref<typed_worker.Command>, staging: pulse.Ref<typed_worker.Command>) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { vasweft_service.Error, vasweft_identity.endpoint.Error, vasweft_rpc.Error, std.sys.IoError, shunt.Error, vasweft.Error, std.tasks.Timeout } {
@@ -18,7 +18,7 @@ priv fn serve_registered(listener: std.os.Fd, n: vasweft_service.Node<worker_pro
     defer vasweft_service.Binding.release(move second)
     let scratch = n.register("staging", second)?
     defer vasweft_service.EndpointLease.retire(move scratch)
-    provide { Ledger(n) } { federated_worker.federation.serve(listener, config, port)? }
+    provide { Ledger(n) } { federated_worker.federation.serve(listener, config, port, vasweft_rpc.Limits {}, 10000)? }
 }
 /// The application chooses pooled execution. The same projection accepts a
 /// reference to either entity; neither transport can see the engine choice.

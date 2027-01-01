@@ -16,16 +16,16 @@ pub fn directory(peers: Vec<vasweft_topology.Peer<std.sys.SocketAddr>>) -> Direc
 /// The explicit refresh and continuous observer classify the same connection
 /// failures identically. A failed connection conveys no proof of death.
 priv fn connect_peer(peer: vasweft_topology.Peer<std.sys.SocketAddr>, local: vasweft_identity.reference.Identity, budget_ms: i64) -> std.Result<vasweft_rpc.client.Connection, vasweft_topology.Health> needs { std.sys.Net, std.tasks.Tasks } {
-    let session = vasweft_rpc.client.connect(peer.locator, local, peer.name, budget_ms) catch {
-        vasweft_rpc.Error.WrongPeer => { return .Err(.WrongIdentity) },
-        std.sys.IoError { .. } | std.tasks.Timeout { .. } | std.Malformed { .. } | vasweft.Error.Truncated | vasweft.Error.Oversize | vasweft.Error.Invalid | vasweft.Error.Closed | vasweft_rpc.Error.Configuration | vasweft_rpc.Error.Busy | vasweft_rpc.Error.Closed => { return .Err(.Unreachable) }
+    match move native_peer(peer).connect(local, budget_ms) {
+        .Ok(c) => .Ok(move c),
+        .Err(.Stale) => .Err(.WrongIdentity),
+        .Err(_) => .Err(.Unreachable)
     }
-    .Ok(move session)
 }
 /// A refused or busy catalog is not an empty catalog. A failed stream or
 /// unreadable reply supplies no reachability evidence for a current catalog.
 priv fn catalog_failure(cause: vasweft_service.Rejection) -> vasweft_topology.Health {
-    match cause { .Unavailable | .Closed | .Stale => .Unreachable, _ => .NoCatalog }
+    match cause { .Unavailable | .Closed | .Stale | .Cancelled | .Deadline | .InvalidReply => .Unreachable, _ => .NoCatalog }
 }
 pub fn observe(peer: vasweft_topology.Peer<std.sys.SocketAddr>, local: vasweft_identity.reference.Identity, budget_ms: i64) -> vasweft_topology.Observation<std.sys.SocketAddr> needs { std.sys.Net, std.tasks.Tasks } {
     let session = match move connect_peer(peer, local, budget_ms) {

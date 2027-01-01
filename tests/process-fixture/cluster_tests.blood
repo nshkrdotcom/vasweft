@@ -45,6 +45,9 @@ test "three real nodes execute concurrent distributed jobs and fence a restarted
             assert node_result(["call", "submitter", "gamma", ca.clone(), "job", "one abc", "job", "two xyz"])? == "ok bytes=3 sum=294 zeros=0\nok bytes=3 sum=363 zeros=0\n"
             assert node_result(["call", "reader", "beta", ba.clone(), "ledger", "get one", "ledger", "get two"])? == "ok bytes=3 sum=294 zeros=0\nok bytes=3 sum=363 zeros=0\n"
             // Arrival order is not guaranteed; each reply must correlate to its operation.
+            // An admitted outer call must not report a downstream refusal as
+            // if no application handler had run. Keep the failure stage visible.
+            assert node_result(["call", "caller", "beta", ba.clone(), "relay", "missing data"])? == "application-error forward missing resolve remote-rejected\n"
             let arrivals = node_result(["arrivals", "caller", "beta", ba.clone(), "wait", "500", "relay", "echo alive"])?
             assert arrivals == "1 ok alive\n0 ok waited\n" || arrivals == "0 ok waited\n1 ok alive\n"
             let ref = node_result(["ref", "caller", "gamma", ca.clone(), "echo"])?

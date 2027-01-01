@@ -136,11 +136,11 @@ pub fn Node.close<B: ?Discard + std.Portable + std.Storable + Binding>(move n: N
 /// admitting a binding. Cancellation observed before selection rejects work.
 priv fn admit_target<B: ?Discard + std.Portable + std.Storable + Binding, T: ?Discard>(n: Node<B>, name: str, expected: Option<u64>, use_binding: (B, vasweft_identity.reference.Endpoint) -> T from { use_binding }) -> std.Result<T, Rejection> {
     if !vasweft_identity.reference.valid_name(name) || expected == .Some(0u64) { return .Err(.Invalid) }
-    if std.tasks.scope_cancelled() { return .Err(.Unavailable) }
+    if std.tasks.scope_cancelled() { return .Err(.Cancelled) }
     if !n.permits.try_acquire_one() { return .Err(.Busy) }
     defer n.permits.release(1)
     let selected: std.Result<(u64, B), Rejection> = n.names.with_mutex { mut state =>
-        if std.tasks.scope_cancelled() { return .Err(.Unavailable) }
+        if std.tasks.scope_cancelled() { return .Err(.Cancelled) }
         let .Some(generation) = state.registry.resolve(name) else { return .Err(if expected.is_some() { Rejection.Stale } else { Rejection.Missing }) }
         if expected.is_some() && expected != .Some(generation) { return .Err(.Stale) }
         for i in 0..state.bindings.len_linear() {
@@ -194,6 +194,7 @@ pub enum CatalogChange { Changed(vasweft_identity.endpoint.Snapshot), Unchanged(
 /// A mutation rotates the flag under the lock and signals the old flag outside it.
 pub fn Node.watch<B: ?Discard + std.Portable + std.Storable + Binding>(n: Node<B>, since: u64, wait_ms: u32) -> std.Result<CatalogChange, Rejection> {
     if n.limits.watchers == 0 || wait_ms == 0 || wait_ms > n.limits.watch_ms { return .Err(.Invalid) }
+    if std.tasks.scope_cancelled() { return .Err(.Cancelled) }
     if !n.watchers.try_acquire_one() { return .Err(.Busy) }
     defer n.watchers.release(1)
     let (snapshot, changed) = n.names.with_mutex { mut state =>
@@ -202,10 +203,11 @@ pub fn Node.watch<B: ?Discard + std.Portable + std.Storable + Binding>(n: Node<B
     }
     let .Some(flag) = move changed else { return .Err(.Invalid) }
     defer std.sync.Shared.release_with(move flag, std.sync.WaitFlag.close)
+    if std.tasks.scope_cancelled() { return .Err(.Cancelled) }
     if snapshot.revision < since { return .Err(.Invalid) }
     if snapshot.revision > since { return .Ok(.Changed(snapshot)) }
     let _ = flag.with(|f| f.wait_cancel(.Some(wait_ms.to_u64() * 1000000)))
-    if std.tasks.scope_cancelled() { return .Err(.Unavailable) }
+    if std.tasks.scope_cancelled() { return .Err(.Cancelled) }
     let current = n.catalog()
     .Ok(if current.revision == since { CatalogChange.Unchanged(since) } else { .Changed(current) })
 }

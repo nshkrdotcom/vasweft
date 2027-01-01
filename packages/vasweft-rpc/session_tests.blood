@@ -43,10 +43,34 @@ priv fn wait_reply(move ticket: Ticket, byte: u8) -> bool {
 priv fn is_busy(s: Session, ref: vasweft_identity.reference.Endpoint) -> bool {
     let ticket = s.submit(one_byte(ref, 4)) catch {
         vasweft_rpc.Error.Busy => { return true },
-        vasweft_rpc.Error.Configuration | vasweft_rpc.Error.Closed | vasweft_rpc.Error.WrongPeer | vasweft.Error.Truncated | vasweft.Error.Oversize | vasweft.Error.Invalid | vasweft.Error.Closed => { return false }
+        vasweft_rpc.Error.Configuration | vasweft_rpc.Error.Cancelled | vasweft_rpc.Error.Closed | vasweft_rpc.Error.WrongPeer | vasweft.Error.Truncated | vasweft.Error.Oversize | vasweft.Error.Invalid | vasweft.Error.Closed => { return false }
     }
     ticket.abandon()
     false
+}
+// A cancelled caller is not a cancelled session. No operation or correlation
+// ID may be committed when cancellation has already been observed.
+priv fn cancelled_caller(s: Session, ref: vasweft_identity.reference.Endpoint) -> bool needs { std.tasks.Tasks } {
+    let before = s.state.with { mut state => state.next }
+    let stopped = scope {
+        let task = fork { () }
+        std.tasks.Task.cancel(move task)
+        let request = s.invoke(ref, std.bytes.Bytes.new(), 2000)
+        let named = s.invoke_named("work", [], 2000)
+        let submitted: Option<Ticket> = try s.submit(one_byte(ref, 7))
+        let rejected = match move submitted {
+            .Some(ticket) => { ticket.abandon(); false },
+            .None => true
+        }
+        let batch = Vec.new<Operation>()
+        batch.push(one_byte(ref, 7))
+        let raw: Option<BatchResult> = try s.batch(batch, 2000)
+        std.tasks.scope_cancelled() && request is .RejectedBeforeAdmission { cause: .Cancelled } &&
+            named is .RejectedBeforeAdmission { cause: .Cancelled } && rejected && raw.is_none() &&
+            s.catalog(2000) is .Err(.Cancelled)
+    }
+    let same = s.state.with { mut state => state.next == before && state.pending.is_empty_linear() }
+    stopped && same && !std.tasks.scope_cancelled()
 }
 priv fn exercise(s: Session, entered: std.sync.Channel<u8>, first: std.sync.Channel<bool>, second: std.sync.Channel<bool>) -> bool needs { std.tasks.Tasks } fails { vasweft.Error, vasweft_rpc.Error } {
     let .Ok(ref) = s.resolve_endpoint("work", 2000) else { return false }
@@ -60,6 +84,7 @@ priv fn exercise(s: Session, entered: std.sync.Channel<u8>, first: std.sync.Chan
     if !(s.invoke_named("work", [8u8], 2000) is .Uncertain { cause: .Remote }) { return false }
     if !(s.invoke_named("work", [9u8], 2000) is .Uncertain { cause: .Remote }) { return false }
     if !(s.invoke_named("work", [3u8], 2000) is .Confirmed { payload: _ }) { return false }
+    if !cancelled_caller(s, ref) { return false }
     let a = s.submit(one_byte(ref, 1))?
     if !(entered.recv_timeout(2000000000) is .Ok(1u8)) { a.abandon(); return false }
     let id = a.id
@@ -136,7 +161,7 @@ priv fn run_overlap(n: vasweft_service.Node<vasweft_service.Direct>, entered: st
     provide { Gated(n, entered, first, second), vasweft_service.Catalog.Disabled } {
         scope {
             let server = fork {
-                for _ in 0..2 {
+                for _ in 0..3 {
                     let accepted: Option<std.os.Fd> = try std.sys.Net.accept(listener)
                     if (move accepted) is .Some(fd) {
                         defer std.sys.Net.close_quiet(move fd)
@@ -146,6 +171,11 @@ priv fn run_overlap(n: vasweft_service.Node<vasweft_service.Direct>, entered: st
                 }
             }
             defer std.tasks.Task.cancel(move server)
+            // A wrong peer name is known before mutation admission, not a
+            // generic unavailable response. The server still owns its socket.
+            let wrong = Peer { name: "other", address: std.sys.SocketAddr.localhost(port) }
+            if !(invoke_named(wrong, local, "work", [], 2000) is .RejectedBeforeAdmission { cause: .Stale }) { return false }
+            if !(stopped.recv_timeout(2000000000) is .Ok(true)) { return false }
             // A handshaken connection can be closed without creating a pump.
             let unused = connect(std.sys.SocketAddr.localhost(port), local, "server", 2000, 2)?
             Connection.close(move unused)

@@ -5,11 +5,14 @@ pub const MAX_PAYLOAD: u64 = 65536
 pub const MAX_SERVICES: u64 = 256
 pub const MAX_WATCH_MS: u32 = 10000
 
+/// Positive milliseconds representable as a Blood signed duration.
+pub fn valid_budget_ms(ms: i64) -> bool { ms > 0 && ms <= std.i64.MAX / 1000000 }
+
 /// Protocol-independent service outcomes. No failure variant carries success
 /// data, and uncertainty is never a retry authorization. Application failure
 /// is a completed execution which may already have changed state.
 @derive(Copy, std.Eq)
-pub enum Rejection { Invalid, Missing, Stale, Busy, Closed, Unavailable, RemoteRejected }
+pub enum Rejection { Invalid, Missing, Stale, Busy, Closed, Cancelled, Deadline, InvalidReply, Unavailable, RemoteRejected }
 @derive(Copy, std.Eq)
 pub enum Uncertainty { Interrupted, Deadline, Remote, Oversize }
 pub enum Outcome {
@@ -56,9 +59,12 @@ pub layer Catalog.Disabled: Catalog {
 /// Resolve only an exact, well-formed reference belonging to this projection.
 /// A layer may refuse disclosure; neither transport may silently substitute
 /// its own identity/name for an inconsistent result from that layer.
-pub fn resolve_remote(name: str) -> Option<vasweft_identity.reference.Endpoint> needs { Remote } {
-    if !vasweft_identity.reference.valid_name(name) { return .None }
-    let .Some(endpoint) = Remote.resolve(name) else { return .None }
+pub fn resolve_remote(name: str, budget_ms: i64) -> Option<vasweft_identity.reference.Endpoint> needs { Remote, std.tasks.Tasks } {
+    if !valid_budget_ms(budget_ms) || !vasweft_identity.reference.valid_name(name) || std.tasks.scope_cancelled() { return .None }
+    let found: Option<Option<vasweft_identity.reference.Endpoint>> = try { with_timeout(std.time.millis(budget_ms)) {
+        if std.tasks.scope_cancelled() { Option<vasweft_identity.reference.Endpoint>.None } else { Remote.resolve(name) }
+    } }
+    let .Some(.Some(endpoint)) = found else { return .None }
     let owner = Remote.identity()
     if !vasweft_identity.reference.valid_name(owner.name) || endpoint.node != owner || endpoint.name != name || endpoint.generation == 0 { return .None }
     .Some(endpoint)
@@ -74,8 +80,11 @@ pub fn bounded_outcome(move result: Outcome) -> Outcome {
 /// Remote implementations which do not use Node. Apply the caller budget.
 /// The layer remains responsible for atomically admitting its exact binding.
 pub fn invoke_remote(endpoint: vasweft_identity.reference.Endpoint, payload: [u8], work_ms: i64) -> Outcome needs { Remote, std.tasks.Tasks } {
-    if work_ms <= 0 || work_ms.to_u64() > std.i64.MAX.to_u64() / 1000000 || payload.len() > MAX_PAYLOAD || !vasweft_identity.reference.valid_name(endpoint.node.name) || !vasweft_identity.reference.valid_name(endpoint.name) || endpoint.generation == 0 { return rejected(.Invalid) }
+    if !valid_budget_ms(work_ms) || payload.len() > MAX_PAYLOAD || !vasweft_identity.reference.valid_name(endpoint.node.name) || !vasweft_identity.reference.valid_name(endpoint.name) || endpoint.generation == 0 { return rejected(.Invalid) }
     if endpoint.node != Remote.identity() { return rejected(.Stale) }
-    let result: Option<Outcome> = try { with_timeout(std.time.millis(work_ms)) { Remote.invoke(endpoint, payload) } }
-    bounded_outcome(result ?? uncertain(.Deadline))
+    if std.tasks.scope_cancelled() { return rejected(.Cancelled) }
+    let result: Option<Outcome> = try { with_timeout(std.time.millis(work_ms)) {
+        if std.tasks.scope_cancelled() { rejected(.Cancelled) } else { Remote.invoke(endpoint, payload) }
+    } }
+    bounded_outcome(result ?? uncertain(if std.tasks.scope_cancelled() { Uncertainty.Interrupted } else { Uncertainty.Deadline }))
 }

@@ -23,6 +23,9 @@ pub struct View<A> {
     pub epoch: u64,
     pub reachability: Reachability = .Pending,
     pub catalog: Option<Catalog> = .None,
+    /// Last accepted confirmation on this locator/epoch, local monotonic ns.
+    /// A retained catalog after failure is not a current observation.
+    pub confirmed_at_ns: Option<u64> = .None,
     priv issued: u64 = 0,
     priv applied: u64 = 0
 }
@@ -124,7 +127,7 @@ priv fn catalog_events(old: Option<Catalog>, fresh: Catalog, mut events: Vec<Eve
 /// Only accepted observations alter state. Revisions are comparable solely
 /// within one incarnation. An unreachable peer retains its last-known catalog
 /// for diagnostics and diffing, but never contributes available routes.
-pub fn State.apply<A: std.Clone + std.Eq + std.Portable + std.Storable>(mut s: State<A>, probe: Probe<A>, health: Health) -> Vec<Event> {
+pub fn State.apply<A: std.Clone + std.Eq + std.Portable + std.Storable>(mut s: State<A>, probe: Probe<A>, health: Health, confirmed_at_ns: u64) -> Vec<Event> {
     let events = Vec.new<Event>()
     let .Some(view) = s.at(probe.slot) else { return events }
     if view.epoch != probe.epoch || probe.sequence <= view.applied || probe.sequence > view.issued || view.peer.name != probe.peer.name { return events }
@@ -136,6 +139,7 @@ pub fn State.apply<A: std.Clone + std.Eq + std.Portable + std.Storable>(mut s: S
                     s.slots[probe.slot] = .Some(view)
                     return events
                 }
+                view.confirmed_at_ns = .Some(confirmed_at_ns)
                 if view.reachability != .Reachable { events.push(Event { kind: .NodeObserved, peer: view.peer.name.clone(), current: .Some(fresh.owner.incarnation) }) }
                 if view.catalog is .Some(previous) && same_incarnation(previous, fresh) && fresh.snapshot.revision == previous.snapshot.revision {
                     // Equal revision is a reachability observation, not a new catalog.
