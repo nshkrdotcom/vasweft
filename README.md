@@ -116,7 +116,7 @@ Requirements: Blood **0.0.29**, Clang 16+, Linux x86-64 (tested); Python 3 for e
 ./scripts/build.sh
 ./scripts/test-fixture.sh native  # 20 real native socket tests
 ./scripts/test-fixture.sh shunt   # 38 real Shunt socket tests
-./scripts/test-fixture.sh runtime # 23 real runtime service socket tests
+./scripts/test-fixture.sh runtime # 32 real runtime service socket tests
 python3 tests/wire.py
 python3 tests/live.py             # opt-in, needs stock OTP and Elixir
 ```
@@ -149,11 +149,13 @@ replies, exact and one-over ETF dispatch budgets across siblings/list tails/map
 keys and values, opaque binary bytes, session isolation and registration loss
 while a reply is withheld. It uses only disposable loopback
 sockets and a fixture-specific cookie. The standalone `tests/process-fixture`
-package contains 81 named integration tests using Blood's `std.sys.spawn_io`,
+package contains 90 named integration tests using Blood's `std.sys.spawn_io`,
 timed reads, exit-status waits and owned child cleanup. It imports neither
 runtime package. The runtime lane checks actual two-process calls and both
 roles against independently encoded fixed-width frames, including stale
 generations, token mismatch, length/version rejection, limits and disconnects.
+Host-mode cases also check cross-connection state, stateless replies,
+partial frames, fail-stop fencing, and all eight connection slots.
 The Bash entry point only selects the suite and supplies the
 binary directory. The child environment contains the test-specific values and
 an explicit `BLOOD_THREADS` override if set, not real Erlang cookies. The
@@ -344,7 +346,7 @@ non-execution. An admitted mutation can precede loss of its reply. EOF,
 error or timeout closes the owning session and joins/retires its workers;
 state is volatile and no queued work is replayed.
 
-This is **not** a persistent or multi-client server, cluster discovery,
+The `serve` mode is **not** a persistent or multi-client server, cluster discovery,
 remote supervision, authentication or exactly-once delivery. Numeric
 generations restart with a fresh registry and are only valid within the
 connection's owner. The client is trusted only for loopback experimentation;
@@ -352,6 +354,51 @@ no TLS, cross-host exposure, unsolicited messages or multiplexing. The
 server processes requests serially; the official client never pipelines.
 The new independent Blood tests exercise both socket roles and two compiled
 processes. No Python code was added.
+
+### Host-owned services: two execution policies
+
+The separate `host PORT SESSIONS` / `invoke PORT NAME VALUE ...` modes
+exercise a service lifetime independent of an individual connection:
+
+```bash
+./build/runtime-demo host 9902 2
+# In other terminals, sequentially:
+./build/runtime-demo invoke 9902 counter 2 stateless 7 counter 3 stateless 4
+# counter: 2; stateless: 7; counter: 5; stateless: 4
+./build/runtime-demo invoke 9902 counter 6 stateless 9
+# counter: 11; stateless: 9
+```
+
+The host owns one registry and one bounded counter mailbox/worker across
+1–8 accepted connections (one at a time, no multiplexing). The second
+endpoint, `stateless`, has a name reservation but no worker, mailbox or
+restart policy; each call returns its input. Both policies share the v1
+framing, connection-local correlation and phase validation. In host mode
+the second discovery uses selector `3` (instead of `2`), and `0x42` means
+invoke: add for `counter`, identity for `stateless`. `0x43`/`0x84` finishes
+only that connection. Each session has at most 32 calls, the counter's
+local token stream spans the entire host (at most 256 calls), and the host
+joins/retires its worker and releases its names before process exit.
+
+The host-wide `VASWEFT_RUNTIME_MS` deadline includes every accept and
+exchange (default 120000 ms, as for `serve`); `invoke` defaults to 5000 ms.
+The one-second local reply budget remains. The host consumes a connection
+slot even on malformed input or early EOF. Transport-only loss does not
+roll back a locally completed mutation. If the reply is lost, its outcome
+is uncertain to the caller: never retry or replay it automatically. A
+failed local exchange fences the worker and stops the entire host rather
+than silently restarting or admitting later calls. An incomplete frame
+never reaches the mailbox. Generations are registry-local, stable across
+this host's connections, and may repeat after process restart; they are
+not global identities or credentials. Connection-local tokens do not
+provide cross-session deduplication. No durability, cross-host networking,
+TLS, general runtime interface or concurrent-client serving is claimed.
+
+This is a concrete comparison of volatile stateful and stateless execution
+using the same communication contracts, not a mandatory actor hierarchy.
+The original `serve`/`call` mode keeps its original two connection-owned
+counters and termination semantics. All three Blood integration lanes and
+the independent Python and live OTP gates remain required.
 
 ## Four networking experiments
 
@@ -563,7 +610,7 @@ No Erlang types or dependency in `packages/vasweft`.
 - ETF is a structural scanner with raw payload preservation, not a complete typed term model or canonicalizing encoder. UTF-8 atoms are length-bounded but not fully semantically validated. Unsupported fun/compressed/record/cache terms are rejected on the echo path. Mandatory flags are advertised to attempt modern OTP negotiation despite this subset; full compatibility is not claimed.
 - The outbound client accepts a matching `SEND` reply for the current synthetic PID and expected application payload (exact binary for echo, fixed description tuple for describe). At most 32 sequential requests per connection; no pipelining, mailbox, arbitrary remote calls, or remote process creation. Wrong-PID and unrelated control traffic is ignored; a malformed or wrong-payload reply to the current PID aborts the batch. The deadline cannot be extended by ticks, unrelated messages, or a successful earlier exchange. PID correlation is not cryptographic authentication of an application response.
 - The demo handles named echo/ping and `vasweft_info`; unknown destination/control operations are ignored. Modern control PIDs for handled names must identify the authenticated node and creation; the echo-specific embedded reply PID must exactly match the sender. Handlers run synchronously on a session worker and are not separately deadline-bounded; long/blocking application code can occupy that slot. The service contract does not bound arbitrary handler allocations or confer an independent security sandbox. No actual Erlang processes, links, monitors, aliases, remote spawn, fragments, atom caches, or Erlang supervision are provided. Node-down detection in the live test is performed by stock OTP when the socket closes.
-- The runtime demo has an in-process scripted one-restart mode, a finite local request mode and a one-connection loopback remote request mode. It does not recover from traps, OS process loss or arbitrary user-code failure; remote sessions do not restart workers. It does not promise delivery after disconnect or persistence. Blood ownership checking is pre-alpha.
+- The runtime demo has an in-process scripted one-restart mode, a finite local request mode and a one-connection loopback remote request mode, and a bounded sequential multi-connection host with stateful and stateless endpoints. It does not recover from traps, OS process loss or arbitrary user-code failure; remote sessions do not restart workers. Host state is volatile and only survives between connections of the same process. It does not promise delivery after disconnect or persistence. Blood ownership checking is pre-alpha.
 - MD5 is used only because Erlang distribution requires it; it is not a modern security protocol. `std.Redacted` avoids accidental logging; no memory-zeroization promise.
 
 ## References

@@ -37,7 +37,7 @@ if [[ "$output" != $'counter: 2\nsibling: 7\ncounter: 5\nsibling: 11' ]]; then
 fi
 printf 'PASS runtime-demo named calls:\n%s\n' "$output"
 # Reject invalid input before spawning workers, with no partial output.
-for invalid in 'request' 'request unknown 1' 'request counter -1' 'request counter 1 sibling'; do
+for invalid in 'request' 'request unknown 1' 'request counter -1' 'request counter 1 sibling' 'host 0 0' 'host 0 9' 'host 0' 'invoke 0 counter 1' 'invoke 1 sibling 1'; do
   set +e
   # Intentional word splitting of these fixed, literal test arguments.
   output=$(timeout 15s build/runtime-demo $invalid 2>&1)
@@ -48,4 +48,4 @@ for invalid in 'request' 'request unknown 1' 'request counter -1' 'request count
     exit 1
   fi
 done
-printf 'PASS runtime-demo invalid input (4 cases)\n'
+printf 'PASS runtime-demo invalid input (9 cases)\n'

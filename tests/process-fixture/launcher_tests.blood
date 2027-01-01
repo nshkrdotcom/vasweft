@@ -948,3 +948,191 @@ test "runtime client finish-invalid" {
         runtime_client_case("finish-invalid", false)?
     }
 }
+
+// The host owns the counter independently of its sequential socket sessions.
+// Exercise its new policy with the same independently constructed envelope.
+priv fn host_lookups(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError, Error } {
+    runtime_send(fd, 65, 1, 1, 0, 0)?
+    runtime_expect(fd, runtime_wire(129, 1, 1, 1, 0))?
+    runtime_send(fd, 65, 2, 3, 0, 0)?
+    runtime_expect(fd, runtime_wire(129, 2, 3, 2, 0))?
+}
+
+priv fn host_call(fd: std.os.Fd, token: u32, name: u8, amount: u64, total: u64) needs { std.sys.Net } fails { std.sys.IoError, Error } {
+    let generation = if name == 1 { 1u64 } else { 2u64 }
+    runtime_send(fd, 66, token, name, generation, amount)?
+    runtime_expect(fd, runtime_wire(130, token, name, generation, total))?
+}
+
+priv fn host_sessions(port: u16, scenario: str) needs { std.sys.Net } fails { std.sys.IoError, Error } {
+    {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        host_lookups(fd)?
+        host_call(fd, 3, 1, 5, 5)?
+        match scenario {
+            "disconnect" => {}, // completed reply, then EOF without finish
+            "lost-reply" => {
+                runtime_send(fd, 66, 4, 1, 1, 6)?
+                // The first response byte proves local completion; abandon
+                // before consuming the full reply, without sending finish.
+                let prefix = std.bytes.Bytes.new()
+                if std.sys.Net.recv_upto(fd, mut prefix, 1)? != 1 || prefix.byte(0) != 0 { fail .ChildFailed }
+            },
+            "partial" => {
+                let partial = runtime_wire(66, 4, 1, 1, 99)
+                std.sys.Net.send(fd, partial.view_of()[0..28])?
+                std.sys.Net.shutdown_write(fd)?
+                runtime_closed(fd)?
+            },
+            "replay" => {
+                runtime_send(fd, 66, 3, 1, 1, 99)?
+                runtime_closed(fd)?
+            },
+            "stale" => {
+                runtime_send(fd, 66, 4, 1, 2, 99)?
+                runtime_expect(fd, runtime_wire(131, 4, 1, 2, 0))?
+                runtime_send(fd, 66, 5, 3, 1, 99)?
+                runtime_expect(fd, runtime_wire(131, 5, 3, 1, 0))?
+                host_call(fd, 6, 3, 7, 7)?
+                runtime_finish(fd, 7)?
+            },
+            _ => fail .BadReadiness
+        }
+    }
+    // The second connection starts wire tokens again, but the service is
+    // still the same incarnation. Neither bad input nor stateless work adds.
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    host_lookups(fd)?
+    host_call(fd, 3, 1, 2, if scenario == "lost-reply" { 13u64 } else { 7u64 })?
+    host_call(fd, 4, 3, 9, 9)?
+    host_call(fd, 5, 3, 1, 1)?
+    runtime_finish(fd, 6)?
+}
+
+priv fn host_case(scenario: str) needs { std.sys.Process, std.sys.Env, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.Overflow, Error, std.tasks.Timeout } {
+    let server = std.sys.spawn_io(command("runtime-demo", ["host", "0", "2"], ["VASWEFT_RUNTIME_MS=15000"]), std.sys.SpawnOptions.piped())?
+    defer std.sys.IoChild.abort(move server)
+    let rest = std.bytes.Bytes.new()
+    let port = ready(mut server, "ready on loopback:", mut rest)?
+    with_timeout(std.time.millis(5000)) { host_sessions(port.to_u16(), scenario)? }
+    assert finish(mut server, mut rest, 0, 5000000000)? == ""
+}
+
+@tag("runtime_socket")
+@timeout(ms: 25000)
+test "host services outlive two compiled client connections" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        let server = std.sys.spawn_io(command("runtime-demo", ["host", "0", "2"], ["VASWEFT_RUNTIME_MS=15000"]), std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move server)
+        let rest = std.bytes.Bytes.new()
+        let port = ready(mut server, "ready on loopback:", mut rest)?
+        {
+            let client = std.sys.spawn_io(command("runtime-demo", ["invoke", "$port", "counter", "2", "stateless", "7", "counter", "3", "stateless", "4"], []), std.sys.SpawnOptions.piped())?
+            defer std.sys.IoChild.abort(move client)
+            let out = std.bytes.Bytes.new()
+            assert finish(mut client, mut out, 0, 6000000000)? == "counter: 2\nstateless: 7\ncounter: 5\nstateless: 4\n"
+        }
+        let client = std.sys.spawn_io(command("runtime-demo", ["invoke", "$port", "counter", "6", "stateless", "9"], []), std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move client)
+        let out = std.bytes.Bytes.new()
+        assert finish(mut client, mut out, 0, 6000000000)? == "counter: 11\nstateless: 9\n"
+        assert finish(mut server, mut rest, 0, 5000000000)? == ""
+    }
+}
+
+@tag("runtime_socket")
+@timeout(ms: 25000)
+test "host retains completed state across unclean disconnect" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Net.Live, std.tasks.PoolTasks } { host_case("disconnect")? }
+}
+
+@tag("runtime_socket")
+@timeout(ms: 25000)
+test "host never admits a partial frame before reconnect" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Net.Live, std.tasks.PoolTasks } { host_case("partial")? }
+}
+
+@tag("runtime_socket")
+@timeout(ms: 25000)
+test "host rejects same-session replay without losing completed state" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Net.Live, std.tasks.PoolTasks } { host_case("replay")? }
+}
+
+@tag("runtime_socket")
+@timeout(ms: 25000)
+test "host rejects stale stateful and stateless generations" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Net.Live, std.tasks.PoolTasks } { host_case("stale")? }
+}
+
+@tag("runtime_socket")
+@timeout(ms: 25000)
+test "host stops on failed admitted counter call rather than replaying or restarting" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Net.Live, std.tasks.PoolTasks } {
+        let server = std.sys.spawn_io(command("runtime-demo", ["host", "0", "2"], ["VASWEFT_RUNTIME_MS=15000"]), std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move server)
+        let rest = std.bytes.Bytes.new()
+        let port = ready(mut server, "ready on loopback:", mut rest)?
+        with_timeout(std.time.millis(3300)) {
+            let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()), .None)?
+            defer std.sys.Net.close_quiet(move fd)
+            host_lookups(fd)?
+            host_call(fd, 3, 1, std.u64.MAX, std.u64.MAX)?
+            runtime_send(fd, 66, 4, 1, 1, 1)?
+            runtime_closed(fd)?
+        }
+        assert finish(mut server, mut rest, 1, 5000000000)? == ""
+    }
+}
+
+@tag("runtime_socket")
+@timeout(ms: 25000)
+test "host enforces one lifetime deadline while waiting for another caller" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Net.Live, std.tasks.PoolTasks } {
+        let server = std.sys.spawn_io(command("runtime-demo", ["host", "0", "2"], ["VASWEFT_RUNTIME_MS=2000"]), std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move server)
+        let rest = std.bytes.Bytes.new()
+        let port = ready(mut server, "ready on loopback:", mut rest)?
+        with_timeout(std.time.millis(3300)) {
+            let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()), .None)?
+            defer std.sys.Net.close_quiet(move fd)
+            host_lookups(fd)?
+            host_call(fd, 3, 1, 4, 4)?
+            runtime_finish(fd, 4)?
+        }
+        assert finish(mut server, mut rest, 1, 5000000000)? == ""
+    }
+}
+
+@tag("runtime_socket")
+@timeout(ms: 25000)
+test "host supports the complete eight-session and 256-call bound" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Net.Live, std.tasks.PoolTasks } {
+        let server = std.sys.spawn_io(command("runtime-demo", ["host", "0", "8"], ["VASWEFT_RUNTIME_MS=15000"]), std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move server)
+        let rest = std.bytes.Bytes.new()
+        let port = ready(mut server, "ready on loopback:", mut rest)?
+        with_timeout(std.time.millis(10000)) {
+            let total = 0u64
+            for _ in 0..8u64 {
+                let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()), .None)?
+                defer std.sys.Net.close_quiet(move fd)
+                host_lookups(fd)?
+                for i in 0..32u64 {
+                    total += 1
+                    host_call(fd, (i + 3).to_u32(), 1, 1, total)?
+                }
+                runtime_finish(fd, 35)?
+            }
+            assert total == 256
+        }
+        assert finish(mut server, mut rest, 0, 5000000000)? == ""
+    }
+}
+
+@tag("runtime_socket")
+@timeout(ms: 25000)
+test "host retains a completed mutation when caller abandons an incomplete reply" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Net.Live, std.tasks.PoolTasks } { host_case("lost-reply")? }
+}

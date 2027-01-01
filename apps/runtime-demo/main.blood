@@ -288,6 +288,19 @@ priv fn respond(registry: vasweft.endpoint.Registry, mailbox: Mailbox, mut batch
     Packet { op: 130, token: p.token, name: p.name, generation: p.generation, value: total }
 }
 
+// Both service policies share the same connection-local framing and phase
+// checks. The owner chooses the second endpoint and the finish lifetime.
+priv fn validate_request(request: Packet, token: u32, second: u8) fails { Error } {
+    if request.token != token { fail .Unexpected }
+    if token <= 2 {
+        let name = if token == 1 { 1u8 } else { second }
+        if request.op != 65 || request.name != name { fail .Unexpected }
+    } else if request.op != 66 && request.op != 67 { fail .Unexpected }
+    if request.op == 67 {
+        if request.name != 0 || request.generation != 0 || request.value != 0 { fail .Unexpected }
+    } else if token == 35 { fail .Unexpected }
+}
+
 priv fn remote_session(fd: std.os.Fd, registry: vasweft.endpoint.Registry, a: Mailbox, b: Mailbox) -> u32 needs { std.sys.Net } fails { Error, CallError, vasweft.sequence.Error, vasweft.Error, std.sys.IoError } {
     let wire = vasweft.sequence.batch(35, 35)?
     let sa = vasweft.sequence.batch(34, 34)?
@@ -296,20 +309,11 @@ priv fn remote_session(fd: std.os.Fd, registry: vasweft.endpoint.Registry, a: Ma
         let request = receive(fd)?
         if std.tasks.scope_cancelled() { fail .Unexpected }
         let token = wire.begin()?
-        if request.token != token { fail .Unexpected }
-        // This finite two-name experiment advertises both generations first.
-        // Thereafter the client may issue at most 32 adds and one finish.
-        if token <= 2 {
-            if request.op != 65 || request.name != token.to_u8() { fail .Unexpected }
-        } else if request.op != 66 && request.op != 67 { fail .Unexpected }
+        validate_request(request, token, 2)?
         if request.op == 67 {
-            if request.name != 0 || request.generation != 0 || request.value != 0 { fail .Unexpected }
-            // End the connection-owned token stream. The owner acknowledges
-            // this terminal reservation only after both workers are retired.
+            // The connection-owned mode acknowledges after retirement.
             return token
         }
-        // The final slot is reserved for explicit termination.
-        if token == 35 { fail .Unexpected }
         let reply = match request.name {
             1 => respond(registry, a, mut sa, request)?,
             2 => respond(registry, b, mut sb, request)?,
@@ -360,6 +364,90 @@ priv fn serve_remote(port: u16) needs { std.sys.Net, std.sys.Stdio, std.tasks.Ta
     transmit(fd, Packet { op: 132, token, name: 0, generation: 0, value: 0 })?
 }
 
+// The second execution policy has no task, mailbox, mutable counter or
+// restart rule. It uses the same name reservation, wire envelope and checks.
+priv fn stateless_reply(registry: vasweft.endpoint.Registry, generation: u64, p: Packet) -> Packet fails { Error } {
+    if registry.resolve("stateless") != .Some(generation) || p.name != 3 { fail .Unexpected }
+    if p.op == 65 {
+        if p.generation != 0 || p.value != 0 { fail .Unexpected }
+        return Packet { op: 129, token: p.token, name: p.name, generation, value: 0 }
+    }
+    if p.op != 66 { fail .Unexpected }
+    if p.generation != generation {
+        return Packet { op: 131, token: p.token, name: p.name, generation: p.generation, value: 0 }
+    }
+    Packet { op: 130, token: p.token, name: p.name, generation, value: p.value }
+}
+
+priv fn hosted_session(fd: std.os.Fd, registry: vasweft.endpoint.Registry, a: Mailbox, mut calls: vasweft.sequence.Batch, generation: u64) needs { std.sys.Net } fails { Error, CallError, vasweft.sequence.Error, vasweft.Error, std.sys.IoError } {
+    let wire = vasweft.sequence.batch(35, 35)?
+    while !wire.done() {
+        let request = receive(fd)?
+        if std.tasks.scope_cancelled() { fail .Unexpected }
+        let token = wire.begin()?
+        validate_request(request, token, 3)?
+        if request.op == 67 {
+            // This acknowledgment ends only the connection, not the service.
+            transmit(fd, Packet { op: 132, token, name: 0, generation: 0, value: 0 })?
+            wire.complete(token)?
+            return
+        }
+        let reply = match request.name {
+            1 => respond(registry, a, mut calls, request)?,
+            3 => stateless_reply(registry, generation, request)?,
+            _ => fail .Unexpected
+        }
+        if std.tasks.scope_cancelled() { fail .Unexpected }
+        transmit(fd, reply)?
+        wire.complete(token)?
+    }
+    fail .Unexpected
+}
+
+// At most eight sequential connection attempts, one host-wide deadline.
+// Worker tokens do not reset when a connection closes. A completed local
+// mutation survives a lost wire reply; it is uncertain to the caller, not
+// replayed. A failed local exchange fences the worker and stops the host.
+priv fn host_worker(listener: std.os.Fd, registry: vasweft.endpoint.Registry, a: Mailbox, ac: std.sync.Channel<Message>, ar: std.sync.Channel<Reply>, generation: u64, sessions: u64) needs { std.sys.Net, std.tasks.Tasks } fails { Error, vasweft.sequence.Error } {
+    let ag = a.generation
+    let calls = vasweft.sequence.batch(sessions * 32, 256)?
+    scope {
+        let child = fork { counter(ac, ar, ag) }
+        let ok: Option<()> = try {
+            for _ in 0..sessions {
+                if std.tasks.scope_cancelled() || ac.is_closed() || ar.is_closed() { fail .Unexpected }
+                let fd = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move fd)
+                // An invalid/abandoned connection consumes its slot. Only
+                // transport/protocol failures with a healthy worker survive.
+                let result: Option<()> = try hosted_session(fd, registry, a, mut calls, generation)
+                if std.tasks.scope_cancelled() || ac.is_closed() || ar.is_closed() { fail .Unexpected }
+                // A failed session with a healthy endpoint is discarded;
+                // the next connection starts a fresh wire token stream.
+                if result.is_none() { continue }
+            }
+        }
+        ac.close(); ar.close()
+        let outcome = std.tasks.Task.join_ok(move child)
+        if ok.is_none() { fail .Unexpected }
+        let .Closed { total: _ } = outcome else { fail .Unexpected }
+    }
+}
+
+priv fn serve_host(port: u16, sessions: u64) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { Error, std.sys.IoError, vasweft.endpoint.Error, vasweft.sequence.Error } {
+    if sessions == 0 || sessions > 8 { fail .Unexpected }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let registry = vasweft.endpoint.registry(2)?
+    let a = start(mut registry, "counter", 1)?
+    defer { let _ = retire(mut registry, move a) }
+    let generation = registry.claim("stateless")?
+    defer { let _ = registry.release("stateless", generation) }
+    let actual = std.sys.Net.local_port(listener)?
+    std.sys.Stdio.write_out("ready on loopback:$actual\n")?
+    host_worker(listener, registry, a, a.channel, a.replies, generation, sessions)?
+}
+
 priv fn remote_exchange(fd: std.os.Fd, mut wire: vasweft.sequence.Batch, op: u8, name: u8, generation: u64, value: u64) -> Packet needs { std.sys.Net } fails { Error, vasweft.Error, vasweft.sequence.Error, std.sys.IoError } {
     let token = wire.begin()?
     transmit(fd, Packet { op, token, name, generation, value })?
@@ -379,16 +467,16 @@ priv fn remote_exchange(fd: std.os.Fd, mut wire: vasweft.sequence.Batch, op: u8,
     reply
 }
 
-priv fn dial_remote(port: u16, inputs: Vec<Input>) -> Vec<u64> needs { std.sys.Net } fails { Error, vasweft.Error, vasweft.sequence.Error, std.sys.IoError } {
+priv fn dial_remote(port: u16, inputs: Vec<Input>, second: u8 = 2) -> Vec<u64> needs { std.sys.Net } fails { Error, vasweft.Error, vasweft.sequence.Error, std.sys.IoError } {
     let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
     defer std.sys.Net.close_quiet(move fd)
     let wire = vasweft.sequence.batch(inputs.len() + 3, 35)?
     let a = remote_exchange(fd, mut wire, 65, 1, 0, 0)?.generation
-    let b = remote_exchange(fd, mut wire, 65, 2, 0, 0)?.generation
+    let b = remote_exchange(fd, mut wire, 65, second, 0, 0)?.generation
     if a == b { fail .Unexpected }
     let results = Vec.new<u64>()
     for item in inputs {
-        let name = if item.sibling { 2u8 } else { 1u8 }
+        let name = if item.sibling { second } else { 1u8 }
         let generation = if item.sibling { b } else { a }
         let reply = remote_exchange(fd, mut wire, 66, name, generation, item.amount)?
         results.push(reply.value)
@@ -398,11 +486,12 @@ priv fn dial_remote(port: u16, inputs: Vec<Input>) -> Vec<u64> needs { std.sys.N
     results
 }
 
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, vasweft.Error, vasweft.endpoint.Error, Error, std.tasks.Timeout, vasweft.sequence.Error } {
+priv fn cli() -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, vasweft.Error, vasweft.endpoint.Error, Error, std.tasks.Timeout, vasweft.sequence.Error } {
     let args = std.os.args()
-    if args.len() != 0 {
+    if args.len() == 0 { return 2 }
+    {
         let mode = args[0]
-        if mode != "request" && mode != "serve" && mode != "call" { return 2 }
+        if mode != "request" && mode != "serve" && mode != "call" && mode != "host" && mode != "invoke" { return 2 }
         let offset = if mode == "request" { 1u64 } else { 2u64 }
         let port = 0u64
         let budget = 5000u64
@@ -410,9 +499,9 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Env } fails { st
             if args.len() < 2 { return 2 }
             let parsed: Option<u64> = try std.num.parse_u64(args[1])
             let .Some(number) = parsed else { return 2 }
-            if number > 65535 || (mode == "call" && number == 0) { return 2 }
+            if number > 65535 || ((mode == "call" || mode == "invoke") && number == 0) { return 2 }
             port = number
-            let default_ms = if mode == "serve" { "120000" } else { "5000" }
+            let default_ms = if mode == "serve" || mode == "host" { "120000" } else { "5000" }
             let parsed_budget: Option<u64> = try std.num.parse_u64(std.sys.Env.var("VASWEFT_RUNTIME_MS") ?? default_ms)
             let .Some(ms) = parsed_budget else { return 2 }
             if ms < 50 || ms > 600000 { return 2 }
@@ -420,31 +509,44 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Env } fails { st
         }
         if mode == "serve" {
             if args.len() != 2 { return 2 }
-            provide { std.tasks.PoolTasks } { with_timeout(std.time.millis(budget.to_i64())) { serve_remote(port.to_u16())? } }
+            with_timeout(std.time.millis(budget.to_i64())) { serve_remote(port.to_u16())? }
             return 0
         }
+        if mode == "host" {
+            if args.len() != 3 { return 2 }
+            let parsed_sessions: Option<u64> = try std.num.parse_u64(args[2])
+            let .Some(sessions) = parsed_sessions else { return 2 }
+            if sessions == 0 || sessions > 8 { return 2 }
+            with_timeout(std.time.millis(budget.to_i64())) { serve_host(port.to_u16(), sessions)? }
+            return 0
+        }
+        let second_name = if mode == "invoke" { "stateless" } else { "sibling" }
         if args.len() < offset + 2 || args.len() > offset + 64 || (args.len() - offset) % 2 != 0 { return 2 }
         let inputs = Vec.new<Input>()
         let i = offset
         while i < args.len() {
             let name = args[i]
-            if name != "counter" && name != "sibling" { return 2 }
+            if name != "counter" && name != second_name { return 2 }
             let amount: Option<u64> = try std.num.parse_u64(args[i + 1])
             let .Some(value) = amount else { return 2 }
-            inputs.push(Input { sibling: name == "sibling", amount: value })
+            inputs.push(Input { sibling: name == second_name, amount: value })
             i += 2
         }
-        let results = provide { std.tasks.PoolTasks } {
-            with_timeout(std.time.millis(budget.to_i64())) {
-                if mode == "call" { dial_remote(port.to_u16(), inputs)? } else { drive(inputs)? }
+        let results = with_timeout(std.time.millis(budget.to_i64())) {
+                if mode == "call" { dial_remote(port.to_u16(), inputs)? } else if mode == "invoke" { dial_remote(port.to_u16(), inputs, 3)? } else { drive(inputs)? }
             }
-        }
         for j in 0..results.len() {
             let name = args[offset + j * 2]
             let total = results[j]
             std.sys.Stdio.write_out("$name: $total\n")?
         }
         return 0
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, vasweft.Error, vasweft.endpoint.Error, Error, std.tasks.Timeout, vasweft.sequence.Error } {
+    if std.os.args().len() != 0 {
+        return provide { std.tasks.PoolTasks } { cli()? }
     }
     let (restarted, sibling) = provide { std.tasks.PoolTasks } { with_timeout(std.time.millis(5000)) { run()? } }
     std.sys.Stdio.write_out("restarted counter: $restarted; sibling: $sibling\n")?
@@ -699,4 +801,28 @@ test "simulated runtime client rejects a stale generation outcome without comple
         let next: Option<u32> = try batch.begin()
         assert next.is_none()
     }
+}
+
+
+test "host stateless policy echoes each value and rejects a foreign generation" {
+    let registry = vasweft.endpoint.registry(2)?
+    let _ = registry.claim("counter")?
+    let generation = registry.claim("stateless")?
+    let lookup = stateless_reply(registry, generation, Packet { op: 65, token: 2, name: 3, generation: 0, value: 0 })?
+    assert lookup.op == 129 && lookup.generation == generation && lookup.value == 0
+    let first = stateless_reply(registry, generation, Packet { op: 66, token: 3, name: 3, generation, value: 5 })?
+    let second = stateless_reply(registry, generation, Packet { op: 66, token: 4, name: 3, generation, value: 7 })?
+    assert first.op == 130 && first.value == 5 && second.op == 130 && second.value == 7 && second.token == 4
+    let stale = stateless_reply(registry, generation, Packet { op: 66, token: 5, name: 3, generation: generation + 1, value: 99 })?
+    assert stale.op == 131 && stale.value == 0 && stale.generation == generation + 1
+}
+
+test "host and connection-owned modes share phase and token validation" {
+    let request = Packet { op: 65, token: 2, name: 3, generation: 0, value: 0 }
+    validate_request(request, 2, 3)?
+    let old: Option<()> = try validate_request(request, 2, 2)
+    let future: Option<()> = try validate_request(request, 1, 3)
+    let over: Option<()> = try validate_request(Packet { op: 66, token: 35, name: 3, generation: 2, value: 9 }, 35, 3)
+    assert old.is_none() && future.is_none() && over.is_none()
+    validate_request(Packet { op: 67, token: 35, name: 0, generation: 0, value: 0 }, 35, 3)?
 }
