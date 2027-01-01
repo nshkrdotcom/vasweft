@@ -201,6 +201,8 @@ are deliberately horizontal:
 - Root runtime: native concurrent connection ownership and wire projection.
 - `client`: a persistent connection with one reader, one writer, bounded
   pending operations and independently owned completion tickets.
+- `discovery`: bounded explicit peer directories, concurrent catalog observations,
+  exact routes and optional selection policies.
 - `mailbox`: an optional task-backed policy with bounded admission and a
   distinct reply sink per admitted work item. Direct handlers need no mailbox.
 
@@ -257,7 +259,7 @@ are only a readable example; the integration harness uses OS-assigned ports.
 
 Gamma sends analysis work to alpha and records its results in beta's
 independently owned volatile ledger. All nodes host binary echo, analysis,
-ledger, bounded wait, relay and job services; peer configuration belongs to
+ledger, bounded wait, relay, job and route services; peer configuration belongs to
 the example, not to the library. The native cluster acceptance drives the
 same binary, observes an out-of-order response, kills an admitted node,
 checks surviving nodes, rejects a stale reference and reconnects after restart.
@@ -265,6 +267,42 @@ checks surviving nodes, rejects a stale reference and reconnects after restart.
 payloads, duplicate IDs and stale incarnations. Both targets are intended to build
 from the same source; successful cross-environment execution must be reported
 from the actual workstation, not inferred from Linux results.
+
+### Service discovery and routing
+
+The `discovery` module takes a configured directory of at most 16 distinct
+logical peers and observes them concurrently using native Blood tasks. A
+catalog reports at most 256 registered services, exact endpoint generations
+and a revision that changes on every successful claim or retirement. The
+revision is meaningful only within the node incarnation reported by hello.
+Catalog observations are not execution leases or proof of node membership.
+The native v1 control request (kind 7) returns a kind-8 catalog in an ordinary
+correlated response; the application payload format remains independent.
+
+Applications may use `routes` to implement their own selection policies or
+`unique` to require one service across the entire successfully observed
+configured directory. The latter reports `Incomplete` if any peer cannot be
+observed, even if one reachable peer offers the service. A `Route` invokes its
+exact reference and never silently redirects to a restarted node. Catalog
+snapshots are point-in-time, not globally atomic; admission rechecks the
+actual registry. Discovery does not authenticate peers or prove partition-safe
+uniqueness, and an unreachable peer is not necessarily dead. Each network
+phase has a bounded budget; no background polling or retry is imposed.
+
+```sh
+./build/runtime-node host-services alpha 127.0.0.1:19001 echo,analyze
+./build/runtime-node host-services beta 127.0.0.1:19002 echo,ledger
+./build/runtime-node host-services gamma 127.0.0.1:19003 route alpha 127.0.0.1:19001 beta 127.0.0.1:19002
+./build/runtime-node discover caller alpha 127.0.0.1:19001 beta 127.0.0.1:19002
+./build/runtime-node call caller gamma 127.0.0.1:19003 route 'ledger put job complete'
+./build/runtime-node route caller ledger 'get job' alpha 127.0.0.1:19001 beta 127.0.0.1:19002
+```
+
+The same node executable hosts independently selected services. In this
+composition `ledger` and `analyze` have one observed destination each,
+`echo` is ambiguous, and a failed peer leaves the directory incomplete.
+Applications can choose other explicit routing policies without changing
+transport, endpoint admission or execution semantics.
 
 ## Shared native and Erlang execution
 

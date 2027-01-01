@@ -1,9 +1,14 @@
 namespace vasweft_runtime
 
 /// Native transport projection; admission and execution live in host.blood.
-priv fn reply(req: vasweft_runtime.message.Request, identity: vasweft_runtime.message.Identity, names: std.sync.Mutex<vasweft.endpoint.Registry>, permits: std.sync.Semaphore, limits: Limits) -> std.bytes.Bytes needs { Handler, std.tasks.Tasks } fails { vasweft.Error } {
+priv fn respond(req: vasweft_runtime.message.Request, identity: vasweft_runtime.message.Identity, names: std.sync.Mutex<vasweft.endpoint.Registry>, permits: std.sync.Semaphore, limits: Limits) -> std.bytes.Bytes needs { Handler, std.tasks.Tasks } fails { vasweft.Error } {
     let id = req.id
     if req.incarnation != identity.incarnation { return vasweft_runtime.message.response(id, .Stale, 0, [])? }
+    if req.catalog {
+        let snapshot = names.with { mut registry => registry.snapshot() }
+        let data = vasweft_runtime.message.encode_catalog(snapshot)?
+        return vasweft_runtime.message.response(id, .Completed, 0, data.view_of())?
+    }
     if req.resolve {
         let found = names.with { mut registry => registry.resolve(req.name) }
         if found is .Some(generation) { return vasweft_runtime.message.response(id, .Completed, generation, [])? }
@@ -46,7 +51,7 @@ priv fn execute_requests(identity: vasweft_runtime.message.Identity, names: std.
     while !std.tasks.scope_cancelled() {
         let next: Option<vasweft_runtime.message.Request> = try jobs.recv()
         let .Some(req) = next else { return }
-        let result: Option<std.bytes.Bytes> = try reply(req, identity, names, permits, limits)
+        let result: Option<std.bytes.Bytes> = try respond(req, identity, names, permits, limits)
         let packet = result ?? vasweft_runtime.message.response(req.id, .Unknown, 0, []) ?? std.bytes.Bytes.new()
         if replies.send(move packet).is_err() { return }
     }

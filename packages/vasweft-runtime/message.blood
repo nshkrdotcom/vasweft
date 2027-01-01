@@ -3,6 +3,7 @@ namespace vasweft_runtime.message
 /// Native runtime protocol v1. The transport never interprets application bytes.
 pub const MAX_NAME: u64 = 128
 pub const MAX_PAYLOAD: u64 = 65536
+pub const MAX_SERVICES: u64 = 256
 pub const MAX_IN_FLIGHT: u64 = 32
 pub const MAX_PACKET: u64 = MAX_PAYLOAD + MAX_NAME + 64
 
@@ -27,6 +28,7 @@ pub struct Response {
 pub struct Request {
     pub id: u64,
     pub resolve: bool,
+    pub catalog: bool = false,
     pub name: str,
     pub incarnation: Incarnation,
     pub generation: u64,
@@ -102,7 +104,8 @@ pub fn request(id: u64, resolve: bool, name: str, incarnation: Incarnation, gene
     bytes
 }
 pub fn decode_request(packet: [u8]) -> Request fails { vasweft.Error, std.Malformed } {
-    if packet.len() < 4 || (packet[3] != 3 && packet[3] != 4) { fail vasweft.Error.Invalid }
+    if packet.len() < 4 || (packet[3] != 3 && packet[3] != 4 && packet[3] != 7) { fail vasweft.Error.Invalid }
+    let catalog = packet[3] == 7
     let resolve = packet[3] == 3
     let c = vasweft.Cursor {}
     check(mut c, packet, packet[3])?
@@ -112,9 +115,9 @@ pub fn decode_request(packet: [u8]) -> Request fails { vasweft.Error, std.Malfor
     let name = read_name(mut c, packet)?
     let payload = std.bytes.Bytes.new()
     let rest = packet[c.pos..packet.len()]
-    if id == 0 || rest.len() > MAX_PAYLOAD || (resolve && (generation != 0 || rest.len() != 0)) || (!resolve && generation == 0) { fail vasweft.Error.Invalid }
+    if id == 0 || rest.len() > MAX_PAYLOAD || (resolve && (generation != 0 || rest.len() != 0)) || (catalog && (generation != 0 || rest.len() != 0 || name != "catalog")) || (!resolve && !catalog && generation == 0) { fail vasweft.Error.Invalid }
     payload.push_bytes(rest)
-    Request { id, resolve, name, incarnation, generation, payload }
+    Request { id, resolve, catalog, name, incarnation, generation, payload }
 }
 
 pub fn response(id: u64, status: Status, generation: u64, payload: [u8]) -> std.bytes.Bytes fails { vasweft.Error } {
@@ -179,4 +182,66 @@ pub fn decode_endpoint(packet: [u8]) -> Endpoint fails { vasweft.Error, std.Malf
     let generation = c.u64be(packet)?
     if generation == 0 || c.pos != packet.len() { fail vasweft.Error.Invalid }
     Endpoint { node: Identity { name: node, incarnation: inc }, name, generation }
+}
+
+pub fn catalog_request(id: u64, incarnation: Incarnation) -> std.bytes.Bytes fails { vasweft.Error } {
+    if id == 0 { fail .Invalid }
+    let bytes = header(7)
+    bytes.push_u64_be(id)
+    put_incarnation(mut bytes, incarnation)
+    bytes.push_u64_be(0)
+    put_name(mut bytes, "catalog")?
+    bytes
+}
+
+/// Catalog payload is independent of the application codec. The handshake
+/// identifies its owner; revision is monotonic only in that incarnation.
+pub fn encode_catalog(snapshot: vasweft.endpoint.Snapshot) -> std.bytes.Bytes fails { vasweft.Error } {
+    if snapshot.entries.len() > MAX_SERVICES { fail .Oversize }
+    let bytes = header(8)
+    bytes.push_u64_be(snapshot.revision)
+    bytes.push_u16_be(snapshot.entries.len().to_u16())
+    for entry in snapshot.entries {
+        if entry.generation == 0 || entry.generation > snapshot.revision { fail .Invalid }
+        put_name(mut bytes, entry.name)?
+        bytes.push_u64_be(entry.generation)
+    }
+    bytes
+}
+pub fn decode_catalog(packet: [u8]) -> vasweft.endpoint.Snapshot fails { vasweft.Error, std.Malformed } {
+    let c = vasweft.Cursor {}
+    check(mut c, packet, 8)?
+    let revision = c.u64be(packet)?
+    let count = c.u16be(packet)?.to_u64()
+    if count > MAX_SERVICES || count > revision { fail vasweft.Error.Invalid }
+    let entries = Vec.new<vasweft.endpoint.Entry>()
+    let seen = Map.new<str, u64>()
+    for _ in 0..count {
+        let name = read_name(mut c, packet)?
+        let generation = c.u64be(packet)?
+        if generation == 0 || generation > revision || seen.contains_str(name) { fail vasweft.Error.Invalid }
+        seen.insert_str_view(name, generation)
+        entries.push(vasweft.endpoint.Entry { name, generation })
+    }
+    if c.pos != packet.len() { fail vasweft.Error.Invalid }
+    vasweft.endpoint.Snapshot { revision, entries }
+}
+
+test "catalog control frames are bounded and round trip actual registry state" {
+    let r = vasweft.endpoint.registry(2)?
+    let g = r.claim("work")?
+    let _ = r.claim("sibling")?
+    assert r.release("work", g)
+    let snapshot = r.snapshot()
+    let encoded = encode_catalog(snapshot)?
+    let decoded = decode_catalog(encoded.view_of())?
+    assert decoded.revision == 3 && decoded.entries.len() == 1
+    assert decoded.entries[0].name == "sibling" && decoded.entries[0].generation == 2
+    let inc = Incarnation { high: 4, low: 5 }
+    let frame = catalog_request(42, inc)?
+    let req = decode_request(frame.view_of())?
+    assert req.catalog && !req.resolve && req.id == 42 && req.incarnation == inc
+    encoded.push_byte(0)
+    let malformed: Option<vasweft.endpoint.Snapshot> = try decode_catalog(encoded.view_of())
+    assert malformed.is_none()
 }

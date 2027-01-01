@@ -6,6 +6,7 @@ priv linear struct Pending {
     id: u64,
     generation: u64,
     resolve: bool,
+    catalog: bool,
     completion: std.sync.Sink<vasweft_runtime.message.Response>
 }
 priv linear struct State {
@@ -41,7 +42,7 @@ priv fn unknown(id: u64) -> vasweft_runtime.message.Response {
     vasweft_runtime.message.Response { id, status: .Unknown, generation: 0, payload: std.bytes.Bytes.new() }
 }
 priv fn finish(move entry: Pending, move response: vasweft_runtime.message.Response) {
-    let Pending { id: _, generation: _, resolve: _, completion } = move entry
+    let Pending { id: _, generation: _, resolve: _, catalog: _, completion } = move entry
     let _ = completion.try_send(move response)
     std.sync.Sink.release(move completion)
 }
@@ -74,6 +75,7 @@ pub struct Operation {
     pub incarnation: vasweft_runtime.message.Incarnation,
     pub generation: u64,
     pub resolve: bool,
+    pub catalog: bool = false,
     pub payload: std.bytes.Bytes
 }
 pub fn resolve(s: Session, name: str) -> Operation {
@@ -97,7 +99,11 @@ priv fn enqueue(s: Session, ops: Vec<Operation>, completions: std.sync.Channel<v
         for i in 0..count {
             let op = ops[i]
             if op.target != s.remote.name { fail vasweft_runtime.Error.WrongPeer }
-            packets.push(vasweft_runtime.message.request(first + i, op.resolve, op.name, op.incarnation, op.generation, op.payload.view_of())?)
+            if op.catalog {
+                packets.push(vasweft_runtime.message.catalog_request(first + i, op.incarnation)?)
+            } else {
+                packets.push(vasweft_runtime.message.request(first + i, op.resolve, op.name, op.incarnation, op.generation, op.payload.view_of())?)
+            }
         }
         // The reader must acquire this same lock before resolving a response,
         // so it cannot see a frame without its pending entry.
@@ -108,7 +114,7 @@ priv fn enqueue(s: Session, ops: Vec<Operation>, completions: std.sync.Channel<v
         }
         for i in 0..count {
             let op = ops[i]
-            state.pending.push(Pending { id: first + i, generation: op.generation, resolve: op.resolve, completion: completions.sink() })
+            state.pending.push(Pending { id: first + i, generation: op.generation, resolve: op.resolve, catalog: op.catalog, completion: completions.sink() })
         }
         state.next += count
         first
@@ -124,7 +130,9 @@ priv fn read_responses(fd: std.os.Fd, shared: std.sync.Mutex<State>) needs { std
             let .Some(i) = index else { fail vasweft.Error.Invalid }
             let p = state.pending[i]
             if response.status == .Completed || response.status == .ApplicationError {
-                if p.resolve {
+                if p.catalog {
+                    if response.status != .Completed || response.generation != 0 { fail vasweft.Error.Invalid }
+                } else if p.resolve {
                     if response.status != .Completed || response.generation == 0 || response.payload.len() != 0 { fail vasweft.Error.Invalid }
                 } else if response.generation != p.generation { fail vasweft.Error.Invalid }
             }
@@ -260,5 +268,33 @@ pub fn invoke_named(peer: Peer, local: vasweft_runtime.message.Identity, service
         let bytes = std.bytes.Bytes.new()
         bytes.push_bytes(payload)
         session.invoke(ref, move bytes, budget_ms)
+    }
+}
+
+/// The catalog is a read-only control operation on the existing multiplexed
+/// session. It neither invokes a handler nor spends an application permit.
+pub fn Session.catalog(s: Session, budget_ms: i64) -> Option<vasweft.endpoint.Snapshot> {
+    if budget_ms <= 0 || budget_ms.to_u64() > std.u64.MAX / 1000000 { return .None }
+    let op = Operation { name: "catalog", target: s.remote.name.clone(), incarnation: s.remote.incarnation, generation: 0, resolve: false, catalog: true, payload: std.bytes.Bytes.new() }
+    let submitted: Option<Ticket> = try s.submit(move op)
+    let .Some(ticket) = move submitted else { return .None }
+    let response = ticket.wait(budget_ms.to_u64() * 1000000)
+    if response.status != .Completed || response.generation != 0 { return .None }
+    try vasweft_runtime.message.decode_catalog(response.payload.view_of())
+}
+
+/// Never silently rediscover or redirect an exact reference. A different
+/// incarnation at this address is rejected before any application submission.
+pub fn invoke_exact(peer: Peer, local: vasweft_runtime.message.Identity, endpoint: vasweft_runtime.message.Endpoint, payload: [u8], budget_ms: i64) -> vasweft_runtime.Outcome needs { std.sys.Net, std.tasks.Tasks } {
+    if peer.name != endpoint.node.name || budget_ms <= 0 || budget_ms.to_u64() > std.u64.MAX / 1000000 || payload.len() > vasweft_runtime.message.MAX_PAYLOAD { return vasweft_runtime.rejected(.Invalid) }
+    let connected: Option<Session> = try connect(peer.address, local, peer.name, budget_ms)
+    let .Some(session) = move connected else { return vasweft_runtime.rejected(.Unavailable) }
+    defer Session.close(move session)
+    scope {
+        let pump = fork { session.run() }
+        defer std.tasks.Task.cancel(move pump)
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_bytes(payload)
+        session.invoke(endpoint, move bytes, budget_ms)
     }
 }

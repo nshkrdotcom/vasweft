@@ -1343,8 +1343,33 @@ class RuntimeEnvelope(unittest.TestCase):
         actual = {recv_frame(sock, 4) for _ in range(3)}
         self.assertEqual(actual, {response(2, 0, generation, binary_data),
                                   response(3, 3, 0), response(4, 2, 0)})
+        # Independently decode the catalog: no production codec, and all
+        # advertised generations must correspond to the actual registry.
+        sock.sendall(request(7, 5, b"catalog", 0))
+        catalog = recv_frame(sock, 4)
+        self.assertEqual(catalog[:21], response(5, 0, 0))
+        self.assertEqual(catalog[21:25], b"VW\x01\x08")
+        revision, count = struct.unpack_from(">QH", catalog, 25)
+        offset = 35
+        entries = {}
+        for _ in range(count):
+            size = struct.unpack_from(">H", catalog, offset)[0]
+            offset += 2
+            name = catalog[offset:offset + size]
+            offset += size
+            gen = struct.unpack_from(">Q", catalog, offset)[0]
+            offset += 8
+            self.assertNotIn(name, entries)
+            entries[name] = gen
+        self.assertEqual(offset, len(catalog))
+        self.assertEqual(revision, 7)
+        self.assertEqual(set(entries), {b"echo", b"analyze", b"ledger", b"wait", b"relay", b"job", b"route"})
+        self.assertEqual(entries[b"echo"], generation)
+        self.assertEqual(set(entries.values()), set(range(1, 8)))
+        sock.sendall(request(7, 6, b"catalog", 0, incarnation=obsolete))
+        self.assertEqual(recv_frame(sock, 4), response(6, 3, 0))
         # A duplicate request id is a protocol violation, not re-execution.
-        sock.sendall(request(4, 4, b"echo", generation, b"duplicate"))
+        sock.sendall(request(4, 6, b"echo", generation, b"duplicate"))
         assert_socket_closed(self, sock)
 
 

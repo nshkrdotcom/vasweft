@@ -1,15 +1,13 @@
 namespace runtime_node
 
-priv fn host(name: str, address: std.sys.SocketAddr, move peers: Vec<vasweft_runtime.client.Peer>, config: Option<runtime_node.federation.Config>) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { vasweft_runtime.Error, vasweft.endpoint.Error, std.os.Errno, std.sys.IoError, shunt.Error, vasweft.Error, std.tasks.Timeout } {
+priv fn host(name: str, address: std.sys.SocketAddr, move peers: Vec<vasweft_runtime.client.Peer>, services: Vec<str>, config: Option<runtime_node.federation.Config>) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { vasweft_runtime.Error, vasweft.endpoint.Error, std.os.Errno, std.sys.IoError, shunt.Error, vasweft.Error, std.tasks.Timeout } {
     let n = vasweft_runtime.node(name, 32)?
     defer vasweft_runtime.Node.close(move n)
-    let _ = n.register("echo")?
-    let _ = n.register("analyze")?
-    let ledger_lease = n.register("ledger")?
-    let generation = ledger_lease.reference().generation
-    let _ = n.register("wait")?
-    let _ = n.register("relay")?
-    let _ = n.register("job")?
+    let generation = 0u64
+    for service in services {
+        let lease = n.register(service)?
+        if service == "ledger" { generation = lease.reference().generation }
+    }
     let queue = vasweft_runtime.mailbox.open(32)?
     defer vasweft_runtime.mailbox.close(move queue)
     let listener = std.sys.Net.listen(address, std.sys.ListenOptions {})?
@@ -32,7 +30,7 @@ priv fn host(name: str, address: std.sys.SocketAddr, move peers: Vec<vasweft_run
     }
 }
 
-priv fn status_name(status: vasweft_runtime.message.Status) -> str {
+pub fn status_name(status: vasweft_runtime.message.Status) -> str {
     match status { .Completed => "ok", .ApplicationError => "application-error", .Rejected => "rejected", .Stale => "stale", .Busy => "busy", .Unknown => "unknown" }
 }
 
@@ -108,19 +106,20 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.
     let args = std.os.args()
     if args.len() == 0 { return 2 }
     let mode = args[0]
-    if mode == "host" || mode == "federate" {
-        let first_peer = if mode == "host" { 3u64 } else { 5u64 }
-        if args.len() < first_peer || args.len() > first_peer + 4 || args.len() % 2 == 0 { return 2 }
+    if mode == "discover" || mode == "route" {
+        if (mode == "discover" && args.len() < 4) || (mode == "route" && args.len() < 6) { return 2 }
+        provide { std.tasks.PoolTasks } { return runtime_node.discovery.inspect(args)? }
+    }
+    if mode == "host" || mode == "federate" || mode == "host-services" {
+        let first_peer = if mode == "host" { 3u64 } else if mode == "host-services" { 4u64 } else { 5u64 }
+        if args.len() < first_peer { return 2 }
         let config: Option<runtime_node.federation.Config> = if mode == "federate" { runtime_node.federation.config(args[3], args[4]) } else { .None }
         if mode == "federate" && config.is_none() { return 2 }
-        let peers = Vec.new<vasweft_runtime.client.Peer>()
-        for i in 0..((args.len() - first_peer) / 2) {
-            let name = args[first_peer + i * 2]
-            if !vasweft_runtime.message.valid_name(name) { return 2 }
-            peers.push(vasweft_runtime.client.Peer { name: name.clone(), address: std.sys.SocketAddr.parse(args[first_peer + 1 + i * 2])? })
-        }
+        let .Some(peers) = runtime_node.discovery.peers(args, first_peer) else { return 2 }
+        let names: Option<Vec<str>> = if mode == "host-services" { runtime_node.discovery.service_list(args[3]) } else { .Some(["echo", "analyze", "ledger", "wait", "relay", "job", "route"]) }
+        let .Some(services) = names else { return 2 }
         let address = std.sys.SocketAddr.parse(args[2])?
-        provide { std.tasks.PoolTasks } { host(args[1], address, move peers, config)? }
+        provide { std.tasks.PoolTasks } { host(args[1], address, move peers, services, config)? }
         return 0
     }
     if mode == "ref" && args.len() != 5 { return 2 }

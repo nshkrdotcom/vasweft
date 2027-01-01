@@ -25,7 +25,7 @@ pub struct Node {
     priv limits: Limits
 }
 pub fn node(name: str, capacity: u64, limits: Limits = Limits {}) -> Node needs { std.sys.Random } fails { Error, vasweft.endpoint.Error, std.os.Errno } {
-    if !vasweft_runtime.message.valid_name(name) || !valid_limits(limits) { fail .Configuration }
+    if !vasweft_runtime.message.valid_name(name) || !valid_limits(limits) || capacity > vasweft_runtime.message.MAX_SERVICES { fail .Configuration }
     let identity = vasweft_runtime.message.Identity { name: name.clone(), incarnation: vasweft_runtime.message.incarnation()? }
     let registry = vasweft.endpoint.registry(capacity)?
     Node { identity, names: std.sync.Mutex.new(move registry), permits: std.sync.Semaphore.new(limits.executions), limits }
@@ -72,6 +72,11 @@ priv fn dispatch(identity: vasweft_runtime.message.Identity, names: std.sync.Mut
     let .Some(value) = result else { return uncertain(.Deadline) }
     if value.payload().len() > vasweft_runtime.message.MAX_PAYLOAD { return uncertain(.Oversize) }
     value
+}
+
+/// Coherent discovery snapshot from the same admission registry.
+pub fn Node.catalog(n: Node) -> vasweft.endpoint.Snapshot {
+    n.names.with { mut names => names.snapshot() }
 }
 
 /// Local and alternate-protocol callers execute through the very same host.

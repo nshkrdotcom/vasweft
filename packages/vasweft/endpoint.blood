@@ -9,7 +9,8 @@ pub enum Error { InvalidCapacity, InvalidName, Occupied, Full, Exhausted }
 pub struct Registry {
     priv names: Map<str, u64>,
     priv capacity: u64,
-    priv issued: u64 = 0
+    priv issued: u64 = 0,
+    priv revision: u64 = 0
 }
 
 pub fn registry(capacity: u64) -> Registry fails { Error } {
@@ -27,8 +28,9 @@ pub fn Registry.claim(mut r: Registry, name: str) -> u64 fails { Error } {
     if name.len() == 0 { fail .InvalidName }
     if r.names.contains_str(name) { fail .Occupied }
     if r.names.len() >= r.capacity { fail .Full }
-    if r.issued == std.u64.MAX { fail .Exhausted }
+    if r.issued == std.u64.MAX || std.u64.MAX - r.revision - r.names.len() < 2 { fail .Exhausted }
     r.issued += 1
+    r.revision += 1
     r.names.insert_str_view(name, r.issued)
     r.issued
 }
@@ -39,6 +41,7 @@ pub fn Registry.release(mut r: Registry, name: str, generation: u64) -> bool {
     let .Some(current) = r.resolve(name) else { return false }
     if current != generation { return false }
     let _ = r.names.remove(name)
+    r.revision += 1
     true
 }
 
@@ -83,4 +86,30 @@ test "endpoint generations never wrap on exhaustion" {
     assert r.release("last", last)
     let wrap: Option<u64> = try r.claim("next")
     assert wrap.is_none() && r.resolve("next").is_none()
+}
+
+/// Coherent owner-local view; callers synchronize around this operation.
+pub struct Entry { pub name: str, pub generation: u64 }
+pub struct Snapshot { pub revision: u64, pub entries: Vec<Entry> }
+pub fn Registry.snapshot(r: Registry) -> Snapshot {
+    let entries = Vec.new<Entry>()
+    for name in r.names.keys_view() {
+        if r.resolve(name) is .Some(generation) { entries.push(Entry { name: name.clone(), generation }) }
+    }
+    Snapshot { revision: r.revision, entries }
+}
+
+test "catalog revisions cover claim and retirement without reusing generations" {
+    let r = registry(2)?
+    assert r.snapshot().revision == 0
+    let first = r.claim("work")?
+    let second = r.claim("sibling")?
+    assert r.snapshot().revision == 2 && r.snapshot().entries.len() == 2
+    assert !r.release("work", second)
+    assert r.snapshot().revision == 2
+    assert r.release("work", first)
+    assert r.snapshot().revision == 3 && r.snapshot().entries.len() == 1
+    let next = r.claim("work")?
+    assert next > second && r.snapshot().revision == 4
+    assert !r.release("work", first)
 }

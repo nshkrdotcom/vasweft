@@ -66,3 +66,35 @@ test "three real nodes execute concurrent distributed jobs and fence a restarted
         assert node_result(["call", "caller", "gamma", ca, "job", "three ok"])? == "ok bytes=2 sum=218 zeros=0\n"
     }
 }
+
+@tag("cluster_socket")
+@timeout(ms: 45000)
+test "configured nodes discover service catalogs and route without guessing across failures" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        let a = std.sys.spawn_io(node_command(["host-services", "alpha", "127.0.0.1:0", "echo,analyze"]), std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move a)
+        let aout = std.bytes.Bytes.new()
+        let ap = ready(mut a, "ready:", mut aout)?
+        let aa = "127.0.0.1:$ap"
+        let ba = {
+            let b = std.sys.spawn_io(node_command(["host-services", "beta", "127.0.0.1:0", "ledger,echo"]), std.sys.SpawnOptions.piped())?
+            defer std.sys.IoChild.abort(move b)
+            let bout = std.bytes.Bytes.new()
+            let bp = ready(mut b, "ready:", mut bout)?
+            let ba = "127.0.0.1:$bp"
+            let c = std.sys.spawn_io(node_command(["host-services", "gamma", "127.0.0.1:0", "route", "alpha", aa.clone(), "beta", ba.clone()]), std.sys.SpawnOptions.piped())?
+            defer std.sys.IoChild.abort(move c)
+            let cout = std.bytes.Bytes.new()
+            let cp = ready(mut c, "ready:", mut cout)?
+            let ca = "127.0.0.1:$cp"
+            assert node_result(["route", "caller", "echo", "ambiguous", "alpha", aa.clone(), "beta", ba.clone()])? == "ambiguous\n"
+            assert node_result(["route", "caller", "missing", "value", "alpha", aa.clone(), "beta", ba.clone()])? == "missing\n"
+            assert node_result(["call", "caller", "gamma", ca.clone(), "route", "analyze abc"])? == "ok bytes=3 sum=294 zeros=0\n"
+            assert node_result(["call", "caller", "gamma", ca, "route", "ledger put job complete"])? == "ok stored\n"
+            assert node_result(["route", "caller", "ledger", "get job", "alpha", aa.clone(), "beta", ba.clone()])? == "ok complete\n"
+            ba
+        }
+        assert node_result(["route", "caller", "analyze", "abc", "alpha", aa.clone(), "beta", ba])? == "incomplete\n"
+        assert node_result(["route", "caller", "echo", "alive", "alpha", aa])? == "ok alive\n"
+    }
+}

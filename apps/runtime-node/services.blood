@@ -92,6 +92,7 @@ pub layer Services(move queue: std.sync.Sink<vasweft_runtime.mailbox.Work>, move
         let .Some(input) = text else { return bad("invalid text") }
         let fields = std.text.splitn(input, " ", 2)
         if fields.len() != 2 { return bad("expected name and data") }
+        if name == "route" { return runtime_node.discovery.route(local, peers, fields[0], std.bytes.of_str(fields[1]).view_of()) }
         if name == "relay" {
             if peers.len() < 1 || fields[0] == "relay" || fields[0] == "job" { return bad("relay unavailable") }
             return remote(local, peers[0], fields[0], std.bytes.of_str(fields[1]).view_of())
