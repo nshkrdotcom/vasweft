@@ -14,21 +14,21 @@ pub enum EventKind { PeerAdded, PeerRemoved, PeerRetargeted, NodeObserved, NodeU
 pub struct Event {
     pub kind: EventKind,
     pub peer: str,
-    pub endpoint: Option<vasweft_runtime.message.Endpoint> = .None,
-    pub previous: Option<vasweft_runtime.message.Incarnation> = .None,
-    pub current: Option<vasweft_runtime.message.Incarnation> = .None
+    pub endpoint: Option<vasweft_service.reference.Endpoint> = .None,
+    pub previous: Option<vasweft_service.reference.Incarnation> = .None,
+    pub current: Option<vasweft_service.reference.Incarnation> = .None
 }
 pub struct View {
-    pub peer: vasweft_runtime.client.Peer,
+    pub peer: vasweft_rpc.client.Peer,
     pub epoch: u64,
     pub reachability: Reachability = .Pending,
-    pub catalog: Option<vasweft_runtime.discovery.Catalog> = .None,
+    pub catalog: Option<vasweft_rpc.discovery.Catalog> = .None,
     priv issued: u64 = 0,
     priv applied: u64 = 0
 }
 /// Stamps fence asynchronous completions from retired membership configurations
 /// and older attempts. Incarnations are opaque, never numerically ordered.
-pub struct Probe { pub slot: u64, pub epoch: u64, pub sequence: u64, pub peer: vasweft_runtime.client.Peer }
+pub struct Probe { pub slot: u64, pub epoch: u64, pub sequence: u64, pub peer: vasweft_rpc.client.Peer }
 @sealed pub struct State {
     priv slots: Vec<Option<View>>,
     priv epoch: u64 = 0
@@ -56,11 +56,11 @@ priv fn find(s: State, name: str) -> Option<u64> {
 /// Configure or retarget a logical peer. Identical configuration is a no-op.
 /// Retargeting withdraws availability, preserves last-known catalog for
 /// comparison, and invalidates every outstanding probe of the old address.
-pub fn State.configure(mut s: State, peer: vasweft_runtime.client.Peer) -> (u64, Vec<Event>) fails { Error } {
-    if !vasweft_runtime.message.valid_name(peer.name) || peer.address.port() == 0 { fail .Configuration }
+pub fn State.configure(mut s: State, peer: vasweft_rpc.client.Peer) -> (u64, Vec<Event>) fails { Error } {
+    if !vasweft_service.reference.valid_name(peer.name) || peer.address.port() == 0 { fail .Configuration }
     let old = find(s, peer.name)
     let slot = 0u64
-    let catalog: Option<vasweft_runtime.discovery.Catalog> = .None
+    let catalog: Option<vasweft_rpc.discovery.Catalog> = .None
     let kind = EventKind.PeerAdded
     if old is .Some(i) {
         slot = i
@@ -90,17 +90,17 @@ pub fn State.issue(mut s: State, slot: u64, epoch: u64) -> Option<Probe> {
     s.slots[slot] = .Some(view)
     .Some(probe)
 }
-priv fn endpoint(catalog: vasweft_runtime.discovery.Catalog, entry: vasweft_identity.endpoint.Entry) -> vasweft_runtime.message.Endpoint {
-    vasweft_runtime.message.Endpoint { node: catalog.owner.clone(), name: entry.name.clone(), generation: entry.generation }
+priv fn endpoint(catalog: vasweft_rpc.discovery.Catalog, entry: vasweft_identity.endpoint.Entry) -> vasweft_service.reference.Endpoint {
+    vasweft_service.reference.Endpoint { node: catalog.owner.clone(), name: entry.name.clone(), generation: entry.generation }
 }
-priv fn contains(catalog: vasweft_runtime.discovery.Catalog, entry: vasweft_identity.endpoint.Entry) -> bool {
+priv fn contains(catalog: vasweft_rpc.discovery.Catalog, entry: vasweft_identity.endpoint.Entry) -> bool {
     for found in catalog.snapshot.entries { if found.name == entry.name && found.generation == entry.generation { return true } }
     false
 }
-priv fn same_incarnation(a: vasweft_runtime.discovery.Catalog, b: vasweft_runtime.discovery.Catalog) -> bool {
+priv fn same_incarnation(a: vasweft_rpc.discovery.Catalog, b: vasweft_rpc.discovery.Catalog) -> bool {
     a.owner.name == b.owner.name && a.owner.incarnation == b.owner.incarnation
 }
-priv fn catalog_events(old: Option<vasweft_runtime.discovery.Catalog>, fresh: vasweft_runtime.discovery.Catalog, mut events: Vec<Event>) {
+priv fn catalog_events(old: Option<vasweft_rpc.discovery.Catalog>, fresh: vasweft_rpc.discovery.Catalog, mut events: Vec<Event>) {
     let name = fresh.owner.name
     if old is .Some(previous) {
         if !same_incarnation(previous, fresh) {
@@ -122,7 +122,7 @@ priv fn catalog_events(old: Option<vasweft_runtime.discovery.Catalog>, fresh: va
 /// Only accepted observations alter state. Revisions are comparable solely
 /// within one incarnation. An unreachable peer retains its last-known catalog
 /// for diagnostics and diffing, but never contributes available routes.
-pub fn State.apply(mut s: State, probe: Probe, health: vasweft_runtime.discovery.Health) -> Vec<Event> {
+pub fn State.apply(mut s: State, probe: Probe, health: vasweft_rpc.discovery.Health) -> Vec<Event> {
     let events = Vec.new<Event>()
     let .Some(view) = s.at(probe.slot) else { return events }
     if view.epoch != probe.epoch || probe.sequence <= view.applied || probe.sequence > view.issued || view.peer.name != probe.peer.name { return events }
@@ -159,18 +159,18 @@ pub fn State.apply(mut s: State, probe: Probe, health: vasweft_runtime.discovery
 
 /// Reuse the native runtime's route/selection contract. No automatic redirect
 /// from an exact reference and no inference of uniqueness from a partial view.
-pub fn observations(views: Vec<View>) -> Vec<vasweft_runtime.discovery.Observation> {
-    let out = Vec.new<vasweft_runtime.discovery.Observation>()
+pub fn observations(views: Vec<View>) -> Vec<vasweft_rpc.discovery.Observation> {
+    let out = Vec.new<vasweft_rpc.discovery.Observation>()
     for view in views {
-        let health: vasweft_runtime.discovery.Health = match view.reachability {
+        let health: vasweft_rpc.discovery.Health = match view.reachability {
             .Reachable => { if view.catalog is .Some(c) { .Observed(c.clone()) } else { .NoCatalog } },
             .WrongIdentity => .WrongIdentity,
             .NoCatalog => .NoCatalog,
             _ => .Unreachable
         }
-        out.push(vasweft_runtime.discovery.Observation { peer: view.peer.clone(), health })
+        out.push(vasweft_rpc.discovery.Observation { peer: view.peer.clone(), health })
     }
     out
 }
-pub fn candidates(views: Vec<View>, service: str) -> Vec<vasweft_runtime.discovery.Route> { vasweft_runtime.discovery.routes(observations(views), service) }
-pub fn unique(views: Vec<View>, service: str) -> vasweft_runtime.discovery.Selection { vasweft_runtime.discovery.unique(observations(views), service) }
+pub fn candidates(views: Vec<View>, service: str) -> Vec<vasweft_rpc.discovery.Route> { vasweft_rpc.discovery.routes(observations(views), service) }
+pub fn unique(views: Vec<View>, service: str) -> vasweft_rpc.discovery.Selection { vasweft_rpc.discovery.unique(observations(views), service) }

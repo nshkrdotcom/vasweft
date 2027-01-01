@@ -12,17 +12,17 @@ pub struct ObserveLimits {
     pub max_retry_ms: u64 = 3000
 }
 priv fn valid(l: ObserveLimits) -> bool {
-    l.connect_ms > 0 && l.connect_ms <= 30000 && l.watch_ms > 0 && l.watch_ms <= vasweft_runtime.message.MAX_WATCH_MS &&
+    l.connect_ms > 0 && l.connect_ms <= 30000 && l.watch_ms > 0 && l.watch_ms <= vasweft_service.MAX_WATCH_MS &&
     l.budget_ms > l.watch_ms.to_i64() && l.budget_ms <= 30000 && l.min_retry_ms > 0 && l.min_retry_ms <= l.max_retry_ms && l.max_retry_ms <= 60000
 }
-priv fn report(t: Topology, slot: u64, epoch: u64, health: vasweft_runtime.discovery.Health) -> bool {
+priv fn report(t: Topology, slot: u64, epoch: u64, health: vasweft_rpc.discovery.Health) -> bool {
     let .Some(probe) = issue(t, slot, epoch) else { return false }
     apply(t, probe, health)
     true
 }
 /// A successful connection retains its own watch revision. Reconnection must
 /// obtain a full catalog before comparing revisions; a reboot may reset them.
-priv fn watch_session(t: Topology, slot: u64, epoch: u64, session: vasweft_runtime.client.Session, limits: ObserveLimits) -> bool needs { std.tasks.Tasks, std.sys.Net } {
+priv fn watch_session(t: Topology, slot: u64, epoch: u64, session: vasweft_rpc.client.Session, limits: ObserveLimits) -> bool needs { std.tasks.Tasks, std.sys.Net } {
     scope {
         let pump = fork { session.run() }
         defer std.tasks.Task.cancel(move pump)
@@ -30,14 +30,14 @@ priv fn watch_session(t: Topology, slot: u64, epoch: u64, session: vasweft_runti
             let _ = report(t, slot, epoch, .NoCatalog)
             return false
         }
-        if !report(t, slot, epoch, .Observed(vasweft_runtime.discovery.Catalog { owner: session.remote.clone(), snapshot: initial.clone() })) { return false }
+        if !report(t, slot, epoch, .Observed(vasweft_rpc.discovery.Catalog { owner: session.remote.clone(), snapshot: initial.clone() })) { return false }
         let revision = initial.revision
         while !std.tasks.scope_cancelled() {
             let .Some(probe) = issue(t, slot, epoch) else { return true }
             match session.watch(revision, limits.watch_ms, limits.budget_ms) {
                 .Changed(snapshot) => {
                     revision = snapshot.revision
-                    apply(t, probe, .Observed(vasweft_runtime.discovery.Catalog { owner: session.remote.clone(), snapshot }))
+                    apply(t, probe, .Observed(vasweft_rpc.discovery.Catalog { owner: session.remote.clone(), snapshot }))
                 },
                 .Unchanged(_) => {},
                 .Busy => {
@@ -55,17 +55,17 @@ priv fn watch_session(t: Topology, slot: u64, epoch: u64, session: vasweft_runti
         true
     }
 }
-priv fn connect_and_watch(t: Topology, slot: u64, view: View, local: vasweft_runtime.message.Identity, limits: ObserveLimits) -> bool needs { std.tasks.Tasks, std.sys.Net } {
-    let session = vasweft_runtime.client.connect(view.peer.address, local, view.peer.name, limits.connect_ms) catch {
-        vasweft_runtime.Error.WrongPeer => { let _ = report(t, slot, view.epoch, .WrongIdentity); return false },
-        std.sys.IoError { .. } | std.tasks.Timeout { .. } | std.Malformed { .. } | vasweft.Error.Truncated | vasweft.Error.Oversize | vasweft.Error.Invalid | vasweft.Error.Closed | vasweft_runtime.Error.Configuration | vasweft_runtime.Error.Busy | vasweft_runtime.Error.Closed => { let _ = report(t, slot, view.epoch, .Unreachable); return false }
+priv fn connect_and_watch(t: Topology, slot: u64, view: View, local: vasweft_service.reference.Identity, limits: ObserveLimits) -> bool needs { std.tasks.Tasks, std.sys.Net } {
+    let session = vasweft_rpc.client.connect(view.peer.address, local, view.peer.name, limits.connect_ms) catch {
+        vasweft_rpc.Error.WrongPeer => { let _ = report(t, slot, view.epoch, .WrongIdentity); return false },
+        std.sys.IoError { .. } | std.tasks.Timeout { .. } | std.Malformed { .. } | vasweft.Error.Truncated | vasweft.Error.Oversize | vasweft.Error.Invalid | vasweft.Error.Closed | vasweft_rpc.Error.Configuration | vasweft_rpc.Error.Busy | vasweft_rpc.Error.Closed => { let _ = report(t, slot, view.epoch, .Unreachable); return false }
     }
-    defer vasweft_runtime.client.Session.close(move session)
+    defer vasweft_rpc.client.Session.close(move session)
     watch_session(t, slot, view.epoch, session, limits)
 }
 /// Deterministic, bounded backoff. This is observer policy, not a scheduler.
 /// The per-node incarnation and attempt ordinal desynchronize retrying peers.
-priv fn retry(t: Topology, slot: u64, view: View, local: vasweft_runtime.message.Identity, limits: ObserveLimits) needs { std.tasks.Tasks, std.sys.Net } {
+priv fn retry(t: Topology, slot: u64, view: View, local: vasweft_service.reference.Identity, limits: ObserveLimits) needs { std.tasks.Tasks, std.sys.Net } {
     let delay = limits.min_retry_ms
     let attempt = 0u64
     while !std.tasks.scope_cancelled() {
@@ -79,7 +79,7 @@ priv fn retry(t: Topology, slot: u64, view: View, local: vasweft_runtime.message
         attempt = (attempt + 1) % 65521
     }
 }
-priv fn slot_loop(t: Topology, slot: u64, local: vasweft_runtime.message.Identity, limits: ObserveLimits) needs { std.tasks.Tasks, std.sys.Net } {
+priv fn slot_loop(t: Topology, slot: u64, local: vasweft_service.reference.Identity, limits: ObserveLimits) needs { std.tasks.Tasks, std.sys.Net } {
     let channel = t.controls.with { mut c => c[slot].changed.with_receiver(|r| { r.share() }) }
     defer std.sync.Receiver.release(move channel)
     while !std.tasks.scope_cancelled() {
@@ -97,7 +97,7 @@ priv fn slot_loop(t: Topology, slot: u64, local: vasweft_runtime.message.Identit
 }
 /// Run once in an owning Blood scope. Configure/remove are safe while the
 /// driver runs. No background process, global registry or scheduler is added.
-pub fn Topology.run(t: Topology, local: vasweft_runtime.message.Identity, limits: ObserveLimits = ObserveLimits {}) needs { std.tasks.Tasks, std.sys.Net } fails { Error } {
+pub fn Topology.run(t: Topology, local: vasweft_service.reference.Identity, limits: ObserveLimits = ObserveLimits {}) needs { std.tasks.Tasks, std.sys.Net } fails { Error } {
     if !valid(limits) { fail .Configuration }
     if !t.driver.try_acquire_one() { fail .Configuration }
     defer t.driver.release(1)

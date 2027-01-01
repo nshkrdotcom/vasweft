@@ -1,0 +1,292 @@
+namespace vasweft_service
+
+@derive(Copy)
+pub enum Error { Configuration }
+
+@derive(Copy)
+pub struct Limits {
+    pub executions: u64 = 32,
+    pub watchers: u64 = 8,
+    pub watch_ms: u32 = MAX_WATCH_MS
+}
+priv fn valid_limits(limits: Limits) -> bool {
+    limits.executions > 0 && limits.executions <= 1024 && limits.watchers > 0 && limits.watchers <= 64 && limits.watch_ms > 0 && limits.watch_ms <= MAX_WATCH_MS
+}
+
+/// Application-selected binding ownership; no execution or message model.
+/// Retain runs under the registry lock: it must be nonblocking and must not
+/// reenter the node. Release is always outside that lock, including retirement.
+pub trait Binding {
+    fn retain(value: Self) -> Self;
+    fn release(move value: Self);
+}
+
+@derive(Copy)
+pub struct Direct {}
+impl Binding for Direct {
+    fn retain(value: Direct) -> Direct { value }
+    fn release(move _value: Direct) {}
+}
+
+priv linear struct Bound<B> { generation: u64, value: B }
+priv linear struct RegistryState<B> {
+    registry: vasweft_identity.endpoint.Registry,
+    bindings: Vec<Bound<B>>,
+    changed: std.sync.Shared<std.sync.WaitFlag>
+}
+priv fn advance<B: ?Discard + std.Portable + std.Storable + Binding>(mut state: RegistryState<B>) -> std.sync.Shared<std.sync.WaitFlag> {
+    std.mem.replace(mut state.changed, std.sync.Shared.new(std.sync.WaitFlag.new()))
+}
+priv fn notify(move flag: std.sync.Shared<std.sync.WaitFlag>) {
+    flag.with(|f| f.notify_all())
+    std.sync.Shared.release_with(move flag, std.sync.WaitFlag.close)
+}
+/// Catalog and optional execution bindings are one atomic owner-local state.
+/// Watches have their own permits and one-shot revision notifications.
+pub struct Node<B> {
+    pub identity: vasweft_service.reference.Identity,
+    priv names: std.sync.Shared<std.sync.Mutex<RegistryState<B>>>,
+    priv permits: std.sync.Semaphore,
+    priv watchers: std.sync.Semaphore,
+    priv limits: Limits
+}
+pub fn node<B: ?Discard + std.Portable + std.Storable + Binding>(name: str, capacity: u64, limits: Limits = Limits {}) -> Node<B> needs { std.sys.Random } fails { Error, vasweft_identity.endpoint.Error, std.os.Errno } {
+    if !vasweft_service.reference.valid_name(name) || !valid_limits(limits) || capacity > vasweft_service.MAX_SERVICES { fail .Configuration }
+    let identity = vasweft_service.reference.Identity { name: name.clone(), incarnation: vasweft_service.reference.incarnation()? }
+    let registry = vasweft_identity.endpoint.registry(capacity)?
+    Node<B> { identity, names: std.sync.Shared.new_mutex(RegistryState<B> { registry, bindings: Vec.new<Bound<B>>(), changed: std.sync.Shared.new(std.sync.WaitFlag.new()) }), permits: std.sync.Semaphore.new(limits.executions), watchers: std.sync.Semaphore.new(limits.watchers), limits }
+}
+/// Linear owner-issued registration token. A remote reference is not a lease.
+/// Owners must consume the lease, normally with a scoped deferred retirement.
+@sealed pub linear struct EndpointLease<B> {
+    priv node: vasweft_service.reference.Identity,
+    priv name: str,
+    priv generation: u64,
+    priv owner: std.sync.Shared<std.sync.Mutex<RegistryState<B>>>
+}
+pub fn EndpointLease.reference<B: ?Discard + std.Portable + std.Storable + Binding>(lease: EndpointLease<B>) -> vasweft_service.reference.Endpoint {
+    vasweft_service.reference.Endpoint { node: lease.node.clone(), name: lease.name.clone(), generation: lease.generation }
+}
+pub fn Node.register<B: ?Discard + std.Portable + std.Storable + Binding>(n: Node<B>, name: str, binding: B) -> EndpointLease<B> fails { Error, vasweft_identity.endpoint.Error } {
+    if !vasweft_service.reference.valid_name(name) { fail .Configuration }
+    let (generation, changed) = n.names.with_mutex { mut state =>
+        let generation = state.registry.claim(name)?
+        state.bindings.push(Bound<B> { generation, value: Binding.retain(binding) })
+        (generation, advance(mut state))
+    }
+    notify(move changed)
+    EndpointLease<B> { node: n.identity.clone(), name: name.clone(), generation, owner: n.names.share() }
+}
+/// Resolve without extending the binding lifetime.
+pub fn Node.resolve<B: ?Discard + std.Portable + std.Storable + Binding>(n: Node<B>, name: str) -> Option<vasweft_service.reference.Endpoint> {
+    let .Some(generation) = n.names.with_mutex { mut state => state.registry.resolve(name) } else { return .None }
+    .Some(vasweft_service.reference.Endpoint { node: n.identity.clone(), name: name.clone(), generation })
+}
+pub fn EndpointLease.retire<B: ?Discard + std.Portable + std.Storable + Binding>(move lease: EndpointLease<B>) -> bool {
+    let EndpointLease { node: _, name, generation, owner } = move lease
+    defer std.sync.Shared.release_mutex_with(move owner, |move state| { close_registry(move state) })
+    let retired: Option<(Option<Bound<B>>, std.sync.Shared<std.sync.WaitFlag>)> = owner.with_mutex { mut state =>
+        if !state.registry.release(name, generation) { return .None }
+        let removed: Option<Bound<B>> = if state.bindings.find_index(|b| { b.generation == generation }) is .Some(i) {
+            try state.bindings.swap_remove(i)
+        } else { .None }
+        .Some((move removed, advance(mut state)))
+    }
+    let .Some((removed, flag)) = move retired else { return false }
+    notify(move flag)
+    if (move removed) is .Some(b) {
+        let Bound { generation: _, value } = move b
+        Binding.release(move value)
+    }
+    true
+}
+priv fn close_registry<B: ?Discard + std.Portable + std.Storable + Binding>(move state: RegistryState<B>) {
+    let RegistryState { registry: _, bindings, changed } = move state
+    std.Vec.drain_with(move bindings, |move b| { let Bound { generation: _, value } = move b; Binding.release(move value) })
+    notify(move changed)
+}
+pub fn Node.close<B: ?Discard + std.Portable + std.Storable + Binding>(move n: Node<B>) {
+    let Node { identity: _, names, permits: _, watchers: _, limits: _ } = move n
+    std.sync.Shared.release_mutex_with(move names, |move state| { close_registry(move state) })
+}
+
+/// Scoped exact-reference admission, independent of payload and result type.
+/// The permit and retained binding live until the callback returns (including
+/// cancellation cleanup). Retirement fences future admission, not this borrow.
+/// A successful admission is not a promise that a worker accepted a message.
+pub fn Node.admit<B: ?Discard + std.Portable + std.Storable + Binding, T: ?Discard>(n: Node<B>, endpoint: vasweft_service.reference.Endpoint, use_binding: B -> T from { use_binding }) -> std.Result<T, Rejection> {
+    if endpoint.node.name != n.identity.name || endpoint.node.incarnation != n.identity.incarnation { return .Err(.Stale) }
+    if !vasweft_service.reference.valid_name(endpoint.name) { return .Err(.Invalid) }
+    if !n.permits.try_acquire_one() { return .Err(.Busy) }
+    defer n.permits.release(1)
+    let target: Option<B> = n.names.with_mutex { mut state =>
+        if state.registry.resolve(endpoint.name) != .Some(endpoint.generation) { return .None }
+        for i in 0..state.bindings.len_linear() {
+            let b = state.bindings[i]
+            if b.generation == endpoint.generation { return .Some(Binding.retain(b.value)) }
+        }
+        .None
+    }
+    let .Some(binding) = move target else { return .Err(.Stale) }
+    defer Binding.release(move binding)
+    .Ok(use_binding(binding))
+}
+
+/// Optional byte-service policy. It is not the admission or execution model.
+pub fn Node.invoke<B: ?Discard + std.Portable + std.Storable + Binding>(n: Node<B>, endpoint: vasweft_service.reference.Endpoint, payload: [u8], handle: (B, str, u64, [u8]) -> Outcome from { handle }) -> Outcome {
+    if payload.len() > MAX_PAYLOAD { return rejected(.Invalid) }
+    match move n.admit(endpoint, |binding| { handle(binding, endpoint.name, endpoint.generation, payload) }) {
+        .Ok(result) => if result.payload_len() > MAX_PAYLOAD { uncertain(.Oversize) } else { move result },
+        .Err(cause) => rejected(cause)
+    }
+}
+
+pub fn Node.catalog<B: ?Discard + std.Portable + std.Storable + Binding>(n: Node<B>) -> vasweft_identity.endpoint.Snapshot {
+    n.names.with_mutex { mut state => state.registry.snapshot() }
+}
+pub enum CatalogChange { Changed(vasweft_identity.endpoint.Snapshot), Unchanged(u64), Busy, Invalid }
+/// No polling: share the current revision flag atomically with the snapshot.
+/// A mutation rotates the flag under the lock and signals the old flag outside it.
+pub fn Node.watch<B: ?Discard + std.Portable + std.Storable + Binding>(n: Node<B>, since: u64, wait_ms: u32) -> CatalogChange {
+    if wait_ms == 0 || wait_ms > n.limits.watch_ms { return .Invalid }
+    if !n.watchers.try_acquire_one() { return .Busy }
+    defer n.watchers.release(1)
+    let (snapshot, flag) = n.names.with_mutex { mut state => (state.registry.snapshot(), state.changed.share()) }
+    defer std.sync.Shared.release_with(move flag, std.sync.WaitFlag.close)
+    if snapshot.revision < since { return .Invalid }
+    if snapshot.revision > since { return .Changed(snapshot) }
+    let _ = flag.with(|f| f.wait_cancel(.Some(wait_ms.to_u64() * 1000000)))
+    let current = n.catalog()
+    if current.revision == since { .Unchanged(since) } else { .Changed(current) }
+}
+
+
+priv fn contract_echo(_binding: Direct, _name: str, _generation: u64, payload: [u8]) -> Outcome {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_bytes(payload)
+        completed(move bytes)
+}
+
+@tag("runtime_contract")
+test "owner leases and alternate projections share exact admission fencing" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, std.tasks.Tasks.Deterministic } {
+        std.sim.Env.seed(72)
+        let n = node<Direct>("one", 2)?
+        defer Node.close(move n)
+        let lease = n.register("work", Direct {})?
+        let ref = lease.reference()
+        let wire = vasweft_service.reference.encode_endpoint(ref) ?? std.bytes.Bytes.new()
+        assert wire.len() > 0
+        let maybe_decoded: Option<vasweft_service.reference.Endpoint> = try vasweft_service.reference.decode_endpoint(wire.view_of())
+        assert maybe_decoded.is_some()
+        let decoded = maybe_decoded ?? ref.clone()
+        let result = n.invoke(decoded, [0u8, 255, 12], contract_echo)
+        assert (result is .Confirmed { .. }) && result.payload().view_of() == [0u8, 255, 12]
+        assert EndpointLease.retire(move lease)
+        assert n.invoke(ref, [1u8], contract_echo) is .RejectedBeforeAdmission { cause: .Stale }
+        let replacement = n.register("work", Direct {})?
+        assert replacement.reference().generation != ref.generation
+        assert n.invoke(ref, [2u8], contract_echo) is .RejectedBeforeAdmission { cause: .Stale }
+        assert n.invoke(replacement.reference(), [3u8], contract_echo) is .Confirmed { .. }
+        assert EndpointLease.retire(move replacement)
+    }
+}
+
+@tag("runtime_contract")
+test "revision watches distinguish unchanged empty and changed catalogs" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
+        std.sim.Env.seed(73)
+        let n = node<Direct>("watch", 2)?
+        defer Node.close(move n)
+        assert n.watch(0, 1) is .Unchanged(0)
+        assert n.watch(1, 1) is .Invalid
+        assert n.watch(0, 0) is .Invalid
+        let _registered = {
+            let lease = n.register("worker", Direct {})?
+            defer EndpointLease.retire(move lease)
+            let changed = n.watch(0, 1)
+            assert changed is .Changed(_)
+            if changed is .Changed(s) { assert s.revision == 1 && s.entries.len() == 1 }
+        }
+        let empty = n.watch(1, 1)
+        assert empty is .Changed(_)
+        if empty is .Changed(s) { assert s.revision == 2 && s.entries.is_empty() }
+        assert n.watch(2, 1) is .Unchanged(2)
+    }
+}
+
+/// A real shared resource reports only its final release. The registry's
+/// reference, the admitted borrow and the replacement own separate lifetimes.
+priv linear struct ProbeResource { marker: str, released: std.sync.Sink<str> }
+priv linear struct ProbeBinding { resource: std.sync.Shared<std.sync.Mutex<ProbeResource>> }
+impl Binding for ProbeBinding {
+    fn retain(value: ProbeBinding) -> ProbeBinding { ProbeBinding { resource: value.resource.share() } }
+    fn release(move value: ProbeBinding) {
+        let ProbeBinding { resource } = move value
+        std.sync.Shared.release_mutex_with(move resource, |move r| {
+            let ProbeResource { marker, released } = move r
+            let _ = released.try_send(move marker)
+            std.sync.Sink.release(move released)
+        })
+    }
+}
+priv fn probe(marker: str, releases: std.sync.Channel<str>) -> ProbeBinding {
+    ProbeBinding { resource: std.sync.Shared.new_mutex(ProbeResource { marker: marker.clone(), released: releases.sink() }) }
+}
+priv fn marker(binding: ProbeBinding) -> str { binding.resource.with_mutex { mut r => r.marker.clone() } }
+
+priv fn admitted_retirement() -> bool needs { std.sys.Random, std.tasks.Tasks } fails { Error, vasweft_identity.endpoint.Error, std.os.Errno } {
+    let releases = std.sync.Channel.new<str>(2)
+    defer { releases.close(); std.sync.Channel.release(move releases) }
+    let entered = std.sync.Channel.new<bool>(1)
+    defer { entered.close(); std.sync.Channel.release(move entered) }
+    let gate = std.sync.Channel.new<bool>(1)
+    defer { gate.close(); std.sync.Channel.release(move gate) }
+    let n = node<ProbeBinding>("binding-test", 1, Limits { executions: 2 })?
+    defer Node.close(move n)
+    let initial = probe("old", releases)
+    let registered: Option<EndpointLease<ProbeBinding>> = try n.register("work", initial)
+    Binding.release(move initial)
+    let .Some(lease) = move registered else { return false }
+    let old = lease.reference()
+    scope {
+        let active = fork { n.admit(old, |binding| {
+            let _ = entered.try_send(true)
+            if !(gate.recv_timeout(5000000000) is .Ok(true)) { return "gate timed out" }
+            marker(binding)
+        }) }
+        let entered_ok = entered.recv_timeout(2000000000) is .Ok(true)
+        let retired = EndpointLease.retire(move lease)
+        let fenced = n.admit(old, marker) is .Err(.Stale)
+        let retained = releases.try_recv().is_err()
+        let new_binding = probe("new", releases)
+        let replacement: Option<EndpointLease<ProbeBinding>> = try n.register("work", new_binding)
+        Binding.release(move new_binding)
+        let new_ok = match move replacement {
+            .Some(next) => {
+                let ref = next.reference()
+                let correct = ref.generation != old.generation && n.admit(ref, marker) is .Ok("new")
+                let retired_new = EndpointLease.retire(move next)
+                correct && retired_new && releases.recv_timeout(2000000000) is .Ok("new")
+            },
+            .None => false
+        }
+        let _ = gate.try_send(true)
+        let result = active.join_ok()
+        entered_ok && retired && fenced && retained && new_ok && result is .Ok("old") && releases.recv_timeout(2000000000) is .Ok("old")
+    }
+}
+
+@tag("runtime_contract")
+test "retirement fences new admission while the old resource remains owned" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, std.tasks.Tasks.Deterministic } {
+        std.sim.Env.seed(74)
+        assert admitted_retirement()?
+    }
+}
+@tag("local_execution")
+test "native typed admission retains exact retired resources" {
+    provide { std.sys.Random.Live, std.tasks.PoolTasks } {
+        assert admitted_retirement()?
+    }
+}

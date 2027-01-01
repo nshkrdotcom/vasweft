@@ -1,0 +1,59 @@
+namespace pooled_worker
+
+priv fn store(r: pulse.Ref<typed_worker.Command>, value: str) -> bool {
+    typed_worker.request(r, typed_worker.Operation.Put { key: "key", value: value.clone() }, 2000000000) is .Answer(.Stored)
+}
+priv fn read(r: pulse.Ref<typed_worker.Command>, expected: str) -> bool {
+    match typed_worker.request(r, typed_worker.Operation.Read("key"), 2000000000) {
+        .Answer(.Found(v)) => v == expected,
+        _ => false
+    }
+}
+
+/// Three independent states on two shared workers. No network, dedicated
+/// task per entity, or supervisor is required by this application.
+priv fn exercise() -> bool needs { std.tasks.Tasks } {
+    let done = std.sync.Channel.new<typed_worker.Termination>(1)
+    defer { done.close(); std.sync.Channel.release(move done) }
+    pulse.pool(2, 8, { mut state: typed_worker.State, move command: typed_worker.Command => typed_worker.handle(mut state, move command, done) }) { pool =>
+        let first = pool.start(typed_worker.fresh())
+        defer first.release()
+        let second = pool.start(typed_worker.fresh())
+        defer second.release()
+        let third = pool.start(typed_worker.fresh())
+        defer third.release()
+        let initial = scope {
+            let a = fork { store(first, "first") }
+            let b = fork { store(second, "second") }
+            let c = fork { store(third, "third") }
+            let x = a.join_ok()
+            let y = b.join_ok()
+            let z = c.join_ok()
+            x && y && z
+        }
+        if !initial || !read(first, "first") || !read(second, "second") || !read(third, "third") { return false }
+        let terminal = typed_worker.request(first, typed_worker.Operation.End(.Failed), 2000000000)
+        let observed = done.recv_timeout(2000000000)
+        first.stop()
+        let replacement = pool.start(typed_worker.fresh())
+        defer replacement.release()
+        let fresh = typed_worker.request(replacement, typed_worker.Operation.Read("key"), 2000000000) is .Answer(.Missing)
+        terminal is .Answer(.Ending(.Failed)) && observed is .Ok(.Failed) &&
+            typed_worker.request(first, typed_worker.Operation.Read("key"), 2000000000) is .Closed &&
+            fresh && store(replacement, "replacement") && read(replacement, "replacement") &&
+            read(second, "second") && read(third, "third")
+    }
+}
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } { if !exercise() { return 1 } }
+    std.sys.Stdio.write_out("pooled workers: replacement fresh; siblings retained state\n")?
+    0
+}
+@tag("local_execution_vm")
+test "pooled typed entities retain independent state across replacement" {
+    provide { std.tasks.Tasks.Deterministic } { assert exercise() }
+}
+@tag("local_execution")
+test "native pooled entities share execution and isolate lifetimes" {
+    provide { std.tasks.PoolTasks } { assert exercise() }
+}

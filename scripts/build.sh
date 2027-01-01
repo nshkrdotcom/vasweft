@@ -23,6 +23,7 @@ BLOOD_ABS=$(realpath "$(command -v "$BLOOD")")
 "$BLOOD" build shunt_fixture.main -o build/shunt-fixture
 "$BLOOD" build stateless_service.main -o build/stateless-service
 "$BLOOD" build local_worker.main -o build/local-worker
+"$BLOOD" build pooled_worker.main -o build/pooled-worker
 "$BLOOD" build native_call.main -o build/native-call
 "$BLOOD" build cluster_example.main -o build/cluster-example
 "$BLOOD" build federated_worker.main -o build/federated-worker
@@ -30,3 +31,6 @@ BLOOD_ABS=$(realpath "$(command -v "$BLOOD")")
 output=$(timeout 15s build/local-worker)
 [[ "$output" == 'typed worker replaced; sibling retained state' ]]
 printf 'PASS local-worker: %s\n' "$output"
+pooled=$(timeout 15s build/pooled-worker)
+[[ "$pooled" == 'pooled workers: replacement fresh; siblings retained state' ]]
+printf 'PASS pooled-worker: %s\n' "$pooled"

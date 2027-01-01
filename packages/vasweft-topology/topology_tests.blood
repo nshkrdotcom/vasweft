@@ -1,10 +1,10 @@
 namespace vasweft_topology
 
-priv fn peer(port: u16) -> vasweft_runtime.client.Peer { vasweft_runtime.client.Peer { name: "worker", address: std.sys.SocketAddr.localhost(port) } }
-priv fn observation(inc: u64, revision: u64, generation: u64) -> vasweft_runtime.discovery.Health {
+priv fn peer(port: u16) -> vasweft_rpc.client.Peer { vasweft_rpc.client.Peer { name: "worker", address: std.sys.SocketAddr.localhost(port) } }
+priv fn observation(inc: u64, revision: u64, generation: u64) -> vasweft_rpc.discovery.Health {
     let entries = Vec.new<vasweft_identity.endpoint.Entry>()
     if generation != 0 { entries.push(vasweft_identity.endpoint.Entry { name: "work", generation }) }
-    .Observed(vasweft_runtime.discovery.Catalog { owner: vasweft_runtime.message.Identity { name: "worker", incarnation: vasweft_runtime.message.Incarnation { high: 1, low: inc } }, snapshot: vasweft_identity.endpoint.Snapshot { revision, entries } })
+    .Observed(vasweft_rpc.discovery.Catalog { owner: vasweft_service.reference.Identity { name: "worker", incarnation: vasweft_service.reference.Incarnation { high: 1, low: inc } }, snapshot: vasweft_identity.endpoint.Snapshot { revision, entries } })
 }
 
 @tag("topology_property")

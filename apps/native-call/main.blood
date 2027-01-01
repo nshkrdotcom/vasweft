@@ -1,14 +1,14 @@
 namespace native_call
 
-pub fn status_name(status: vasweft_runtime.message.Status) -> str {
+pub fn status_name(status: vasweft_rpc.message.Status) -> str {
     match status { .Completed => "ok", .ApplicationError => "application-error", .Rejected => "rejected", .Stale => "stale", .Busy => "busy", .Unknown => "unknown" }
 }
 
-priv fn run_calls(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.os.Errno, vasweft.Error, vasweft_runtime.Error, std.tasks.Timeout } {
-    let local = vasweft_runtime.message.Identity { name: args[1].clone(), incarnation: vasweft_runtime.message.incarnation()? }
+priv fn run_calls(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.os.Errno, vasweft.Error, vasweft_rpc.Error, std.tasks.Timeout } {
+    let local = vasweft_service.reference.Identity { name: args[1].clone(), incarnation: vasweft_service.reference.incarnation()? }
     let address = std.sys.SocketAddr.parse(args[3])?
-    let session = vasweft_runtime.client.connect(address, local, args[2], 5000)?
-    defer vasweft_runtime.client.Session.close(move session)
+    let session = vasweft_rpc.client.connect(address, local, args[2], 5000)?
+    defer vasweft_rpc.client.Session.close(move session)
     scope {
         let pump = fork { session.run() }
         defer std.tasks.Task.cancel(move pump)
@@ -16,12 +16,12 @@ priv fn run_calls(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Random, std
     }
 }
 
-priv fn call_session(session: vasweft_runtime.client.Session, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, vasweft.Error, vasweft_runtime.Error } {
+priv fn call_session(session: vasweft_rpc.client.Session, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, vasweft.Error, vasweft_rpc.Error } {
     if args[0] == "ref" {
-        let ops = Vec.new<vasweft_runtime.client.Operation>()
-        ops.push(vasweft_runtime.client.resolve(session, args[4]))
+        let ops = Vec.new<vasweft_rpc.client.Operation>()
+        ops.push(vasweft_rpc.client.resolve(session, args[4]))
         let result = session.batch(ops, 5000)?
-        let .Some(ref) = vasweft_runtime.client.endpoint(session, args[4], result.responses[0]) else { return 3 }
+        let .Some(ref) = vasweft_rpc.client.endpoint(session, args[4], result.responses[0]) else { return 3 }
         std.sys.Stdio.write_out("${ref.node.incarnation.high} ${ref.node.incarnation.low} ${ref.generation}\n")?
         return 0
     }
@@ -30,24 +30,24 @@ priv fn call_session(session: vasweft_runtime.client.Session, args: Vec<str>) ->
         let low: Option<u64> = try std.num.parse_u64(args[6])
         let generation: Option<u64> = try std.num.parse_u64(args[7])
         if high.is_none() || low.is_none() || generation.is_none() { return 2 }
-        let node = vasweft_runtime.message.Identity { name: args[2].clone(), incarnation: vasweft_runtime.message.Incarnation { high: high ?? 0, low: low ?? 0 } }
-        let endpoint = vasweft_runtime.message.Endpoint { node, name: args[4].clone(), generation: generation ?? 0 }
-        let calls = Vec.new<vasweft_runtime.client.Operation>()
-        calls.push(vasweft_runtime.client.call(endpoint, std.bytes.Bytes.from_vec(std.bytes.of_str(args[8]))))
+        let node = vasweft_service.reference.Identity { name: args[2].clone(), incarnation: vasweft_service.reference.Incarnation { high: high ?? 0, low: low ?? 0 } }
+        let endpoint = vasweft_service.reference.Endpoint { node, name: args[4].clone(), generation: generation ?? 0 }
+        let calls = Vec.new<vasweft_rpc.client.Operation>()
+        calls.push(vasweft_rpc.client.call(endpoint, std.bytes.Bytes.from_vec(std.bytes.of_str(args[8]))))
         let result = session.batch(calls, 10000)?
         let reply = result.responses[0]
         std.sys.Stdio.write_out("${status_name(reply.status)} ${reply.payload.to_str()?}\n")?
         return 0
     }
     let count = (args.len() - 4) / 2
-    let resolutions = Vec.new<vasweft_runtime.client.Operation>()
-    for i in 0..count { resolutions.push(vasweft_runtime.client.resolve(session, args[4 + 2 * i])) }
+    let resolutions = Vec.new<vasweft_rpc.client.Operation>()
+    for i in 0..count { resolutions.push(vasweft_rpc.client.resolve(session, args[4 + 2 * i])) }
     let resolved = session.batch(resolutions, 5000)?
-    let calls = Vec.new<vasweft_runtime.client.Operation>()
+    let calls = Vec.new<vasweft_rpc.client.Operation>()
     for i in 0..count {
         let .Some(index) = resolved.index(i) else { return 3 }
-        let .Some(endpoint) = vasweft_runtime.client.endpoint(session, args[4 + 2 * i], resolved.responses[index]) else { return 3 }
-        calls.push(vasweft_runtime.client.call(endpoint, std.bytes.Bytes.from_vec(std.bytes.of_str(args[5 + 2 * i]))))
+        let .Some(endpoint) = vasweft_rpc.client.endpoint(session, args[4 + 2 * i], resolved.responses[index]) else { return 3 }
+        calls.push(vasweft_rpc.client.call(endpoint, std.bytes.Bytes.from_vec(std.bytes.of_str(args[5 + 2 * i]))))
     }
     if args[0] == "arrivals" {
         let result = session.batch(calls, 10000)?
@@ -59,7 +59,7 @@ priv fn call_session(session: vasweft_runtime.client.Session, args: Vec<str>) ->
     // Independent callers share the session, each owning its own ticket.
     // Batch is a convenience, not a synchronization requirement of the wire.
     let results = std.tasks.for_n_bounded(count, count, |i| {
-        let result: Option<vasweft_runtime.message.Response> = try {
+        let result: Option<vasweft_rpc.message.Response> = try {
             let ticket = session.submit(calls[i].clone())?
             ticket.wait(10000000000)
         }
@@ -72,13 +72,13 @@ priv fn call_session(session: vasweft_runtime.client.Session, args: Vec<str>) ->
     0
 }
 
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.os.Errno, vasweft.Error, vasweft_runtime.Error, std.tasks.Timeout } {
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.os.Errno, vasweft.Error, vasweft_rpc.Error, std.tasks.Timeout } {
     let args = std.os.args()
     if args.len() == 0 { return 2 }
     let mode = args[0]
     if mode == "ref" && args.len() != 5 { return 2 }
     if mode == "invoke-ref" && args.len() != 9 { return 2 }
-    if (mode == "call" || mode == "arrivals") && (args.len() < 6 || args.len() % 2 != 0 || args.len() > 4 + 2 * vasweft_runtime.message.MAX_IN_FLIGHT) { return 2 }
+    if (mode == "call" || mode == "arrivals") && (args.len() < 6 || args.len() % 2 != 0 || args.len() > 4 + 2 * vasweft_rpc.message.MAX_IN_FLIGHT) { return 2 }
     if mode != "ref" && mode != "invoke-ref" && mode != "call" && mode != "arrivals" { return 2 }
     provide { std.tasks.PoolTasks } { run_calls(args)? }
 }

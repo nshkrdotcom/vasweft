@@ -28,7 +28,8 @@ networking, supervision or persistence is required for every application.
 | `vasweft_identity` | None | Named owner-local registry, generations and revisions |
 | `vasweft_execution` | Scheduler | Bounded replacement policy over joined typed incarnations |
 | `vasweft` | Net | Bounded framing, byte cursor and sequential native protocol |
-| `vasweft_runtime` | Net, Random, Scheduler | Exact remote references, generic binding ownership, admission, catalog watches and concurrent native RPC |
+| `vasweft_service` | Random, Scheduler | Exact references, typed binding ownership, admission, catalog watches and remote outcomes; no Net |
+| `vasweft_rpc` | Net, Random, Scheduler | Native wire envelopes, TCP connection ownership, concurrent sessions and correlation |
 | `vasweft_topology` | Net, Random, Scheduler | Optional stamped observations, discovery, event journal and subscribers |
 | `shunt` | Net, Random | EPMD, cookie authentication, ETF and supported Erlang distribution |
 | `shunt_runtime` | Net, Random, Scheduler | Optional Shunt projection of the same remote service |
@@ -37,9 +38,10 @@ networking, supervision or persistence is required for every application.
 The local example uses only `typed_worker`, Pulse and `vasweft_execution`
 plus application Stdio. Direct execution does not import Pulse. Federated
 execution uses exactly the same `typed_worker` source as the local example.
-The topology example has no Shunt dependency. The Shunt projection still
-imports the remote runtime package, which also contains native RPC; further
-separation of that common service contract is an open boundary.
+The pooled example selects the same typed worker and Pulse without the
+replacement-policy package. The topology example has no Shunt dependency.
+Shunt and the worker projection depend on the common service contract, not
+native RPC. Only the actual network adapters select transport.
 
 ## Build and acceptance
 
@@ -96,6 +98,19 @@ only after the previous incarnation has joined. Its policy is independent of
 message types and transport. Typed failure here is deliberate application failure,
 not containment of a native process-fatal trap.
 
+### Pooled typed workers
+
+```sh
+./build/pooled-worker
+# pooled workers: replacement fresh; siblings retained state
+```
+
+The same `typed_worker.handle` executes three independent stateful entities
+through an upstream Pulse pool of two workers. Replacing one entity starts
+with fresh state and fences its old reference; the other entities keep their
+state. This composition needs only Scheduler and application Stdio. It selects
+neither remote services nor a mandatory supervision policy.
+
 ### Federated typed worker
 
 With a disposable local cookie and an already running local EPMD:
@@ -136,12 +151,16 @@ worker adapter; there is no separate byte mailbox implementation.
 
 `Node<B>` holds an application-selected `Binding` type, which supplies retain
 and release. Registration returns a linear owner lease and installs the exact
-binding atomically. Admission retains the selected binding under the registry
-lock; the handler runs outside that lock. Retirement never transfers an admitted
-invocation to a replacement. A heterogeneous host uses its own linear enum of
+binding atomically. `Node.admit<B,T>` retains the selected binding under the
+registry lock, then runs an application-selected typed callback outside that
+lock under a scoped admission permit. Retain must be nonblocking and must not
+reenter the node; release runs outside the lock. Retirement fences future
+admission, but the old resource remains owned until admitted callbacks end.
+Admission does not itself promise acceptance by a worker. A heterogeneous host uses its own linear enum of
 binding choices. `Remote` is a shareable effect service consumed by TCP and Shunt;
-it does not select an execution engine. `Node.invoke` performs exact-reference
-admission; `invoke_remote` applies the caller's work deadline. Remote projections
+it does not select an execution engine. `Node.invoke` is the optional byte
+projection built on typed admission; `invoke_remote` applies the caller's work
+deadline. Remote projections
 encode outcomes; typed local computation never constructs one.
 
 Native protocol v1 uses a four-byte bounded length frame, `VW` version 1,

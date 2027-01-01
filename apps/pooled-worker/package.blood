@@ -1,0 +1,4 @@
+Package {
+    name: "pooled_worker", version: "0.1.0", entry: "pooled_worker.main", caps: [.Scheduler, .Stdio],
+    deps: [Dep { name: "typed_worker", caps: [.Scheduler] }, Dep { name: "pulse", caps: [.Scheduler] }]
+}

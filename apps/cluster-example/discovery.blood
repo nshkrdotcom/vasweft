@@ -13,38 +13,38 @@ pub fn service_list(text: str) -> Option<Vec<str>> {
     }
     .Some(names)
 }
-pub fn peers(args: Vec<str>, first: u64) -> Option<Vec<vasweft_runtime.client.Peer>> {
-    if args.len() < first || (args.len() - first) % 2 != 0 || (args.len() - first) / 2 > vasweft_runtime.discovery.MAX_PEERS { return .None }
-    let peers = Vec.new<vasweft_runtime.client.Peer>()
+pub fn peers(args: Vec<str>, first: u64) -> Option<Vec<vasweft_rpc.client.Peer>> {
+    if args.len() < first || (args.len() - first) % 2 != 0 || (args.len() - first) / 2 > vasweft_rpc.discovery.MAX_PEERS { return .None }
+    let peers = Vec.new<vasweft_rpc.client.Peer>()
     let seen = Map.new<str, bool>()
     for i in 0..((args.len() - first) / 2) {
         let name = args[first + i * 2]
-        if !vasweft_runtime.message.valid_name(name) || seen.contains_str(name) { return .None }
+        if !vasweft_service.reference.valid_name(name) || seen.contains_str(name) { return .None }
         let address: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse(args[first + 1 + i * 2])
         let .Some(addr) = address else { return .None }
         seen.insert_str_view(name, true)
-        peers.push(vasweft_runtime.client.Peer { name: name.clone(), address: addr })
+        peers.push(vasweft_rpc.client.Peer { name: name.clone(), address: addr })
     }
     .Some(peers)
 }
 
-pub fn route(local: vasweft_runtime.message.Identity, topology: vasweft_topology.Topology, service: str, payload: [u8]) -> vasweft_runtime.Outcome needs { std.sys.Net, std.tasks.Tasks } {
-    if !vasweft_runtime.message.valid_name(service) || service == "route" || service == "job" || service == "relay" { return vasweft_runtime.rejected(.Invalid) }
+pub fn route(local: vasweft_service.reference.Identity, topology: vasweft_topology.Topology, service: str, payload: [u8]) -> vasweft_service.Outcome needs { std.sys.Net, std.tasks.Tasks } {
+    if !vasweft_service.reference.valid_name(service) || service == "route" || service == "job" || service == "relay" { return vasweft_service.rejected(.Invalid) }
     match topology.unique(service) {
         .Unique(found) => found.invoke(local, payload, 5000),
-        .Missing => vasweft_runtime.rejected(.Missing),
-        .Ambiguous => vasweft_runtime.application_error(worker_projection.bytes("ambiguous service")),
-        .Incomplete => vasweft_runtime.rejected(.Unavailable)
+        .Missing => vasweft_service.rejected(.Missing),
+        .Ambiguous => vasweft_service.application_error(worker_projection.bytes("ambiguous service")),
+        .Incomplete => vasweft_service.rejected(.Unavailable)
     }
 }
 
 pub fn inspect(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.os.Errno, std.sys.IoError } {
     let first = if args[0] == "discover" { 2u64 } else { 4u64 }
     let .Some(configured) = peers(args, first) else { return 2 }
-    let configured: Option<vasweft_runtime.discovery.Directory> = try vasweft_runtime.discovery.directory(configured)
+    let configured: Option<vasweft_rpc.discovery.Directory> = try vasweft_rpc.discovery.directory(configured)
     let .Some(directory) = configured else { return 2 }
-    if !vasweft_runtime.message.valid_name(args[1]) { return 2 }
-    let local = vasweft_runtime.message.Identity { name: args[1].clone(), incarnation: vasweft_runtime.message.incarnation()? }
+    if !vasweft_service.reference.valid_name(args[1]) { return 2 }
+    let local = vasweft_service.reference.Identity { name: args[1].clone(), incarnation: vasweft_service.reference.incarnation()? }
     let observations = directory.refresh(local, 3000)
     if args[0] == "discover" {
         for observation in observations {
@@ -61,11 +61,11 @@ pub fn inspect(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Random, std.sy
         }
         return 0
     }
-    let selection = vasweft_runtime.discovery.unique(observations, args[2])
+    let selection = vasweft_rpc.discovery.unique(observations, args[2])
     match selection {
         .Unique(found) => {
             let result = found.invoke(local, std.bytes.of_str(args[3]).view_of(), 5000)
-            let status = cluster_example.status_name(result.status())
+            let status = cluster_example.status_name(vasweft_rpc.status(result))
             let text: Option<str> = try result.payload().to_str()
             std.sys.Stdio.write_out("$status ${text ?? "<binary>"}\n")?
         },

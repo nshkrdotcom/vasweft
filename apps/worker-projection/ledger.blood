@@ -6,18 +6,18 @@ pub fn bytes(text: str) -> std.bytes.Bytes {
     b.push_str(text)
     b
 }
-pub fn bad(text: str) -> vasweft_runtime.Outcome { vasweft_runtime.application_error(bytes(text)) }
+pub fn bad(text: str) -> vasweft_service.Outcome { vasweft_service.application_error(bytes(text)) }
 
 /// Byte conversion belongs only to the application adapter. Both native and
 /// Shunt projections call the same admitted typed worker reference.
-pub fn ledger(worker: pulse.Ref<typed_worker.Command>, managed: bool, payload: [u8]) -> vasweft_runtime.Outcome {
+pub fn ledger(worker: pulse.Ref<typed_worker.Command>, managed: bool, payload: [u8]) -> vasweft_service.Outcome {
     let text: Option<str> = try std.text.from_utf8_slice(payload)
     let .Some(input) = text else { return bad("invalid text") }
     let fields = std.text.splitn(input, " ", 3)
     let operation = if managed && input == "replace" { typed_worker.Operation.End(.Replace) }
         else if managed && input == "retire" { typed_worker.Operation.End(.Retire) }
         else {
-            if fields.len() < 2 || !vasweft_runtime.message.valid_name(fields[1]) { return bad("invalid key") }
+            if fields.len() < 2 || !vasweft_service.reference.valid_name(fields[1]) { return bad("invalid key") }
             let key = fields[1].clone()
             match fields[0] {
                 "put" => { if fields.len() != 3 || fields[2].len() > 4096 { return bad("invalid value") }; typed_worker.Operation.Put { key, value: fields[2].clone() } },
@@ -27,19 +27,19 @@ pub fn ledger(worker: pulse.Ref<typed_worker.Command>, managed: bool, payload: [
             }
         }
     match typed_worker.request(worker, move operation, 10000000000) {
-        .Busy => vasweft_runtime.rejected(.Busy),
-        .Closed => vasweft_runtime.rejected(.Closed),
-        .Unknown => vasweft_runtime.uncertain(.Interrupted),
+        .Busy => vasweft_service.rejected(.Busy),
+        .Closed => vasweft_service.rejected(.Closed),
+        .Unknown => vasweft_service.uncertain(.Interrupted),
         .Answer(result) => match result {
-            .Stored => vasweft_runtime.completed(bytes("stored")),
-            .Found(value) => vasweft_runtime.completed(bytes(value)),
+            .Stored => vasweft_service.completed(bytes("stored")),
+            .Found(value) => vasweft_service.completed(bytes(value)),
             .Missing => bad("not found"),
-            .Deleted => vasweft_runtime.completed(bytes("deleted")),
+            .Deleted => vasweft_service.completed(bytes("deleted")),
             .Full => bad("ledger full"),
             .Ending(.Failed) => bad("worker failed"),
-            .Ending(.Replace) => vasweft_runtime.completed(bytes("replacing")),
-            .Ending(.Retire) => vasweft_runtime.completed(bytes("retiring")),
-            .Interrupted => vasweft_runtime.uncertain(.Interrupted)
+            .Ending(.Replace) => vasweft_service.completed(bytes("replacing")),
+            .Ending(.Retire) => vasweft_service.completed(bytes("retiring")),
+            .Interrupted => vasweft_service.uncertain(.Interrupted)
         }
     }
 }
@@ -47,20 +47,20 @@ pub fn ledger(worker: pulse.Ref<typed_worker.Command>, managed: bool, payload: [
 /// Every generation owns an independent scoped actor. Retirement consumes the
 /// registration lease before the actor scope joins; old retained addresses can
 /// never reach the new actor. Replacement is selected by application policy.
-pub fn ledger_owner(n: vasweft_runtime.Node<worker_projection.Binding>, ready: std.sync.Channel<bool>, managed: bool) needs { std.tasks.Tasks } {
+pub fn ledger_owner(n: vasweft_service.Node<worker_projection.Binding>, ready: std.sync.Channel<bool>, managed: bool) needs { std.tasks.Tasks } {
     let first = true
     while !std.tasks.scope_cancelled() {
         let done = std.sync.Channel.new<typed_worker.Termination>(1)
         defer { done.close(); std.sync.Channel.release(move done) }
         let replace = pulse.spawn(typed_worker.fresh(), 32, { mut state, move command => typed_worker.handle(mut state, move command, done) }) { worker =>
             let binding = worker_projection.worker_binding(worker)
-            defer vasweft_runtime.Binding.release(move binding)
-            let registered: Option<vasweft_runtime.EndpointLease<worker_projection.Binding>> = try n.register("ledger", binding)
+            defer vasweft_service.Binding.release(move binding)
+            let registered: Option<vasweft_service.EndpointLease<worker_projection.Binding>> = try n.register("ledger", binding)
             let .Some(lease) = move registered else {
                 if first { let _ = ready.try_send(false) }
                 return false
             }
-            defer vasweft_runtime.EndpointLease.retire(move lease)
+            defer vasweft_service.EndpointLease.retire(move lease)
             if first { let _ = ready.try_send(true); first = false }
             let reason: Option<typed_worker.Termination> = try done.recv()
             worker.stop()

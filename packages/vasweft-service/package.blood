@@ -1,0 +1,4 @@
+Package {
+    name: "vasweft_service", version: "0.1.0", caps: [.Random, .Scheduler],
+    deps: [Dep { name: "vasweft_identity", caps: [] }]
+}

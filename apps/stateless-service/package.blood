@@ -3,5 +3,5 @@ Package {
     version: "0.1.0",
     entry: "stateless_service.main",
     caps: [.Net, .Random, .Scheduler, .Stdio, .Env],
-    deps: [Dep { name: "vasweft_runtime", caps: [.Net, .Random, .Scheduler] }, Dep { name: "vasweft_identity", caps: [] }, Dep { name: "vasweft", caps: [.Net] }]
+    deps: [Dep { name: "vasweft_rpc", caps: [.Net, .Random, .Scheduler] }, Dep { name: "vasweft_service", caps: [.Random, .Scheduler] }, Dep { name: "vasweft_identity", caps: [] }, Dep { name: "vasweft", caps: [.Net] }]
 }

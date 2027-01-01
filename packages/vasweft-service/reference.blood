@@ -1,0 +1,69 @@
+namespace vasweft_service.reference
+
+/// Exact remote routing and fencing identity; not an authorization credential.
+pub const MAX_NAME: u64 = 128
+pub const MAX_ENCODED: u64 = 32 + 2 * MAX_NAME
+@derive(Copy)
+pub enum Error { Invalid, Truncated }
+
+@derive(Copy, std.Eq)
+pub struct Incarnation { pub high: u64, pub low: u64 }
+
+pub struct Identity { pub name: str, pub incarnation: Incarnation }
+pub struct Endpoint { pub node: Identity, pub name: str, pub generation: u64 }
+
+pub fn valid_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > MAX_NAME { return false }
+    for b in std.bytes.of_str(name).view_of() {
+        if !((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 46 || b == 95 || b == 47) { return false }
+    }
+    true
+}
+
+pub fn incarnation() -> Incarnation needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(16)?
+    Incarnation { high: std.bytes.load_u64_be(bytes.view_of(), 0), low: std.bytes.load_u64_be(bytes.view_of(), 8) }
+}
+
+pub fn put_incarnation(mut bytes: std.bytes.Bytes, value: Incarnation) {
+    bytes.push_u64_be(value.high)
+    bytes.push_u64_be(value.low)
+}
+pub fn read_incarnation(mut c: std.bytes.Reader) -> Incarnation fails { Error } {
+    Incarnation { high: (c.u64_be() ?? { fail Error.Truncated }), low: (c.u64_be() ?? { fail Error.Truncated }) }
+}
+pub fn put_name(mut bytes: std.bytes.Bytes, name: str) fails { Error } {
+    if !valid_name(name) { fail .Invalid }
+    bytes.push_u16_be(name.len().to_u16())
+    bytes.push_str(name)
+}
+pub fn read_name(mut c: std.bytes.Reader) -> str fails { Error, std.Malformed } {
+    let n = (c.u16_be() ?? { fail Error.Truncated }).to_u64()
+    if n == 0 || n > MAX_NAME { fail Error.Invalid }
+    let name = std.text.from_utf8_slice((c.take(n) ?? { fail Error.Truncated }))?
+    if !valid_name(name) { fail Error.Invalid }
+    name
+}
+
+/// Canonical opaque endpoint reference used by any projection. This is a
+/// routing/fencing token, not an authenticated capability or authorization.
+pub fn encode_endpoint(ref: Endpoint) -> std.bytes.Bytes fails { Error } {
+    if ref.generation == 0 { fail .Invalid }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes([86u8, 87, 1, 6])
+    put_incarnation(mut bytes, ref.node.incarnation)
+    put_name(mut bytes, ref.node.name)?
+    put_name(mut bytes, ref.name)?
+    bytes.push_u64_be(ref.generation)
+    bytes
+}
+pub fn decode_endpoint(packet: [u8]) -> Endpoint fails { Error, std.Malformed } {
+    let c = std.bytes.Reader.new(packet)
+    if (c.take(4) ?? { fail Error.Truncated }) != [86u8, 87, 1, 6] { fail Error.Invalid }
+    let inc = read_incarnation(mut c)?
+    let node = read_name(mut c)?
+    let name = read_name(mut c)?
+    let generation = (c.u64_be() ?? { fail Error.Truncated })
+    if generation == 0 || c.pos() != packet.len() { fail Error.Invalid }
+    Endpoint { node: Identity { name: node, incarnation: inc }, name, generation }
+}

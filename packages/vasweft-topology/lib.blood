@@ -45,7 +45,7 @@ priv fn notify(move changed: Option<std.sync.Shared<std.sync.WaitFlag>>) {
         std.sync.Shared.release_with(move flag, std.sync.WaitFlag.close)
     }
 }
-pub fn Topology.configure(t: Topology, peer: vasweft_runtime.client.Peer) fails { Error } {
+pub fn Topology.configure(t: Topology, peer: vasweft_rpc.client.Peer) fails { Error } {
     let (slot, changed, wake) = t.shared.with { mut shared =>
         let (slot, events) = shared.state.configure(peer)?
         let changed = !events.is_empty()
@@ -65,11 +65,11 @@ pub fn Topology.remove(t: Topology, name: str) -> bool {
     slot.is_some()
 }
 pub fn Topology.snapshot(t: Topology) -> Vec<View> { t.shared.with { mut shared => shared.state.views() } }
-pub fn Topology.candidates(t: Topology, service: str) -> Vec<vasweft_runtime.discovery.Route> { candidates(t.snapshot(), service) }
-pub fn Topology.unique(t: Topology, service: str) -> vasweft_runtime.discovery.Selection { unique(t.snapshot(), service) }
+pub fn Topology.candidates(t: Topology, service: str) -> Vec<vasweft_rpc.discovery.Route> { candidates(t.snapshot(), service) }
+pub fn Topology.unique(t: Topology, service: str) -> vasweft_rpc.discovery.Selection { unique(t.snapshot(), service) }
 priv fn at(t: Topology, slot: u64) -> Option<View> { t.shared.with { mut shared => shared.state.at(slot) } }
 priv fn issue(t: Topology, slot: u64, epoch: u64) -> Option<Probe> { t.shared.with { mut shared => shared.state.issue(slot, epoch) } }
-priv fn apply(t: Topology, probe: Probe, health: vasweft_runtime.discovery.Health) {
+priv fn apply(t: Topology, probe: Probe, health: vasweft_rpc.discovery.Health) {
     let wake = t.shared.with { mut shared =>
         let events = shared.state.apply(probe, health)
         append(mut shared, events, t.history)

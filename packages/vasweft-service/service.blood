@@ -1,4 +1,9 @@
-namespace vasweft_runtime
+namespace vasweft_service
+
+/// Bounds shared by the optional byte service projections.
+pub const MAX_PAYLOAD: u64 = 65536
+pub const MAX_SERVICES: u64 = 256
+pub const MAX_WATCH_MS: u32 = 10000
 
 /// Protocol-independent service outcomes. No failure variant carries success
 /// data, and uncertainty is never a retry authorization. Application failure
@@ -18,16 +23,6 @@ pub fn application_error(move payload: std.bytes.Bytes) -> Outcome { .Applicatio
 pub fn rejected(cause: Rejection) -> Outcome { .RejectedBeforeAdmission { cause } }
 pub fn uncertain(cause: Uncertainty) -> Outcome { .Uncertain { cause } }
 
-/// The wire projections deliberately collapse local diagnostic distinctions.
-/// Callers in Blood can pattern-match the more precise typed outcome instead.
-pub fn Outcome.status(result: Outcome) -> vasweft_runtime.message.Status {
-    match result {
-        .Confirmed { payload: _ } => .Completed,
-        .ApplicationFailure { payload: _ } => .ApplicationError,
-        .RejectedBeforeAdmission { cause } => match cause { .Stale => .Stale, .Busy => .Busy, _ => .Rejected },
-        .Uncertain { cause: _ } => .Unknown
-    }
-}
 pub fn Outcome.payload_len(result: Outcome) -> u64 {
     match result { .Confirmed { payload } | .ApplicationFailure { payload } => payload.len(), _ => 0 }
 }
@@ -38,29 +33,19 @@ pub fn Outcome.payload(result: Outcome) -> std.bytes.Bytes {
         _ => std.bytes.Bytes.new()
     }
 }
-pub fn from_response(reply: vasweft_runtime.message.Response) -> Outcome {
-    match reply.status {
-        .Completed => completed(reply.payload.clone()),
-        .ApplicationError => application_error(reply.payload.clone()),
-        .Rejected => rejected(.RemoteRejected),
-        .Stale => rejected(.Stale),
-        .Busy => rejected(.Busy),
-        .Unknown => uncertain(.Remote)
-    }
-}
-
 /// Optional remote projection interface. A transport does not select the
 /// binding type, mailbox, execution strategy, or application state.
 pub shareable service Remote {
-    fn identity() -> vasweft_runtime.message.Identity;
-    fn resolve(name: str) -> Option<vasweft_runtime.message.Endpoint>;
+    fn identity() -> vasweft_service.reference.Identity;
+    fn resolve(name: str) -> Option<vasweft_service.reference.Endpoint>;
     fn catalog() -> vasweft_identity.endpoint.Snapshot;
     fn watch(since: u64, wait_ms: u32) -> CatalogChange;
-    fn invoke(endpoint: vasweft_runtime.message.Endpoint, payload: [u8]) -> Outcome;
+    fn invoke(endpoint: vasweft_service.reference.Endpoint, payload: [u8]) -> Outcome;
 }
 
 /// Apply a remote caller's execution budget at the projection boundary.
-pub fn invoke_remote(endpoint: vasweft_runtime.message.Endpoint, payload: [u8], work_ms: i64) -> Outcome needs { Remote, std.tasks.Tasks } {
+pub fn invoke_remote(endpoint: vasweft_service.reference.Endpoint, payload: [u8], work_ms: i64) -> Outcome needs { Remote, std.tasks.Tasks } {
+    if work_ms <= 0 || work_ms.to_u64() > std.i64.MAX.to_u64() / 1000000 { return rejected(.Invalid) }
     let result: Option<Outcome> = try { with_timeout(std.time.millis(work_ms)) { Remote.invoke(endpoint, payload) } }
     result ?? uncertain(.Deadline)
 }

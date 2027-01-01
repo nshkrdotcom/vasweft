@@ -1,4 +1,4 @@
-namespace vasweft_runtime.discovery
+namespace vasweft_rpc.discovery
 
 /// Explicit seed topology, not membership consensus. Each observation is a
 /// bounded point-in-time view of a particular node incarnation. Unreachable
@@ -6,31 +6,31 @@ namespace vasweft_runtime.discovery
 pub const MAX_PEERS: u64 = 16
 @derive(Copy)
 pub enum Error { Configuration }
-@sealed pub struct Directory { priv peers: Vec<vasweft_runtime.client.Peer> }
-pub fn directory(peers: Vec<vasweft_runtime.client.Peer>) -> Directory fails { Error } {
+@sealed pub struct Directory { priv peers: Vec<vasweft_rpc.client.Peer> }
+pub fn directory(peers: Vec<vasweft_rpc.client.Peer>) -> Directory fails { Error } {
     if peers.len() == 0 || peers.len() > MAX_PEERS { fail .Configuration }
     let names = Map.new<str, bool>()
     for peer in peers {
-        if !vasweft_runtime.message.valid_name(peer.name) || names.contains_str(peer.name) { fail .Configuration }
+        if !vasweft_service.reference.valid_name(peer.name) || names.contains_str(peer.name) { fail .Configuration }
         names.insert_str_view(peer.name, true)
     }
     Directory { peers: peers.clone() }
 }
 pub struct Catalog {
-    pub owner: vasweft_runtime.message.Identity,
+    pub owner: vasweft_service.reference.Identity,
     pub snapshot: vasweft_identity.endpoint.Snapshot
 }
 pub enum Health { Observed(Catalog), Unreachable, WrongIdentity, NoCatalog }
-pub struct Observation { pub peer: vasweft_runtime.client.Peer, pub health: Health }
-pub struct Route { pub peer: vasweft_runtime.client.Peer, pub endpoint: vasweft_runtime.message.Endpoint }
+pub struct Observation { pub peer: vasweft_rpc.client.Peer, pub health: Health }
+pub struct Route { pub peer: vasweft_rpc.client.Peer, pub endpoint: vasweft_service.reference.Endpoint }
 
 /// Failure of discovery is safe before admission; it is not a proof of death.
-pub fn observe(peer: vasweft_runtime.client.Peer, local: vasweft_runtime.message.Identity, budget_ms: i64) -> Observation needs { std.sys.Net, std.tasks.Tasks } {
-    let session = vasweft_runtime.client.connect(peer.address, local, peer.name, budget_ms) catch {
-        vasweft_runtime.Error.WrongPeer => { return Observation { peer: peer.clone(), health: .WrongIdentity } },
-        std.sys.IoError { .. } | std.tasks.Timeout { .. } | std.Malformed { .. } | vasweft.Error.Truncated | vasweft.Error.Oversize | vasweft.Error.Invalid | vasweft.Error.Closed | vasweft_runtime.Error.Configuration | vasweft_runtime.Error.Busy | vasweft_runtime.Error.Closed => { return Observation { peer: peer.clone(), health: .Unreachable } }
+pub fn observe(peer: vasweft_rpc.client.Peer, local: vasweft_service.reference.Identity, budget_ms: i64) -> Observation needs { std.sys.Net, std.tasks.Tasks } {
+    let session = vasweft_rpc.client.connect(peer.address, local, peer.name, budget_ms) catch {
+        vasweft_rpc.Error.WrongPeer => { return Observation { peer: peer.clone(), health: .WrongIdentity } },
+        std.sys.IoError { .. } | std.tasks.Timeout { .. } | std.Malformed { .. } | vasweft.Error.Truncated | vasweft.Error.Oversize | vasweft.Error.Invalid | vasweft.Error.Closed | vasweft_rpc.Error.Configuration | vasweft_rpc.Error.Busy | vasweft_rpc.Error.Closed => { return Observation { peer: peer.clone(), health: .Unreachable } }
     }
-    defer vasweft_runtime.client.Session.close(move session)
+    defer vasweft_rpc.client.Session.close(move session)
     let health: Health = scope {
         let pump = fork { session.run() }
         defer std.tasks.Task.cancel(move pump)
@@ -43,7 +43,7 @@ pub fn observe(peer: vasweft_runtime.client.Peer, local: vasweft_runtime.message
 
 /// Parallel observations use Blood tasks. No background probe scheduler,
 /// implicit retry, or cached reachable result survives this explicit refresh.
-pub fn Directory.refresh(d: Directory, local: vasweft_runtime.message.Identity, budget_ms: i64) -> Vec<Observation> needs { std.sys.Net, std.tasks.Tasks } {
+pub fn Directory.refresh(d: Directory, local: vasweft_service.reference.Identity, budget_ms: i64) -> Vec<Observation> needs { std.sys.Net, std.tasks.Tasks } {
     std.tasks.for_n_bounded(d.peers.len(), d.peers.len(), |i| { observe(d.peers[i], local, budget_ms) })
 }
 pub fn routes(observations: Vec<Observation>, service: str) -> Vec<Route> {
@@ -52,7 +52,7 @@ pub fn routes(observations: Vec<Observation>, service: str) -> Vec<Route> {
         if observation.health is .Observed(catalog) {
             for entry in catalog.snapshot.entries {
                 if entry.name == service {
-                    found.push(Route { peer: observation.peer.clone(), endpoint: vasweft_runtime.message.Endpoint { node: catalog.owner.clone(), name: entry.name.clone(), generation: entry.generation } })
+                    found.push(Route { peer: observation.peer.clone(), endpoint: vasweft_service.reference.Endpoint { node: catalog.owner.clone(), name: entry.name.clone(), generation: entry.generation } })
                 }
             }
         }
@@ -69,6 +69,6 @@ pub fn unique(observations: Vec<Observation>, service: str) -> Selection {
     if found.len() > 1 { return .Ambiguous }
     .Unique(found[0].clone())
 }
-pub fn Route.invoke(r: Route, local: vasweft_runtime.message.Identity, payload: [u8], budget_ms: i64) -> vasweft_runtime.Outcome needs { std.sys.Net, std.tasks.Tasks } {
-    vasweft_runtime.client.invoke_exact(r.peer, local, r.endpoint, payload, budget_ms)
+pub fn Route.invoke(r: Route, local: vasweft_service.reference.Identity, payload: [u8], budget_ms: i64) -> vasweft_service.Outcome needs { std.sys.Net, std.tasks.Tasks } {
+    vasweft_rpc.client.invoke_exact(r.peer, local, r.endpoint, payload, budget_ms)
 }

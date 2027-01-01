@@ -7,8 +7,9 @@ standard source and dependency implementations before writing abstractions.
 
 - Keep `vasweft_identity` capability-free. Keep `vasweft_execution` independent
   of networking, serialization, actors and application messages.
-- `vasweft_runtime` owns remote exact-reference admission, generic bindings,
-  native sessions and catalog watches. Never require byte mailboxes for typed
+- `vasweft_service` owns exact-reference typed admission, generic bindings,
+  remote outcomes and catalog watches, independently of Net. `vasweft_rpc` owns
+  native wire mapping and TCP sessions. Never require byte mailboxes for typed
   local execution. Use application-owned bindings and `Remote` layers.
 - `vasweft_topology` is optional observation, not authority. Shunt is optional
   Erlang interoperability. Keep the native and Shunt projections independent in
@@ -16,7 +17,7 @@ standard source and dependency implementations before writing abstractions.
 - `vendor/pulse` is the audited optional upstream snapshot. Preserve provenance
   and license; do not develop a competing engine. The examples share typed
   worker logic, not a framework-specific counter runtime. Keep stateless,
-  local, federated and topology compositions independently usable.
+  local, pooled, federated and topology compositions independently usable.
 - Greenfield: delete obsolete code and dependencies in coherent cutovers. No
   compatibility layers or speculative durability/replication/consensus. Do not
   introduce a new scheduler or builder. Use existing Blood facilities.

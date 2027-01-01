@@ -1,6 +1,0 @@
-Package {
-    name: "vasweft_runtime",
-    version: "0.1.0",
-    caps: [.Net, .Random, .Scheduler],
-    deps: [Dep { name: "vasweft_identity", caps: [] }, Dep { name: "vasweft", caps: [.Net] }]
-}

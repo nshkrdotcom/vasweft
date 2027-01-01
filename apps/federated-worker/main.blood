@@ -1,28 +1,28 @@
 namespace federated_worker
 
 pub layer NoDirect: worker_projection.DirectHandler {
-    fn handle(_name: str, _generation: u64, _payload: [u8]) -> vasweft_runtime.Outcome { vasweft_runtime.rejected(.Missing) }
+    fn handle(_name: str, _generation: u64, _payload: [u8]) -> vasweft_service.Outcome { vasweft_service.rejected(.Missing) }
 }
-priv fn run(listener: std.os.Fd, n: vasweft_runtime.Node<worker_projection.Binding>, config: federated_worker.federation.Config, port: u16) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { vasweft_runtime.Error, std.sys.IoError, shunt.Error, vasweft.Error, std.tasks.Timeout } {
+priv fn run(listener: std.os.Fd, n: vasweft_service.Node<worker_projection.Binding>, config: federated_worker.federation.Config, port: u16) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { vasweft_service.Error, vasweft_rpc.Error, std.sys.IoError, shunt.Error, vasweft.Error, std.tasks.Timeout } {
     let ready = std.sync.Channel.new<bool>(1)
     defer { ready.close(); std.sync.Channel.release(move ready) }
     provide { NoDirect, worker_projection.Host(n, false) } {
         scope {
             let worker = fork { worker_projection.ledger_owner(n, ready, false) }
             defer std.tasks.Task.cancel(move worker)
-            if !(ready.recv_timeout(5000000000) is .Ok(true)) { fail vasweft_runtime.Error.Configuration }
+            if !(ready.recv_timeout(5000000000) is .Ok(true)) { fail vasweft_service.Error.Configuration }
             federated_worker.federation.serve(listener, config, port)?
         }
     }
 }
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.os.Errno, vasweft_runtime.Error, vasweft_identity.endpoint.Error, shunt.Error, vasweft.Error, std.tasks.Timeout } {
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.os.Errno, vasweft_service.Error, vasweft_rpc.Error, vasweft_identity.endpoint.Error, shunt.Error, vasweft.Error, std.tasks.Timeout } {
     let args = std.os.args()
     if args.len() != 4 { return 2 }
     let .Some(config) = federated_worker.federation.config(args[2], args[3]) else { return 2 }
     let address = std.sys.SocketAddr.parse(args[1])?
     if address.ip().text() != "127.0.0.1" { return 2 }
-    let n = vasweft_runtime.node<worker_projection.Binding>(args[0], 1)?
-    defer vasweft_runtime.Node.close(move n)
+    let n = vasweft_service.node<worker_projection.Binding>(args[0], 1)?
+    defer vasweft_service.Node.close(move n)
     let listener = std.sys.Net.listen(address, std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener)?
