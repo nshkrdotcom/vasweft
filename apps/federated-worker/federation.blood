@@ -34,6 +34,6 @@ pub fn serve(listener: std.os.Fd, config: Config, port: u16, native_limits: vasw
     scope {
         let pump = fork { projection(dist, config.cookie, shunt_work_ms) }
         defer std.tasks.Task.cancel(move pump)
-        provide { vasweft_service.Catalog.Disabled } { vasweft_rpc.serve(listener, native_limits)? }
+        provide { vasweft_service.Catalog.Disabled } { vasweft_rpc.serve(listener, .TrustedNetwork, native_limits)? }
     }
 }

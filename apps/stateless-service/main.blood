@@ -37,6 +37,15 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.
         limits = vasweft_rpc.Limits { connections: count, output_frames: frames, write_ms: ms.to_i64() }
     }
     let address = std.sys.SocketAddr.parse(args[1])?
+    // A named ingress is only a claim check. For the dedicated external
+    // transport example the plaintext backend must remain loopback-only.
+    let policy = match std.sys.Env.var("VASWEFT_RPC_EXPECTED_CALLER") {
+        .Some(name) => {
+            if !vasweft_identity.reference.valid_name(name) || address.ip().text() != "127.0.0.1" { return 2 }
+            vasweft_rpc.ClaimPolicy.Expected(name)
+        },
+        .None => vasweft_rpc.ClaimPolicy.TrustedNetwork
+    }
     let identity = vasweft_identity.reference.identity_from_entropy(args[0], std.sys.Random.bytes(16)?.view_of()) ?? { fail vasweft_service.Error.Configuration }
     let n = vasweft_service.node<vasweft_service.Direct>(identity, 2, vasweft_service.Limits { watchers: 0 })?
     defer vasweft_service.Node.close(move n)
@@ -48,9 +57,9 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener)?
     std.sys.Stdio.write_out("ready:$port\n")?
-    provide { std.tasks.PoolTasks } { run(listener, n, limits)? }
+    provide { std.tasks.PoolTasks } { run(listener, n, policy, limits)? }
     0
 }
-priv fn run(listener: std.os.Fd, n: vasweft_service.Node<vasweft_service.Direct>, limits: vasweft_rpc.Limits) needs { std.sys.Net, std.tasks.Tasks } fails { vasweft_rpc.Error } {
-    provide { Statistics(n), vasweft_service.Catalog.Disabled } { vasweft_rpc.serve(listener, limits)? }
+priv fn run(listener: std.os.Fd, n: vasweft_service.Node<vasweft_service.Direct>, policy: vasweft_rpc.ClaimPolicy, limits: vasweft_rpc.Limits) needs { std.sys.Net, std.tasks.Tasks } fails { vasweft_rpc.Error } {
+    provide { Statistics(n), vasweft_service.Catalog.Disabled } { vasweft_rpc.serve(listener, policy, limits)? }
 }

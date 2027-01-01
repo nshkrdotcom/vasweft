@@ -40,7 +40,7 @@
   "safety": {
     "notes": [
       "Experimental software, not a complete BEAM or production-ready distributed runtime.",
-      "Use IPv4 loopback and disposable cookies only; no TLS or production cluster connections.",
+      "Use controlled trusted networks and disposable cookies only; native RPC has no TLS or authenticated caller identity. Optional external TLS route experiment is not production qualification.",
       "ETF and Erlang distribution support is intentionally limited; the implementation has not undergone a production security audit."
     ]
   },

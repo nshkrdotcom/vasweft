@@ -341,15 +341,23 @@ composition, `connect` returns a linear `Connection`, which owns the
 handshaken socket but no pending-request state. `Peer.connect` offers the same
 linear owner as a typed result, distinguishing invalid configuration, wrong
 peer identity (`Stale`), observed cancellation, deadline, invalid reply, and unavailable transport.
-Topology and both exchange modes use this boundary. For multiplexing consume it using
+Topology and both exchange modes use this boundary. Applications that already
+own a connected blocking byte stream from the current `Net` layer can consume
+it with `client.connect_on(move fd, local, expected, until, capacity, health)`.
+The caller supplies the original deadline, including any route setup it has
+performed; configuration, cancellation, expiry and handshake failure close
+that stream. It is not a TLS stream adapter. On ingress, `serve(listener,
+policy, limits)` borrows the listener and consumes accepted sockets through
+`serve_connection(move fd, policy, limits)`; the latter also accepts an
+application-owned connected blocking stream and closes it on every exit. For multiplexing consume it using
 `vasweft_rpc.client.Connection.with_running(move connection) { running => ... }`,
 which transfers the linear socket to a single pump. Reader, writer and
 oldest-in-flight monitor share its scope; retirement closes admission, completes
 started unresolved tickets as interruption, rejects unstarted reservations
 as locally not sent, discards queued frames and joins pump tasks
 before the owner closes the socket, even if the borrowing callback continues.
-The enclosing scope joins the pump before disposing session state. The callback borrows the sealed `Session`; `peer_identity()` returns
-a value copy. Pump start, stop and session disposal are private. An unused
+The enclosing scope joins the pump before disposing session state. The callback borrows the sealed `Session`; `peer_claim()` returns
+a value copy of the unauthenticated logical routing identity. Pump start, stop and session disposal are private. An unused
 connection can be consumed by `Connection.close`. The callback must consume or
 transfer its independently owned tickets and return failures as values. A
 pending transferred ticket returns uncertainty after possible write start,
@@ -399,6 +407,41 @@ there is no automatic replay. Identity is not authentication. Native v2 is plain
 and the expected peer name is only a logical fence. Use only controlled networks
 and trusted peers; no confidentiality, authenticated identity or authorization
 is provided by native RPC. Do not expose the listeners to untrusted networks.
+
+### Dedicated externally protected routes (experimental)
+
+Each native listener selects `ClaimPolicy.TrustedNetwork` (accept any valid
+hello claim) or `ClaimPolicy.Expected(name)` (require one configured logical
+name). The latter refuses mismatched hellos before disclosing server identity,
+creating request lanes or invoking handlers. An incarnation remains a fencing
+value, not a credential. This is a route-consistency check, **not** native
+caller authentication or service-level authorization. A matching claim on an
+unprotected TCP socket is still forgeable.
+
+The stateless example selects a dedicated claim with
+`VASWEFT_RPC_EXPECTED_CALLER=caller`; in that mode it rejects non-IPv4-loopback
+binds before readiness. The route operator must separately authenticate the
+transport and restrict access to both plaintext legs. Loopback alone does not
+exclude other local processes. All other existing examples explicitly select
+the controlled trusted-network policy. No certificate identity is inferred
+from an FD, a hello, a catalog, or an exact reference.
+
+For a concrete, optional authoring experiment, `python3 tests/mtls_route.py`
+uses already-installed `socat` (OpenSSL support) and `openssl` to create
+disposable certificates and one-connection loopback TLS 1.3 bridges. The
+client bridge checks the server certificate name, the server bridge checks
+one caller certificate name, and the backend selects the matching logical
+claim. Direct and multiplexed native calls share unchanged native v2 bytes.
+The independent oracle checks wrong, absent and untrusted client certificates
+before any backend connection; a wrong server name may still open a backend
+TCP socket but must forward zero native bytes. Valid TLS with a mismatched
+logical claim is refused. The experiment is not a production proxy service,
+provisioning procedure, or native TLS implementation; it is not part of the
+mandatory portable build. The backend reports no CRL checking, and the
+pinned Blood TLS package is explicitly unaudited and lacks client certificate
+authentication. No claim of production security, general authenticated
+principal propagation, authorization or externally exposed listener safety.
+
 No durability,
 replication, consensus, universal runtime builder or process-crash isolation is
 provided. `vendor/pulse/UPSTREAM.md` records the exact optional upstream source.

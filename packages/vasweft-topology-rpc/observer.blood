@@ -30,9 +30,9 @@ priv fn watch_session(t: vasweft_topology.Topology<std.sys.SocketAddr>, slot: u6
         .Ok(snapshot) => snapshot.clone(),
         .Err(cause) => { let _ = report(t, slot, epoch, catalog_failure(cause)); return false }
     }
-    if !report(t, slot, epoch, .Observed(vasweft_topology.Catalog { owner: session.peer_identity(), snapshot: initial.clone() })) { return false }
+    if !report(t, slot, epoch, .Observed(vasweft_topology.Catalog { owner: session.peer_claim(), snapshot: initial.clone() })) { return false }
     let confirmed = initial.clone()
-    let owner = session.peer_identity()
+    let owner = session.peer_claim()
     let started = std.perf.now_ns()
     let healthy = false
     while !std.tasks.scope_cancelled() {

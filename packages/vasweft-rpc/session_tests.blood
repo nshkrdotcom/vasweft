@@ -165,11 +165,10 @@ priv fn run_overlap(n: vasweft_service.Node<vasweft_service.Direct>, entered: st
     provide { Gated(n, entered, first, second), vasweft_service.Catalog.Disabled } {
         scope {
             let server = fork {
-                for _ in 0..3 {
+                for _ in 0..4 {
                     let accepted: Option<std.os.Fd> = try std.sys.Net.accept(listener)
                     if (move accepted) is .Some(fd) {
-                        defer std.sys.Net.close_quiet(move fd)
-                        let _result: Option<()> = try vasweft_rpc.serve_connection(fd, vasweft_rpc.Limits { per_connection: 2, idle_ms: 10000, work_ms: 8000 })
+                        let _result: Option<()> = try vasweft_rpc.serve_connection(move fd, .Expected("caller"), vasweft_rpc.Limits { per_connection: 2, idle_ms: 10000, work_ms: 8000 })
                         let _ = stopped.try_send(true)
                     }
                 }
@@ -185,7 +184,21 @@ priv fn run_overlap(n: vasweft_service.Node<vasweft_service.Direct>, entered: st
             Connection.close(move unused)
             if !(stopped.recv_timeout(2000000000) is .Ok(true)) { return false }
             let .Some(ref) = n.resolve("work") else { return false }
-            let c = connect(std.sys.SocketAddr.localhost(port), local, "server", deadline(2000), 2)?
+            // A wrong claim cannot enter a handler even with a known valid
+            // exact reference pipelined behind its hello. Join the refusing
+            // server's connection scope before inspecting the handler gate.
+            let impostor = vasweft_identity.reference.Identity { name: "other", incarnation: local.incarnation }
+            let frames = vasweft.frame(.Long, vasweft_rpc.message.hello(impostor)?.view_of())?
+            frames.push_bytes(vasweft.frame(.Long, vasweft_rpc.message.request(1, .Call, ref.name, ref.node.incarnation, ref.generation, [1u8], 8000)?.view_of())?.view_of())
+            let bad = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+            defer std.sys.Net.close_quiet(move bad)
+            std.sys.Net.send(bad, frames.view_of())?
+            if !(stopped.recv_timeout(2000000000) is .Ok(true)) || entered.try_recv().is_ok() { return false }
+            // The caller may establish its own route. Consume the connected
+            // stream using the same original deadline, then run the ordinary pump.
+            let until = deadline(2000)
+            let stream = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+            let c = connect_on(move stream, local, "server", until, 2)?
             let transferred: Option<Ticket> = Connection.with_running(move c) { s =>
                 let checked: Option<bool> = try exercise(s, entered, first, second)
                 if !(checked ?? false) { return .None }
@@ -314,7 +327,7 @@ priv fn pressure_peer(listener: std.os.Fd, owner: vasweft_identity.reference.Ide
 }
 priv fn pressure_body(s: Session, full: std.sync.Channel<bool>, release: std.sync.Channel<bool>, closed: std.sync.Channel<bool>) -> bool needs { std.tasks.Tasks } fails { vasweft.Error, vasweft_rpc.Error } {
     let cap = vasweft_rpc.message.MAX_IN_FLIGHT
-    let ref = vasweft_identity.reference.Endpoint { node: s.peer_identity(), name: "work", generation: 1 }
+    let ref = vasweft_identity.reference.Endpoint { node: s.peer_claim(), name: "work", generation: 1 }
     let until = deadline(8000)
     for _ in 1..cap { s.submit(one_byte(ref, 1), until)?.abandon() }
     let last = s.submit(one_byte(ref, 1), until)?
@@ -361,4 +374,101 @@ priv fn full_pressure() -> bool needs { std.sys.Net, std.tasks.Tasks } fails { s
 @timeout(ms: 15000)
 test "native full correlation capacity survives late reply then closes before borrower exits" {
     provide { std.sys.Net.Live, std.tasks.PoolTasks } { assert full_pressure()? }
+}
+
+// Configuration or an already-expired deadline must consume a handed-in
+// socket without a hello, not leave ownership with an unsuccessful caller.
+priv fn rejected_owned_stream(listener: std.os.Fd, local: vasweft_identity.reference.Identity, invalid: bool) -> bool needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.tasks.Timeout, vasweft.Error, std.Malformed, vasweft_rpc.Error } {
+    let stream = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+    let accepted: Option<std.os.Fd> = try std.sys.Net.accept(listener)
+    let .Some(peer) = move accepted else { std.sys.Net.close_quiet(move stream); return false }
+    defer std.sys.Net.close_quiet(move peer)
+    let until = if invalid { deadline(2000) } else { vasweft_service.deadline_at(0, 1) }
+    let expected = if invalid { "" } else { "server" }
+    let refused = connect_on(move stream, local, expected, until) catch {
+        vasweft_rpc.Error.Configuration => { return invalid && with_timeout(std.time.millis(2000)) { let bytes = std.bytes.Bytes.new(); std.sys.Net.recv_upto(peer, mut bytes, 1)? == 0 } },
+        vasweft_rpc.Error.Deadline => { return !invalid && with_timeout(std.time.millis(2000)) { let bytes = std.bytes.Bytes.new(); std.sys.Net.recv_upto(peer, mut bytes, 1)? == 0 } },
+        e => { fail e }
+    }
+    Connection.close(move refused)
+    false
+}
+@tag("rpc_contract")
+@timeout(ms: 10000)
+test "native owned stream closes before hello on configuration or deadline refusal" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let local = vasweft_identity.reference.Identity { name: "caller", incarnation: vasweft_identity.reference.Incarnation { high: 1, low: 2 } }
+        assert rejected_owned_stream(listener, local, true)?
+        assert rejected_owned_stream(listener, local, false)?
+    }
+}
+
+// Keep the kernel-fill fixture private to this namespace (the server test's
+// same setup is private to vasweft_rpc). Do not export a production test API.
+priv fn fill_send_path(fd: std.os.Fd) -> bool needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let data = std.bytes.Bytes.new()
+    data.resize(65536, 17u8)
+    let blocked = 0u64
+    for _ in 0..1024 {
+        let sent = std.sys.Net.send_from(fd, data, 0) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => 0u64,
+            e => { fail e }
+        }
+        if sent == 0 {
+            blocked += 1
+            if blocked == 10 { std.sys.Net.set_nonblocking(fd, false)?; return true }
+            std.tasks.sleep(std.time.millis(10)) ?? ()
+            if std.tasks.scope_cancelled() { return false }
+        } else { blocked = 0 }
+    }
+    false
+}
+
+// Real kernel pressure, no reader data, no competing read/age deadline. The
+// prefilled socket belongs to this native test; the production pump owns it
+// from Connection.with_running onward. Only the write budget may retire it.
+priv fn blocked_client_writer() -> bool needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let sender = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+    let accepted: Option<std.os.Fd> = try std.sys.Net.accept(listener)
+    let .Some(peer) = move accepted else { std.sys.Net.close_quiet(move sender); return false }
+    defer std.sys.Net.close_quiet(move peer)
+    let filled: Option<bool> = try fill_send_path(sender)
+    if !(filled ?? false) { std.sys.Net.close_quiet(move sender); return false }
+    let owner = vasweft_identity.reference.Identity { name: "oracle", incarnation: vasweft_identity.reference.Incarnation { high: 4, low: 5 } }
+    let c = Connection { fd: move sender, remote: owner.clone(), capacity: 2, health: HealthLimits { read_ms: 10000, write_ms: 300, in_flight_ms: 10000 } }
+    Connection.with_running(move c) { s =>
+        let result: Option<bool> = try {
+            let ref = vasweft_identity.reference.Endpoint { node: owner.clone(), name: "work", generation: 1 }
+            let data = std.bytes.Bytes.new()
+            data.resize(vasweft_service.MAX_PAYLOAD, 23u8)
+            let start = std.perf.now_ns()
+            let ticket = s.submit(call(ref, move data), deadline(8000))?
+            let interrupted = ticket.wait(2000000000) is .Err(.Uncertain(.Interrupted))
+            let elapsed = std.perf.now_ns() - start
+            let retired = s.state.with { mut state => state.closed && state.pending.is_empty_linear() }
+            if !interrupted || !retired || elapsed < 150000000 || elapsed >= 2000000000 { false } else {
+                // The callback is still live. Drain only after writer-driven
+                // retirement; the peer must see EOF without callback exit.
+                let eof = with_timeout(std.time.millis(2000)) {
+                    let buffer = std.bytes.Bytes.new()
+                    loop {
+                        buffer.clear()
+                        if std.sys.Net.recv_upto(peer, mut buffer, 65536)? == 0 { break true }
+                    }
+                }
+                eof && !std.tasks.scope_cancelled()
+            }
+        }
+        result ?? false
+    }
+}
+@tag("rpc_contract")
+@timeout(ms: 10000)
+test "native client writer deadline retires owned stream before borrower exits" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } { assert blocked_client_writer()? }
 }

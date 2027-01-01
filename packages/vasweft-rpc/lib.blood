@@ -3,6 +3,19 @@ namespace vasweft_rpc
 @derive(Copy)
 pub enum Error { Configuration, WrongPeer, Busy, Closed, Cancelled, Deadline }
 
+/// Ingress policy for a plaintext byte stream. A hello is a claim, not an
+/// authenticated principal. Expected is for a dedicated, externally protected
+/// route whose operator already binds the transport peer to this logical name.
+/// It cannot authenticate a TCP caller or make an unprotected listener safe.
+pub enum ClaimPolicy { TrustedNetwork, Expected(str) }
+
+priv fn ClaimPolicy.valid(policy: ClaimPolicy) -> bool {
+    match policy { .TrustedNetwork => true, .Expected(name) => vasweft_identity.reference.valid_name(name) }
+}
+priv fn ClaimPolicy.accepts(policy: ClaimPolicy, claimed: vasweft_identity.reference.Identity) -> bool {
+    match policy { .TrustedNetwork => true, .Expected(name) => name == claimed.name }
+}
+
 /// TCP connection policy, independently selected from host admission limits.
 @derive(Copy)
 pub struct Limits {
@@ -168,10 +181,12 @@ priv fn execute_calls(limits: Limits, jobs: std.sync.Channel<QueuedRequest>, rep
     }
 }
 
-priv fn connection(fd: std.os.Fd, limits: Limits) needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } fails { std.sys.IoError, vasweft.Error, std.Malformed, std.tasks.Timeout } {
+priv fn connection(fd: std.os.Fd, policy: ClaimPolicy, limits: Limits) needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } fails { std.sys.IoError, vasweft.Error, std.Malformed, std.tasks.Timeout } {
     with_timeout(std.time.millis(limits.idle_ms)) {
         let packet = vasweft.recv_frame_range(fd, .Long, 23, 22 + vasweft_identity.reference.MAX_NAME)?
-        let _ = vasweft_rpc.message.decode_hello(packet.view_of())?
+        let claimed = vasweft_rpc.message.decode_hello(packet.view_of())?
+        // Check before disclosing our identity or creating any request lanes.
+        if !policy.accepts(claimed) { fail vasweft.Error.Invalid }
         let hello = vasweft_rpc.message.hello(vasweft_service.Remote.identity())?
         vasweft.send_frame(fd, .Long, hello.view_of())?
     }
@@ -202,13 +217,12 @@ priv fn run_lanes(fd: std.os.Fd, limits: Limits, jobs: std.sync.Channel<QueuedRe
     }
 }
 
-priv fn accept_loop(listener: std.os.Fd, gate: std.sync.Mutex<()>, limits: Limits) needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } {
+priv fn accept_loop(listener: std.os.Fd, gate: std.sync.Mutex<()>, policy: ClaimPolicy, limits: Limits) needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } {
     while !std.tasks.scope_cancelled() {
         let accepted: Option<Option<std.os.Fd>> = try vasweft.accept_serial(listener, gate)
         let .Some(result) = move accepted else { return }
         let .Some(fd) = move result else { return }
-        defer std.sys.Net.close_quiet(move fd)
-        let result: Option<()> = try connection(fd, limits)
+        let result: Option<()> = try serve_connection(move fd, policy, limits)
         // Malformed, closed, timed out or interrupted sessions do not take
         // down the listener or its siblings. Each owner closes its own socket.
         if result.is_none() { continue }
@@ -217,18 +231,22 @@ priv fn accept_loop(listener: std.os.Fd, gate: std.sync.Mutex<()>, limits: Limit
 
 /// Accept until the owning scope is cancelled. Blood owns all scheduling.
 /// The caller owns the listener and Node and must keep both until this joins.
-priv fn workers(listener: std.os.Fd, limits: Limits) needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } {
+priv fn workers(listener: std.os.Fd, policy: ClaimPolicy, limits: Limits) needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } {
     let gate = std.sync.Mutex.new(())
     defer { let _ = std.sync.Mutex.into_inner(move gate) }
-    std.tasks.for_n_unordered(limits.connections, limits.connections, |_i| { accept_loop(listener, gate, limits) })
+    std.tasks.for_n_unordered(limits.connections, limits.connections, |_i| { accept_loop(listener, gate, policy, limits) })
 }
-pub fn serve(listener: std.os.Fd, limits: Limits) needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } fails { Error } {
-    if !valid_limits(limits) { fail .Configuration }
-    workers(listener, limits)
+pub fn serve(listener: std.os.Fd, policy: ClaimPolicy, limits: Limits) needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } fails { Error } {
+    if !policy.valid() || !valid_limits(limits) { fail .Configuration }
+    workers(listener, policy, limits)
 }
-pub fn serve_connection(fd: std.os.Fd, limits: Limits) needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } fails { std.sys.IoError, vasweft.Error, std.Malformed, std.tasks.Timeout, Error } {
-    if !valid_limits(limits) { fail .Configuration }
-    connection(fd, limits)?
+/// Consume one connected blocking stream from the current Net layer. The
+/// owner may have accepted it through a protected route, but this API does
+/// not infer authentication from the descriptor. All exits close the stream.
+pub fn serve_connection(move fd: std.os.Fd, policy: ClaimPolicy, limits: Limits) needs { std.sys.Net, std.tasks.Tasks, vasweft_service.Remote, vasweft_service.Catalog } fails { std.sys.IoError, vasweft.Error, std.Malformed, std.tasks.Timeout, Error } {
+    defer std.sys.Net.close_quiet(move fd)
+    if !policy.valid() || !valid_limits(limits) { fail .Configuration }
+    connection(fd, policy, limits)?
 }
 
 /// The wire projections deliberately collapse local diagnostic distinctions.

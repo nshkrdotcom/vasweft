@@ -1354,6 +1354,40 @@ class RuntimeEnvelope(unittest.TestCase):
         self.assertTrue(ready.startswith(b"ready:"), ready)
         return proc, int(ready.split(b":", 1)[1])
 
+    def test_dedicated_ingress_checks_claim_before_disclosure_and_reuses_slot(self):
+        import select
+        env = dict(os.environ, VASWEFT_RPC_EXPECTED_CALLER="oracle")
+        # Invalid selection and non-loopback bind fail before readiness.
+        for name, address in [("", "127.0.0.1:0"), ("oracle", "0.0.0.0:0")]:
+            refused = subprocess.run([str(BIN / "stateless-service"), "target", address],
+                                     env=dict(env, VASWEFT_RPC_EXPECTED_CALLER=name),
+                                     capture_output=True, timeout=3)
+            self.assertEqual(refused.returncode, 2, refused.stderr)
+            self.assertNotIn(b"ready:", refused.stdout)
+        proc = subprocess.Popen([str(BIN / "stateless-service"), "target", "127.0.0.1:0", "1", "4", "1000"],
+                                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(stop, proc)
+        self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
+        port = int(proc.stdout.readline().split(b":", 1)[1])
+        # Obtain a valid exact reference, then close the sole connection.
+        with connect(port) as first:
+            inc = self.runtime_hello(first, b"target")
+            generation = self.runtime_resolve(first, inc, 1, b"echo")
+        # A valid-looking exact invocation pipelined behind the wrong claim
+        # must not get a hello, resolution or application response.
+        with connect(port) as wrong:
+            wrong.sendall(frame(b"VW\x02\x01" + bytes(range(16)) + u16(5) + b"other", 4) +
+                          self.runtime_request(inc, 4, 1, b"echo", generation, b"wrong"))
+            assert_socket_closed(self, wrong)
+            # Slot reclaimed even though the refusing caller socket stays open.
+            with connect(port) as good:
+                self.assertEqual(self.runtime_hello(good, b"target"), inc)
+                good.sendall(self.runtime_request(inc, 4, 1, b"echo", generation, b"right"))
+                self.assertEqual(recv_frame(good, 4), b"VW\x02\x05" + u64(1) + b"\x00" + u64(generation) + b"right")
+        # The matching claim is accepted directly on plaintext; the preceding
+        # checks are NOT proof of authentication. Only an external protected
+        # route and inaccessible backend can provide that property.
+
     def test_idle_stream_population_preserves_application_and_control_progress(self):
         # Keep six complete handshaken streams open. A default server's
         # configured call concurrency is not a reason to occupy eight

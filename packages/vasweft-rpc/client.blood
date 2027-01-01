@@ -55,17 +55,32 @@ pub fn deadline(ms: i64) -> vasweft_service.Deadline { vasweft_service.deadline_
     priv capacity: u64
 }
 
+priv fn valid_connection(local: vasweft_identity.reference.Identity, expected: str, until: vasweft_service.Deadline, capacity: u64, health: HealthLimits) -> bool {
+    valid_health(health) && until.valid() && vasweft_identity.reference.valid_name(expected) && vasweft_identity.reference.valid_name(local.name) && capacity > 0 && capacity <= vasweft_rpc.message.MAX_IN_FLIGHT
+}
+/// Dial a plaintext TCP route. The expected name checks the remote hello;
+/// it is not certificate or caller authentication.
 pub fn connect(address: std.sys.SocketAddr, local: vasweft_identity.reference.Identity, expected: str, until: vasweft_service.Deadline, capacity: u64 = vasweft_rpc.message.MAX_IN_FLIGHT, health: HealthLimits = HealthLimits {}) -> Connection needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, vasweft.Error, std.Malformed, vasweft_rpc.Error, std.tasks.Timeout } {
-    if !valid_health(health) || !until.valid() || !vasweft_identity.reference.valid_name(expected) || !vasweft_identity.reference.valid_name(local.name) || capacity == 0 || capacity > vasweft_rpc.message.MAX_IN_FLIGHT { fail vasweft_rpc.Error.Configuration }
+    if !valid_connection(local, expected, until, capacity, health) { fail vasweft_rpc.Error.Configuration }
     if std.tasks.scope_cancelled() { fail vasweft_rpc.Error.Cancelled }
-    let hello = vasweft_rpc.message.hello(local)?
     let budget_ms = until.remaining_ms(std.perf.now_ns())
     if budget_ms == 0 { fail vasweft_rpc.Error.Deadline }
     let dial = std.os.Timespec { sec: budget_ms / 1000, nsec: (budget_ms % 1000) * 1000000 }
     let fd = std.sys.Net.connect(address, .Some(dial))?
+    connect_on(move fd, local, expected, until, capacity, health)?
+}
+/// Consume a connected blocking byte stream from the current Net layer. This
+/// is the owned ingress for a caller-selected route, not a TLS implementation
+/// or evidence of authentication. No raw descriptor is exposed afterward.
+/// Dial/route setup may spend the same caller-selected deadline. Every failure
+/// closes the supplied stream, even before sending a hello.
+pub fn connect_on(move fd: std.os.Fd, local: vasweft_identity.reference.Identity, expected: str, until: vasweft_service.Deadline, capacity: u64 = vasweft_rpc.message.MAX_IN_FLIGHT, health: HealthLimits = HealthLimits {}) -> Connection needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, vasweft.Error, std.Malformed, vasweft_rpc.Error, std.tasks.Timeout } {
     errdefer std.sys.Net.close_quiet(move fd)
+    if !valid_connection(local, expected, until, capacity, health) { fail vasweft_rpc.Error.Configuration }
+    if std.tasks.scope_cancelled() { fail vasweft_rpc.Error.Cancelled }
     let remaining = until.remaining_ms(std.perf.now_ns())
     if remaining == 0 { fail vasweft_rpc.Error.Deadline }
+    let hello = vasweft_rpc.message.hello(local)?
     let remote = with_timeout(std.time.millis(remaining)) {
         if std.tasks.scope_cancelled() { fail vasweft_rpc.Error.Cancelled }
         vasweft.send_frame(fd, .Long, hello.view_of())?
@@ -84,8 +99,9 @@ pub fn Connection.close(move c: Connection) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move fd)
 }
 
-/// Exact identity learned during the handshake, returned as a value copy.
-pub fn Session.peer_identity(s: Session) -> vasweft_identity.reference.Identity { s.remote.clone() }
+/// Exact claimed routing identity learned during the handshake, not a
+/// certificate identity or proof of caller authentication.
+pub fn Session.peer_claim(s: Session) -> vasweft_identity.reference.Identity { s.remote.clone() }
 
 priv fn unknown(id: u64) -> vasweft_rpc.message.Response {
     vasweft_rpc.message.Response { id, status: .Unknown, generation: 0, payload: std.bytes.Bytes.new() }

@@ -94,7 +94,7 @@ priv fn serve_host(n: vasweft_service.Node<cluster_example.services.Binding>, to
             defer std.tasks.Task.cancel(move observer)
             if has_peers { let _ = topology.await_initial(5000) }
             std.sys.Stdio.write_out("ready:$port\n")?
-            vasweft_rpc.serve(listener, vasweft_rpc.Limits {})?
+            vasweft_rpc.serve(listener, .TrustedNetwork, vasweft_rpc.Limits {})?
         }
     }
 }

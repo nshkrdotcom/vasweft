@@ -35,7 +35,7 @@ pub fn observe(peer: vasweft_topology.Peer<std.sys.SocketAddr>, local: vasweft_i
     }
     let health: vasweft_topology.Health = vasweft_rpc.client.Connection.with_running(move session) { session =>
         match session.catalog(until) {
-            .Ok(snapshot) => .Observed(vasweft_topology.Catalog { owner: session.peer_identity(), snapshot }),
+            .Ok(snapshot) => .Observed(vasweft_topology.Catalog { owner: session.peer_claim(), snapshot }),
             .Err(cause) => catalog_failure(cause)
         }
     }
