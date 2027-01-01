@@ -91,7 +91,9 @@ pub fn initiate(fd: std.os.Fd, local: Identity, expected: str, cookie: std.Redac
     vasweft.send_frame(fd, .Short, name.view_of())?
     let status = vasweft.recv_frame_exact(fd, .Short, 3)?
     if status.view_of() != [115u8, 111, 107] { fail .Rejected }
-    let packet = vasweft.recv_frame(fd, .Short)?
+    // Challenge prefix: 19 bytes; shortest accepted full name: a@b.
+    // Keep the full short-frame upper bound for trailing extensions.
+    let packet = vasweft.recv_frame_range(fd, .Short, 22, 65535)?
     let ch = check_challenge(packet.view_of(), expected)?
     let random = std.sys.Random.bytes(4)?
     let ours = std.bytes.load_u32_be(random.view_of(), 0)
@@ -126,7 +128,8 @@ pub fn acknowledge(cookie: std.Redacted<str>, challenge: u32, reply: [u8]) -> st
 
 /// Parse the first handshake message before admitting this peer name.
 pub fn receive_name(fd: std.os.Fd) -> Identity needs { std.sys.Net } fails { Error, vasweft.Error, std.sys.IoError, std.Malformed } {
-    let name = vasweft.recv_frame(fd, .Short)?
+    // Name prefix: 15 bytes; shortest accepted full name: a@b.
+    let name = vasweft.recv_frame_range(fd, .Short, 18, 65535)?
     check_name(name.view_of())?
 }
 

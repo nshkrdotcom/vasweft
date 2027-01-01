@@ -56,8 +56,11 @@ wire tests twice, zero lint and full live acceptance). Turn 018 added exact-leng
 frame receives for native replies and fixed-size Shunt handshake messages; all
 33 Blood tests and three builds passed, but one wire test assumed FIN rather
 than RST on refusal. The repaired candidate retains early rejection and adds
-coverage for an invalid status of the correct length. Run the expanded suites
-after changes.
+coverage for an invalid status of the correct length. Turn 019 passed all 33
+Blood tests, both 81-case wire suites, zero lint, all three native builds and
+full stock OTP/native acceptance. The shared inclusive-length framing policy
+now also rejects impossible variable-length handshake headers, without
+restricting trailing extensions. Run the expanded suites after changes.
 See the limitations below before experimenting.
 
 ## Build and test

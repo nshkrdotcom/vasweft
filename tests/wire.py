@@ -461,6 +461,21 @@ class FixedHandshakeLength(EchoFixture):
     # handshake deadline. Keep the socket open and withhold the entire body.
     HANDSHAKE_MS = "15000"
 
+    def test_impossible_name_length_rejected_before_body(self):
+        with self.new_socket() as sock:
+            sock.sendall(u16(17))  # 15-byte prefix + at most two name bytes
+            assert_socket_closed(self, sock)
+        with self.handshake() as replacement:
+            self.ping(replacement)
+
+    def test_maximum_name_frame_preserves_extensions(self):
+        with self.new_socket() as sock:
+            packet = b"N" + u64(FLAGS) + u32(REMOTE_CREATION) + u16(len(REMOTE)) + REMOTE
+            packet += b"x" * (65535 - len(packet))
+            sock.sendall(frame(packet, 2))
+            self.finish_handshake(sock)
+            self.ping(sock)
+
     def test_wrong_challenge_reply_length_releases_name_before_body(self):
         with self.new_socket() as sock:
             self.send_name(sock)
@@ -992,6 +1007,29 @@ class Outbound(unittest.TestCase):
         self.finish(False, timeout=4)
         self.assert_listener_closed()
 
+    def test_impossible_challenge_length_rejected_before_body(self):
+        sock = self.accept_name(self.start_probe(budget=20000))
+        sock.sendall(frame(b"sok", 2) + u16(21))  # 19-byte prefix + at most two name bytes
+        assert_socket_closed(self, sock)
+        self.finish(False, timeout=4)
+        self.assert_listener_closed()
+
+    def test_maximum_challenge_frame_preserves_extensions(self):
+        sock = self.accept_name(self.start_probe(budget=20000))
+        challenge = 0xC0FFEE
+        packet = (b"N" + u64(FLAGS) + u32(challenge) + u32(REMOTE_CREATION)
+                  + u16(len(self.PEER)) + self.PEER)
+        packet += b"x" * (65535 - len(packet))
+        sock.sendall(frame(b"sok", 2) + frame(packet, 2))
+        reply = recv_frame(sock, 2)
+        self.assertEqual(len(reply), 21)
+        self.assertEqual(reply[:1], b"r")
+        self.assertEqual(reply[5:], cookie_digest(self.cookie, challenge))
+        sock.sendall(frame(b"a" + cookie_digest(self.cookie, int.from_bytes(reply[1:5], "big")), 2))
+        sock.sendall(self.echo_reply(self.request(sock)))
+        self.finish(True, timeout=4)
+        self.assert_listener_closed()
+
     def test_ack_length_rejected_before_body(self):
         sock = self.accept_name(self.start_probe(budget=20000))
         self.challenge(sock)
@@ -1138,6 +1176,17 @@ class NativePeer(unittest.TestCase):
             self.assertEqual(recv_frame(sock, 4), b"\x02ok")
             sock.sendall(u32(4) + b"\x01")
             sock.shutdown(socket.SHUT_WR)
+            assert_socket_closed(self, sock)
+        self.assertNotEqual(proc.wait(timeout=3), 0)
+
+    def test_native_batch_listener_rejects_empty_request(self):
+        proc, port = self.listener(count=2, budget=15000)
+        with connect(port) as sock:
+            sock.sendall(frame(b"\x01ok", 4))
+            self.assertEqual(recv_frame(sock, 4), b"\x02ok")
+            # The native request requires at least its opcode; a queued
+            # valid frame must not rescue the invalid second request.
+            sock.sendall(frame(b"", 4) + frame(b"\x01later", 4))
             assert_socket_closed(self, sock)
         self.assertNotEqual(proc.wait(timeout=3), 0)
 

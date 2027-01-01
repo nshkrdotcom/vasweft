@@ -13,13 +13,12 @@
 The SVG is the canonical mark. Raster versions derive from the maintainer's
 supplied attachments; no replacement AI-generated artwork is used here.
 
-## GitHub social preview (maintainer action)
+## GitHub social preview
 
-After local acceptance, publish the commits only when authorized. The catalog
-icon's raw `main` URL becomes available once the assets are public. No directory
-submission, star, remote settings change, or push is part of this turn.
+The maintainer has configured the repository's social preview using the supplied
+banner. The catalog icon's raw `main` URL becomes available once the artwork
+is public. Repository commits do not automatically change the social preview.
 
-On GitHub, open [repository settings](https://github.com/nshkrdotcom/vasweft/settings),
+For future replacements, open [repository settings](https://github.com/nshkrdotcom/vasweft/settings),
 find **Social preview**, choose **Edit > Upload an image**, and select
-`github-social-banner-1280x640.jpg`. Committing the JPEG alone does not configure
-GitHub's social preview. See [GitHub's instructions](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/customizing-your-repositorys-social-media-preview).
+`github-social-banner-1280x640.jpg`. See [GitHub's instructions](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/customizing-your-repositorys-social-media-preview).
