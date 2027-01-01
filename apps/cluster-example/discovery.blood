@@ -29,9 +29,16 @@ pub fn peers(args: Vec<str>, first: u64) -> Option<Vec<vasweft_topology.Peer<std
     .Some(peers)
 }
 
+// The application selects a maximum age, not the topology or TCP adapter.
+// Allow up to the existing 3s watch-operation budget. A snapshot captured
+// before selecting the clock cannot appear to have a future confirmation.
+priv fn freshness() -> vasweft_topology.Freshness {
+    .Within { now_ns: std.perf.now_ns(), max_age_ns: 3000000000u64 }
+}
 pub fn route(local: vasweft_identity.reference.Identity, topology: vasweft_topology.Topology<std.sys.SocketAddr>, service: str, payload: [u8], deadline: vasweft_service.Deadline) -> vasweft_service.Outcome needs { std.sys.Net, std.tasks.Tasks } {
     if !vasweft_identity.reference.valid_name(service) || service == "route" || service == "job" || service == "relay" { return vasweft_service.rejected(.Invalid) }
-    match topology.unique(service) {
+    let views = topology.snapshot()
+    match vasweft_topology.unique(views, service, freshness()) {
         .Unique(found) => vasweft_topology_rpc.invoke(found, local, payload, deadline),
         .Missing => vasweft_service.rejected(.Missing),
         .Ambiguous => vasweft_service.application_error(worker_projection.bytes("ambiguous service")),
@@ -45,7 +52,11 @@ pub fn inspect(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Random, std.sy
     let configured: Option<vasweft_topology_rpc.Directory> = try vasweft_topology_rpc.directory(configured)
     let .Some(directory) = configured else { return 2 }
     let local = vasweft_identity.reference.identity_from_entropy(args[1], std.sys.Random.bytes(16)?.view_of()) ?? { return 2 }
-    let observations = directory.refresh(local, 3000)
+    // One budget for discovery plus invocation; discovery retains its old
+    // 3s cap but cannot renew the overall route budget.
+    let until = vasweft_rpc.client.deadline(if args[0] == "discover" { 3000 } else { 5000 })
+    let observation_until = until.capped(3000)
+    let observations = directory.refresh(local, observation_until)
     if args[0] == "discover" {
         for observation in observations {
             let name = observation.peer.name
@@ -56,15 +67,16 @@ pub fn inspect(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Random, std.sy
                 },
                 .Unreachable => std.sys.Stdio.write_out("unreachable $name\n")?,
                 .WrongIdentity => std.sys.Stdio.write_out("wrong-identity $name\n")?,
-                .NoCatalog => std.sys.Stdio.write_out("no-catalog $name\n")?
+                .NoCatalog => std.sys.Stdio.write_out("no-catalog $name\n")?,
+                .InvalidCatalog => std.sys.Stdio.write_out("invalid-catalog $name\n")?
             }
         }
         return 0
     }
-    let selection = vasweft_topology.select_unique(observations, args[2])
+    let selection = vasweft_topology.select_unique(observations, args[2], freshness())
     match selection {
         .Unique(found) => {
-            let result = vasweft_topology_rpc.invoke(found, local, std.bytes.of_str(args[3]).view_of(), vasweft_rpc.client.deadline(5000))
+            let result = vasweft_topology_rpc.invoke(found, local, std.bytes.of_str(args[3]).view_of(), until)
             let status = cluster_example.status_name(vasweft_rpc.status(result))
             let text: Option<str> = try result.payload().to_str()
             std.sys.Stdio.write_out("$status ${text ?? "<binary>"}\n")?

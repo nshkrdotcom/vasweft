@@ -25,27 +25,23 @@ priv fn connect_peer(peer: vasweft_topology.Peer<std.sys.SocketAddr>, local: vas
 /// A refused or busy catalog is not an empty catalog. A failed stream or
 /// unreadable reply supplies no reachability evidence for a current catalog.
 priv fn catalog_failure(cause: vasweft_service.Rejection) -> vasweft_topology.Health {
-    match cause { .Unavailable | .Closed | .Stale | .Cancelled | .Deadline | .InvalidReply => .Unreachable, _ => .NoCatalog }
+    match cause { .Unavailable | .Closed | .Stale | .Cancelled | .Deadline => .Unreachable, .InvalidReply => .InvalidCatalog, _ => .NoCatalog }
 }
-pub fn observe(peer: vasweft_topology.Peer<std.sys.SocketAddr>, local: vasweft_identity.reference.Identity, budget_ms: i64) -> vasweft_topology.Observation<std.sys.SocketAddr> needs { std.sys.Net, std.tasks.Tasks } {
-    let until = vasweft_rpc.client.deadline(budget_ms)
+pub fn observe(peer: vasweft_topology.Peer<std.sys.SocketAddr>, local: vasweft_identity.reference.Identity, until: vasweft_service.Deadline) -> vasweft_topology.Observation<std.sys.SocketAddr> needs { std.sys.Net, std.tasks.Tasks } {
     let session = match move connect_peer(peer, local, until) {
         .Ok(s) => move s,
         .Err(health) => { return vasweft_topology.Observation<std.sys.SocketAddr> { peer: peer.clone(), health } }
     }
-    let health: vasweft_topology.Health = vasweft_rpc.client.Connection.with_running(move session) { session =>
-        match session.catalog(until) {
-            .Ok(snapshot) => .Observed(vasweft_topology.Catalog { owner: session.peer_claim(), snapshot }),
-            .Err(cause) => catalog_failure(cause)
-        }
+    match session.catalog(until) {
+        .Ok((owner, snapshot)) => vasweft_topology.Observation<std.sys.SocketAddr> { peer: peer.clone(), health: .Observed(vasweft_topology.Catalog { owner, snapshot }), confirmed_at_ns: .Some(std.perf.now_ns()) },
+        .Err(cause) => vasweft_topology.Observation<std.sys.SocketAddr> { peer: peer.clone(), health: catalog_failure(cause) }
     }
-    vasweft_topology.Observation<std.sys.SocketAddr> { peer: peer.clone(), health }
 }
 
 /// Parallel observations use Blood tasks. No background probe scheduler,
 /// implicit retry, or cached reachable result survives this explicit refresh.
-pub fn Directory.refresh(d: Directory, local: vasweft_identity.reference.Identity, budget_ms: i64) -> Vec<vasweft_topology.Observation<std.sys.SocketAddr>> needs { std.sys.Net, std.tasks.Tasks } {
-    std.tasks.for_n_bounded(d.peers.len(), d.peers.len(), |i| { observe(d.peers[i], local, budget_ms) })
+pub fn Directory.refresh(d: Directory, local: vasweft_identity.reference.Identity, until: vasweft_service.Deadline) -> Vec<vasweft_topology.Observation<std.sys.SocketAddr>> needs { std.sys.Net, std.tasks.Tasks } {
+    std.tasks.for_n_bounded(d.peers.len(), d.peers.len(), |i| { observe(d.peers[i], local, until) })
 }
 pub fn invoke(r: vasweft_topology.Route<std.sys.SocketAddr>, local: vasweft_identity.reference.Identity, payload: [u8], until: vasweft_service.Deadline) -> vasweft_service.Outcome needs { std.sys.Net, std.tasks.Tasks } {
     vasweft_rpc.client.invoke_exact(native_peer(r.peer), local, r.endpoint, payload, until)

@@ -34,22 +34,22 @@ fn run() -> bool needs { std.tasks.Tasks } fails { vasweft_identity.endpoint.Err
                 let _ = t.drive_slot(driver, 0, { current, slot, view =>
                     if current.issue(slot, view.epoch) is .Some(attempt) {
                         let result = if view.peer.locator == .Original { first.clone() } else { second.clone() }
-                        current.apply(attempt, result, 0)
+                        let _ = current.apply(attempt, result, 0)
                     }
                 })
             }?
         }
         defer std.tasks.Task.cancel(move observer)
         if !t.await_initial(2000) { return false }
-        let .Unique(old) = t.unique("measure") else { return false }
+        let .Unique(old) = t.unique("measure", .Within { now_ns: 0, max_age_ns: 0 }) else { return false }
         if old.peer.locator != .Original || old.endpoint.generation != generation { return false }
         let .Some(view) = t.at(0) else { return false }
         let .Some(delayed) = t.issue(0, view.epoch) else { return false }
         t.configure(peer(.Replacement))?
         if !t.await_initial(2000) { return false }
         // A delayed result from the retired locator cannot restore its route.
-        t.apply(delayed, first, 0)
-        let .Unique(fresh) = t.unique("measure") else { return false }
+        let _ = t.apply(delayed, first, 0)
+        let .Unique(fresh) = t.unique("measure", .Within { now_ns: 0, max_age_ns: 0 }) else { return false }
         if fresh.peer.locator != .Replacement || fresh.endpoint.generation != next || fresh.endpoint == old.endpoint { return false }
         let .Events(events) = sub.poll(t) else { return false }
         let retired = false
@@ -58,7 +58,7 @@ fn run() -> bool needs { std.tasks.Tasks } fails { vasweft_identity.endpoint.Err
             if event.kind == .EndpointInvalidated && event.endpoint == .Some(old.endpoint.clone()) { retired = true }
             if event.kind == .IncarnationChanged { changed = true }
         }
-        retired && changed && t.remove("instrument") && t.candidates("measure").is_empty()
+        retired && changed && t.remove("instrument") && t.candidates("measure", .AnyAge).is_empty()
     }
 }
 pub fn main() -> u8 needs { std.sys.Stdio } fails { vasweft_identity.endpoint.Error, vasweft_topology.Error, std.sys.IoError } {

@@ -6,14 +6,33 @@ pub struct Catalog {
     pub owner: vasweft_identity.reference.Identity,
     pub snapshot: vasweft_identity.endpoint.Snapshot
 }
-pub enum Health { Observed(Catalog), Unreachable, WrongIdentity, NoCatalog }
-pub struct Observation<A> { pub peer: Peer<A>, pub health: Health }
+pub enum Health { Observed(Catalog), Unreachable, WrongIdentity, NoCatalog, InvalidCatalog }
+pub struct Observation<A> {
+    pub peer: Peer<A>, pub health: Health,
+    /// Receiver-local monotonic confirmation; never a remote lease.
+    pub confirmed_at_ns: Option<u64> = .None
+}
+/// Application-selected age policy. A finite policy requires a confirmation
+/// on the caller's clock and excludes future stamps rather than underflowing.
+@derive(Copy)
+pub enum Freshness { AnyAge, Within { now_ns: u64, max_age_ns: u64 } }
+priv fn current<A>(observation: Observation<A>, freshness: Freshness) -> bool {
+    let .Observed(catalog) = observation.health else { return false }
+    if catalog.owner.name != observation.peer.name { return false }
+    match freshness {
+        .AnyAge => true,
+        .Within { now_ns, max_age_ns } => {
+            let .Some(stamp) = observation.confirmed_at_ns else { return false }
+            stamp <= now_ns && now_ns - stamp <= max_age_ns
+        }
+    }
+}
 pub struct Route<A> { pub peer: Peer<A>, pub endpoint: vasweft_identity.reference.Endpoint }
 
-pub fn routes<A: std.Clone + std.Eq + std.Portable + std.Storable>(observations: Vec<Observation<A>>, service: str) -> Vec<Route<A>> {
+pub fn routes<A: std.Clone + std.Eq + std.Portable + std.Storable>(observations: Vec<Observation<A>>, service: str, freshness: Freshness) -> Vec<Route<A>> {
     let found = Vec.new<Route<A>>()
     for observation in observations {
-        if observation.health is .Observed(catalog) && catalog.owner.name == observation.peer.name {
+        if current(observation, freshness) && observation.health is .Observed(catalog) {
             for entry in catalog.snapshot.entries {
                 if entry.name == service {
                     found.push(Route<A> { peer: observation.peer.clone(), endpoint: vasweft_identity.reference.Endpoint { node: catalog.owner.clone(), name: entry.name.clone(), generation: entry.generation } })
@@ -26,12 +45,11 @@ pub fn routes<A: std.Clone + std.Eq + std.Portable + std.Storable>(observations:
 /// A convenience policy, not global uniqueness. A partial view is insufficient
 /// to decide that only one service exists. Other policies can consume routes().
 pub enum Selection<A> { Unique(Route<A>), Missing, Ambiguous, Incomplete }
-pub fn select_unique<A: std.Clone + std.Eq + std.Portable + std.Storable>(observations: Vec<Observation<A>>, service: str) -> Selection<A> {
+pub fn select_unique<A: std.Clone + std.Eq + std.Portable + std.Storable>(observations: Vec<Observation<A>>, service: str, freshness: Freshness) -> Selection<A> {
     for observation in observations {
-        let .Observed(catalog) = observation.health else { return .Incomplete }
-        if catalog.owner.name != observation.peer.name { return .Incomplete }
+        if !current(observation, freshness) { return .Incomplete }
     }
-    let found = routes(observations, service)
+    let found = routes(observations, service, freshness)
     if found.len() == 0 { return .Missing }
     if found.len() > 1 { return .Ambiguous }
     .Unique(found[0].clone())

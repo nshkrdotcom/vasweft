@@ -3,7 +3,7 @@ namespace cluster_example.topology
 priv fn event_name(kind: vasweft_topology.EventKind) -> str {
     match kind {
         .PeerAdded => "peer-added", .PeerRemoved => "peer-removed", .PeerRetargeted => "peer-retargeted",
-        .NodeObserved => "observed", .NodeUnreachable => "unreachable", .WrongIdentity => "wrong-identity", .NoCatalog => "no-catalog",
+        .NodeObserved => "observed", .NodeUnreachable => "unreachable", .WrongIdentity => "wrong-identity", .NoCatalog => "no-catalog", .InvalidCatalog => "invalid-catalog",
         .IncarnationChanged => "incarnation-changed", .EndpointRegistered => "registered", .EndpointRetired => "retired", .EndpointInvalidated => "invalidated"
     }
 }

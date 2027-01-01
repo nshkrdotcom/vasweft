@@ -42,7 +42,13 @@ only, Blood requires `BLOOD_PKG_ALLOW_LOCAL=1` for transitive local URLs.
 `Topology<A>` stores a typed application-selected locator (`Clone`, `Eq`,
 `Portable`, `Storable`). `Topology.issue(slot, epoch)` obtains a sealed attempt
 for that topology; `apply` ignores foreign, superseded and retired attempts.
-Observations are not execution leases, and reachability does not prove death.
+`apply` reports the disposition of each attempt. A regressed revision or
+contradictory equal-revision entry set for the same incarnation withdraws
+availability without replacing the last good catalog. Observations are not
+execution leases, and reachability does not prove death. The selection policy
+explicitly chooses `Freshness.AnyAge` or `.Within { now_ns, max_age_ns }`; the
+finite example supplies its own timestamp and clock sample (zero), not a native
+clock. Age filtering produces no lifecycle event and never proves retirement.
 The application owns the observation provider and its configuration validation.
 
 `with_driver` lends one linear driver token to a scoped callback. Use ordinary

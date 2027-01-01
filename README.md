@@ -191,7 +191,22 @@ configuration epoch and issuance order. `with_driver` and `drive_slot` scope
 one driver and one active callback per slot; retarget cancels and joins before
 replacement. Finite callbacks wait for new configuration instead of polling.
 Topology is not a membership authority: unreachable is not retired; missing,
-ambiguous and incomplete observations remain distinct. Journal gaps require a
+ambiguous and incomplete observations remain distinct. A lower revision or
+different entry set at the same revision and incarnation is an invalid catalog,
+not a new confirmation. The last good snapshot stays available for diagnostics
+but contributes no routes. `Topology.apply` reports accepted, ignored or
+invalid-catalog updates, so a continuous provider can retire a contradicted
+stream and reconnect with backoff. Enumeration order alone is not a change.
+
+Selection explicitly chooses `Freshness.AnyAge` or `Freshness.Within {
+now_ns, max_age_ns }` against the caller's monotonic clock. A finite policy
+excludes missing, future or too-old confirmations. Unique selection requires
+all configured observations to qualify, even peers not advertising the requested
+service; candidate enumeration may return a partial set. The age predicate
+never mutates state or generates journal events, and cannot guarantee that a
+peer remains reachable after selection. The cluster selects 3 seconds (its
+watch-operation budget); finite local observers may select their own policy
+without acquiring clock or networking capabilities. Journal gaps require a
 new coherent baseline. The cluster tests establish real process lifetimes,
 correlation, stale fencing and observer behavior. The example uses the shared
 worker adapter; there is no separate byte mailbox implementation.
@@ -276,13 +291,20 @@ Payloads are at most 64 KiB. When enabled, catalog revisions and separate
 bounded watches identify registration changes. Disabled observation is a
 rejection, not an empty catalog. `Session.catalog`, `Session.watch` and
 `Session.resolve_endpoint` return typed results: an unavailable reply is not
-remote rejection or saturation. The TCP observation adapter withdraws routes
-on an unavailable stream or reply rather than reporting catalog refusal. A
+remote rejection or saturation. Malformed catalog/watch payloads have an
+explicit InvalidReply cause. The TCP observation adapter distinguishes catalog
+refusal, unavailable stream and invalid catalog without treating any as empty.
+For a one-shot catalog, consuming `Connection.catalog` uses the same decoder
+and the direct exchange path, returning the claimed owner and snapshot without
+starting a multiplexed pump. `Directory.refresh` shares the caller's Deadline
+among bounded parallel observations; the cluster CLI route spends its existing
+5s budget across discovery (capped at 3s from the same start) and invocation.
+No fresh invocation budget or rediscovery on failure. A
 continuous observer does not publish a new failure observation when its own
 cancellation has already been observed. Initial catalog success does not reset
 retry delay: a valid watch response after the selected stable interval does.
 Valid unchanged replies refresh `View.confirmed_at_ns` (local monotonic time)
-without catalog or journal changes. It is last confirmation, not membership
+without catalog or journal changes when the confirmed entry set is consistent. It is last confirmation, not membership
 or a wall-clock timestamp; retargeting clears it and unreachability retains it.
 Session clients own pending tickets; `wait` or `abandon` consumes each one.
 `Ticket.wait` returns a received wire response, local `NotSent(Deadline)`

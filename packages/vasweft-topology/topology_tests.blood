@@ -14,8 +14,8 @@ test "stamped topology rejects reordered observations and keeps uncertainty sepa
     let .Some(view) = s.at(slot) else { assert false; return }
     let epoch = view.epoch
     let .Some(initial) = s.issue(slot, epoch) else { assert false; return }
-    let events = s.apply(initial, observation(1, 1, 1), 0)
-    assert events.len() == 2 && candidates(s.views(), "work").len() == 1
+    let events = s.apply(initial, observation(1, 1, 1), 0).events
+    assert events.len() == 2 && candidates(s.views(), "work", .AnyAge).len() == 1
     let revision = 1u64
     let incarnation = 1u64
     let reachable = true
@@ -24,17 +24,18 @@ test "stamped topology rejects reordered observations and keeps uncertainty sepa
         let .Some(fresh) = s.issue(slot, epoch) else { assert false; return }
         let action = tape.pick(5)
         if action == 0 {
-            let events = s.apply(fresh, .Unreachable, 0)
+            let events = s.apply(fresh, .Unreachable, 0).events
             for event in events { assert event.kind != .EndpointRetired && event.kind != .EndpointInvalidated }
             reachable = false
         } else if action == 1 {
-            // Older revision from the same incarnation cannot change routes.
-            let events = s.apply(fresh, observation(incarnation, revision - 1, 0), 0)
-            assert events.is_empty()
+            // A newly observed regressed revision withdraws availability.
+            let events = s.apply(fresh, observation(incarnation, revision - 1, 0), 0).events
+            for event in events { assert event.kind == .InvalidCatalog }
+            reachable = false
         } else if action == 2 {
             incarnation += 1
             revision = 1
-            let events = s.apply(fresh, observation(incarnation, revision, revision), 0)
+            let events = s.apply(fresh, observation(incarnation, revision, revision), 0).events
             let invalidated = false
             let changed = false
             for event in events {
@@ -48,9 +49,9 @@ test "stamped topology rejects reordered observations and keeps uncertainty sepa
             let _ = s.apply(fresh, observation(incarnation, revision, revision), 0)
             reachable = true
         }
-        let events = s.apply(old, observation(9000 + seed % 100, 1, 1), 0)
+        let events = s.apply(old, observation(9000 + seed % 100, 1, 1), 0).events
         assert events.is_empty()
-        let routes = candidates(s.views(), "work")
+        let routes = candidates(s.views(), "work", .AnyAge)
         assert routes.len() == (if reachable { 1u64 } else { 0u64 })
         if reachable { assert routes[0].endpoint.node.incarnation.low == incarnation && routes[0].endpoint.generation == revision }
         let .Some(current) = s.at(slot) else { assert false; return }
@@ -60,8 +61,8 @@ test "stamped topology rejects reordered observations and keeps uncertainty sepa
     let .Some(old) = s.issue(slot, epoch) else { assert false; return }
     let (new_slot, _) = s.configure(peer(1002))?
     assert slot == new_slot
-    assert s.apply(old, observation(1000, 1, 1), 0).is_empty()
-    assert candidates(s.views(), "work").is_empty()
+    assert s.apply(old, observation(1000, 1, 1), 0).events.is_empty()
+    assert candidates(s.views(), "work", .AnyAge).is_empty()
     let .Some(updated) = s.at(slot) else { assert false; return }
     assert updated.epoch != epoch && updated.reachability == .Pending
     let _ = s.remove("worker")
@@ -101,20 +102,20 @@ test "observation attempts cannot cross topology owners" {
     let .Some(vb) = b.at(0) else { assert false; return }
     let .Some(foreign) = a.issue(0, va.epoch) else { assert false; return }
     let .Some(own) = b.issue(0, vb.epoch) else { assert false; return }
-    b.apply(foreign, observation(1, 1, 1), 10)
-    assert b.candidates("work").is_empty() && b.unique("work") is .Incomplete
-    b.apply(own, observation(2, 1, 1), 20)
-    assert b.candidates("work").len() == 1
-    assert b.candidates("work")[0].endpoint.node.incarnation.low == 2
-    assert a.candidates("work").is_empty()
+    let _ = b.apply(foreign, observation(1, 1, 1), 10)
+    assert b.candidates("work", .AnyAge).is_empty() && b.unique("work", .AnyAge) is .Incomplete
+    let _ = b.apply(own, observation(2, 1, 1), 20)
+    assert b.candidates("work", .AnyAge).len() == 1
+    assert b.candidates("work", .AnyAge)[0].endpoint.node.incarnation.low == 2
+    assert a.candidates("work", .AnyAge).is_empty()
 }
 
 test "one-shot selection does not trust a catalog for a different logical peer" {
     let wrong = Observation<u64> { peer: Peer<u64> { name: "other", locator: 1 }, health: observation(1, 1, 1) }
     let right = Observation<u64> { peer: peer(7), health: observation(1, 1, 1) }
-    assert routes([wrong.clone()], "work").is_empty()
-    assert select_unique([right.clone(), wrong], "work") is .Incomplete
-    assert select_unique([right], "work") is .Unique(_)
+    assert routes([wrong.clone()], "work", .AnyAge).is_empty()
+    assert select_unique([right.clone(), wrong], "work", .AnyAge) is .Incomplete
+    assert select_unique([right], "work", .AnyAge) is .Unique(_)
 }
 
 priv fn gated_retarget() -> bool needs { std.tasks.Tasks } fails { Error } {
@@ -134,7 +135,7 @@ priv fn gated_retarget() -> bool needs { std.tasks.Tasks } fails { Error } {
                     let address = view.peer.locator
                     defer { let _ = retired.try_send(address) }
                     if current.issue(slot, view.epoch) is .Some(attempt) {
-                        current.apply(attempt, observation(address, 1, 1), address)
+                        let _ = current.apply(attempt, observation(address, 1, 1), address)
                     }
                     let _ = entered.try_send(address)
                     let _ = try hold.recv()
@@ -150,7 +151,7 @@ priv fn gated_retarget() -> bool needs { std.tasks.Tasks } fails { Error } {
         if !(entered.recv_timeout(2000000000) is .Ok(8u64)) { return false }
         // Retarget joins the old callback and its cleanup before the new entry.
         if !(retired.try_recv() is .Ok(7u64)) { return false }
-        let .Unique(route) = t.unique("work") else { return false }
+        let .Unique(route) = t.unique("work", .AnyAge) else { return false }
         route.peer.locator == 8 && route.endpoint.node.incarnation.low == 8
     }
 }
@@ -172,20 +173,92 @@ test "confirmation freshness changes without a catalog revision or journal event
     let .Some(initial) = s.at(slot) else { assert false; return }
     let epoch = initial.epoch
     let .Some(first) = s.issue(slot, epoch) else { assert false; return }
-    assert s.apply(first, observation(1, 1, 1), 10).len() == 2
+    assert s.apply(first, observation(1, 1, 1), 10).events.len() == 2
     let .Some(old) = s.issue(slot, epoch) else { assert false; return }
     let .Some(fresh) = s.issue(slot, epoch) else { assert false; return }
-    assert s.apply(fresh, observation(1, 1, 1), 20).is_empty()
-    assert s.apply(old, observation(1, 2, 2), 30).is_empty()
+    assert s.apply(fresh, observation(1, 1, 1), 20).events.is_empty()
+    assert s.apply(old, observation(1, 2, 2), 30).events.is_empty()
     let .Some(view) = s.at(slot) else { assert false; return }
     assert view.confirmed_at_ns == .Some(20u64)
     let .Some(regressed) = s.issue(slot, epoch) else { assert false; return }
-    assert s.apply(regressed, observation(1, 0, 0), 40).is_empty()
+    assert s.apply(regressed, observation(1, 0, 0), 40).status == .InvalidCatalog
     let .Some(failed) = s.issue(slot, epoch) else { assert false; return }
-    assert s.apply(failed, .Unreachable, 50).len() == 1
+    assert s.apply(failed, .Unreachable, 50).events.len() == 1
     let .Some(view) = s.at(slot) else { assert false; return }
     assert view.confirmed_at_ns == .Some(20u64) && view.reachability == .Unreachable
     let _ = s.configure(peer(8))?
     let .Some(view) = s.at(slot) else { assert false; return }
     assert view.confirmed_at_ns.is_none() && view.catalog.is_some()
+}
+
+@tag("topology_property")
+test "finite selection excludes old missing and future confirmations without mutating history" {
+    let t = topology<u64>(2, 16)?
+    defer Topology.close(move t)
+    t.configure(peer(7))?
+    t.configure(Peer<u64> { name: "sibling", locator: 8 })?
+    let .Some(first) = t.at(0) else { assert false; return }
+    let .Some(second) = t.at(1) else { assert false; return }
+    let .Some(a) = t.issue(0, first.epoch) else { assert false; return }
+    let .Some(b) = t.issue(1, second.epoch) else { assert false; return }
+    assert t.apply(a, observation(1, 1, 1), 20) == .Accepted
+    let empty = Catalog { owner: vasweft_identity.reference.Identity { name: "sibling", incarnation: vasweft_identity.reference.Incarnation { high: 1, low: 1 } }, snapshot: vasweft_identity.endpoint.Snapshot { revision: 0, entries: [] } }
+    assert t.apply(b, .Observed(empty.clone()), 10) == .Accepted
+    let (sub, _) = t.subscribe()
+    defer Subscription.close(move sub)
+    assert t.unique("work", .Within { now_ns: 30, max_age_ns: 20 }) is .Unique(_)
+    assert t.unique("work", .Within { now_ns: 31, max_age_ns: 20 }) is .Incomplete
+    assert t.unique("absent", .Within { now_ns: 31, max_age_ns: 20 }) is .Incomplete
+    assert t.candidates("work", .Within { now_ns: 31, max_age_ns: 20 }).len() == 1
+    assert t.unique("work", .AnyAge) is .Unique(_)
+    assert t.candidates("work", .Within { now_ns: 19, max_age_ns: 20 }).is_empty()
+    assert t.candidates("work", .Within { now_ns: std.u64.MAX, max_age_ns: 20 }).is_empty()
+    let unstamped = Observation<u64> { peer: peer(7), health: observation(1, 1, 1) }
+    assert select_unique([unstamped.clone()], "work", .Within { now_ns: 20, max_age_ns: 20 }) is .Incomplete
+    assert select_unique([unstamped], "work", .AnyAge) is .Unique(_)
+    let .Some(again) = t.issue(1, second.epoch) else { assert false; return }
+    assert t.apply(again, .Observed(empty), 31) == .Accepted
+    assert t.unique("work", .Within { now_ns: 31, max_age_ns: 20 }) is .Unique(_)
+    assert sub.poll(t) is .Idle
+}
+
+@tag("topology_property")
+test "contradictory equal revision withdraws routes but reordered entries confirm" {
+    let t = topology<u64>(1, 16)?
+    defer Topology.close(move t)
+    t.configure(peer(7))?
+    let .Some(view) = t.at(0) else { assert false; return }
+    let epoch = view.epoch
+    let owner = vasweft_identity.reference.Identity { name: "worker", incarnation: vasweft_identity.reference.Incarnation { high: 1, low: 1 } }
+    let work = vasweft_identity.endpoint.Entry { name: "work", generation: 1 }
+    let other = vasweft_identity.endpoint.Entry { name: "other", generation: 2 }
+    let a = Catalog { owner: owner.clone(), snapshot: vasweft_identity.endpoint.Snapshot { revision: 2, entries: [work.clone(), other.clone()] } }
+    let reordered = Catalog { owner: owner.clone(), snapshot: vasweft_identity.endpoint.Snapshot { revision: 2, entries: [other.clone(), work.clone()] } }
+    let bad = Catalog { owner: owner.clone(), snapshot: vasweft_identity.endpoint.Snapshot { revision: 2, entries: [other] } }
+    let .Some(first) = t.issue(0, epoch) else { assert false; return }
+    assert t.apply(first, .Observed(a.clone()), 10) == .Accepted
+    let (sub, _) = t.subscribe()
+    defer Subscription.close(move sub)
+    let .Some(second) = t.issue(0, epoch) else { assert false; return }
+    assert t.apply(second, .Observed(reordered), 20) == .Accepted
+    assert sub.poll(t) is .Idle
+    let .Some(delayed) = t.issue(0, epoch) else { assert false; return }
+    let .Some(conflict) = t.issue(0, epoch) else { assert false; return }
+    assert t.apply(conflict, .Observed(bad.clone()), 30) == .InvalidCatalog
+    assert t.apply(delayed, .Observed(a.clone()), 40) == .Ignored
+    let .Some(view) = t.at(0) else { assert false; return }
+    assert view.reachability == .InvalidCatalog && view.confirmed_at_ns == .Some(20u64)
+    let .Some(last) = view.catalog else { assert false; return }
+    assert last.snapshot.entries.len() == 2
+    assert t.unique("work", .AnyAge) is .Incomplete
+    let .Events(events) = sub.poll(t) else { assert false; return }
+    assert events.len() == 1 && events[0].kind == .InvalidCatalog
+    let .Some(repeated) = t.issue(0, epoch) else { assert false; return }
+    assert t.apply(repeated, .Observed(bad), 50) == .InvalidCatalog
+    assert sub.poll(t) is .Idle
+    let .Some(recovered) = t.issue(0, epoch) else { assert false; return }
+    assert t.apply(recovered, .Observed(a), 60) == .Accepted
+    assert t.unique("work", .Within { now_ns: 60, max_age_ns: 0 }) is .Unique(_)
+    let .Events(events) = sub.poll(t) else { assert false; return }
+    assert events.len() == 1 && events[0].kind == .NodeObserved
 }

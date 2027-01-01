@@ -65,21 +65,22 @@ pub fn Topology.remove<A: std.Clone + std.Eq + std.Portable + std.Storable>(t: T
     slot.is_some()
 }
 pub fn Topology.snapshot<A: std.Clone + std.Eq + std.Portable + std.Storable>(t: Topology<A>) -> Vec<View<A>> { t.shared.with { mut shared => shared.state.views() } }
-pub fn Topology.candidates<A: std.Clone + std.Eq + std.Portable + std.Storable>(t: Topology<A>, service: str) -> Vec<Route<A>> { candidates(t.snapshot(), service) }
-pub fn Topology.unique<A: std.Clone + std.Eq + std.Portable + std.Storable>(t: Topology<A>, service: str) -> Selection<A> { unique(t.snapshot(), service) }
+pub fn Topology.candidates<A: std.Clone + std.Eq + std.Portable + std.Storable>(t: Topology<A>, service: str, freshness: Freshness) -> Vec<Route<A>> { candidates(t.snapshot(), service, freshness) }
+pub fn Topology.unique<A: std.Clone + std.Eq + std.Portable + std.Storable>(t: Topology<A>, service: str, freshness: Freshness) -> Selection<A> { unique(t.snapshot(), service, freshness) }
 pub fn Topology.at<A: std.Clone + std.Eq + std.Portable + std.Storable>(t: Topology<A>, slot: u64) -> Option<View<A>> { t.shared.with { mut shared => shared.state.at(slot) } }
 pub fn Topology.issue<A: std.Clone + std.Eq + std.Portable + std.Storable>(t: Topology<A>, slot: u64, epoch: u64) -> Option<Attempt<A>> {
     let .Some(probe) = t.shared.with { mut shared => shared.state.issue(slot, epoch) } else { return .None }
     .Some(Attempt<A> { owner: t.id, probe })
 }
-pub fn Topology.apply<A: std.Clone + std.Eq + std.Portable + std.Storable>(t: Topology<A>, attempt: Attempt<A>, health: Health, confirmed_at_ns: u64) {
-    if attempt.owner != t.id { return }
-    let wake = t.shared.with { mut shared =>
-        if std.tasks.scope_cancelled() { return Option<std.sync.Shared<std.sync.WaitFlag>>.None }
-        let events = shared.state.apply(attempt.probe, health, confirmed_at_ns)
-        append(mut shared, events, t.history)
+pub fn Topology.apply<A: std.Clone + std.Eq + std.Portable + std.Storable>(t: Topology<A>, attempt: Attempt<A>, health: Health, confirmed_at_ns: u64) -> ApplyStatus {
+    if attempt.owner != t.id { return .Ignored }
+    let (status, wake) = t.shared.with { mut shared =>
+        if std.tasks.scope_cancelled() { return (ApplyStatus.Ignored, Option<std.sync.Shared<std.sync.WaitFlag>>.None) }
+        let update = shared.state.apply(attempt.probe, health, confirmed_at_ns)
+        (update.status, append(mut shared, update.events, t.history))
     }
     notify(move wake)
+    status
 }
 
 /// Exact observation attempt scoped to its originating topology.

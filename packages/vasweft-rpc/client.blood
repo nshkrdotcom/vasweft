@@ -605,14 +605,32 @@ pub fn invoke_named(peer: Peer, local: vasweft_identity.reference.Identity, serv
     }
 }
 
-/// The catalog is a read-only control operation on the existing multiplexed
-/// session. It neither invokes a handler nor spends an application permit.
-pub fn Session.catalog(s: Session, until: vasweft_service.Deadline) -> std.Result<vasweft_identity.endpoint.Snapshot, vasweft_service.Rejection> {
-    let op = Operation { name: "catalog", target: s.remote.name.clone(), incarnation: s.remote.incarnation, generation: 0, kind: .Catalog, payload: std.bytes.Bytes.new() }
-    let response = read_control(s, move op, until)?
-    if response.generation != 0 { return .Err(.Unavailable) }
+/// Shared read-only catalog request and payload validation for direct and
+/// multiplexed clients. The claimed owner is supplied by the handshake.
+priv fn catalog_op(owner: vasweft_identity.reference.Identity) -> Operation {
+    Operation { name: "catalog", target: owner.name.clone(), incarnation: owner.incarnation, generation: 0, kind: .Catalog, payload: std.bytes.Bytes.new() }
+}
+priv fn catalog_reply(response: vasweft_rpc.message.Response) -> std.Result<vasweft_identity.endpoint.Snapshot, vasweft_service.Rejection> {
+    if response.generation != 0 { return .Err(.InvalidReply) }
     let decoded: Option<vasweft_identity.endpoint.Snapshot> = try vasweft_rpc.message.decode_catalog(response.payload.view_of())
-    if decoded is .Some(snapshot) { .Ok(snapshot) } else { .Err(.Unavailable) }
+    if decoded is .Some(snapshot) { .Ok(snapshot) } else { .Err(.InvalidReply) }
+}
+/// Consume a handshaken connection for one read-only observation. No pump or
+/// ticket queues; share the caller's original deadline and close on all exits.
+pub fn Connection.catalog(move c: Connection, until: vasweft_service.Deadline) -> std.Result<(vasweft_identity.reference.Identity, vasweft_identity.endpoint.Snapshot), vasweft_service.Rejection> needs { std.sys.Net, std.tasks.Tasks } {
+    let Connection { fd, remote, capacity: _, health } = move c
+    defer std.sys.Net.close_quiet(move fd)
+    if !until.valid() { return .Err(.Invalid) }
+    let reply = match exchange(fd, 1, catalog_op(remote), health, until) {
+        .Ok(response) => response,
+        .Err(cause) => { return .Err(exchange_refusal(cause)) }
+    }
+    let response = control_status(move reply)?
+    .Ok((remote, catalog_reply(response)?))
+}
+/// The catalog on an existing multiplexed session uses the same decoder.
+pub fn Session.catalog(s: Session, until: vasweft_service.Deadline) -> std.Result<vasweft_identity.endpoint.Snapshot, vasweft_service.Rejection> {
+    catalog_reply(read_control(s, catalog_op(s.remote), until)?)
 }
 
 /// Never silently rediscover or redirect an exact reference. A different
@@ -635,12 +653,12 @@ pub fn Session.watch(s: Session, since_revision: u64, wait_ms: u32, until: vaswe
     if until.remaining_ms(std.perf.now_ns()) <= wait_ms.to_i64() { return .Err(.Deadline) }
     let op = Operation { name: "catalog", target: s.remote.name.clone(), incarnation: s.remote.incarnation, generation: 0, kind: .Watch { since_revision, wait_ms }, payload: std.bytes.Bytes.new() }
     let response = read_control(s, move op, until)?
-    if response.generation != 0 { return .Err(.Unavailable) }
+    if response.generation != 0 { return .Err(.InvalidReply) }
     let snapshot: Option<vasweft_identity.endpoint.Snapshot> = try vasweft_rpc.message.decode_catalog(response.payload.view_of())
     if snapshot is .Some(catalog) {
-        if catalog.revision <= since_revision { return .Err(.Unavailable) }
+        if catalog.revision <= since_revision { return .Err(.InvalidReply) }
         return .Ok(.Changed(catalog))
     }
     let unchanged: Option<u64> = try vasweft_rpc.message.decode_unchanged(response.payload.view_of())
-    if unchanged == .Some(since_revision) { .Ok(.Unchanged(since_revision)) } else { .Err(.Unavailable) }
+    if unchanged == .Some(since_revision) { .Ok(.Unchanged(since_revision)) } else { .Err(.InvalidReply) }
 }

@@ -6,9 +6,9 @@ pub const MAX_PEERS: u64 = 16
 @derive(Copy, std.Eq)
 pub enum Error { Configuration, Full, Exhausted }
 @derive(Copy, std.Eq)
-pub enum Reachability { Pending, Reachable, Unreachable, WrongIdentity, NoCatalog }
+pub enum Reachability { Pending, Reachable, Unreachable, WrongIdentity, NoCatalog, InvalidCatalog }
 @derive(Copy, std.Eq)
-pub enum EventKind { PeerAdded, PeerRemoved, PeerRetargeted, NodeObserved, NodeUnreachable, WrongIdentity, NoCatalog, IncarnationChanged, EndpointRegistered, EndpointRetired, EndpointInvalidated }
+pub enum EventKind { PeerAdded, PeerRemoved, PeerRetargeted, NodeObserved, NodeUnreachable, WrongIdentity, NoCatalog, InvalidCatalog, IncarnationChanged, EndpointRegistered, EndpointRetired, EndpointInvalidated }
 /// An invalidated reference means that the observer selected a different
 /// incarnation, not that it proved the old process dead.
 pub struct Event {
@@ -124,21 +124,34 @@ priv fn catalog_events(old: Option<Catalog>, fresh: Catalog, mut events: Vec<Eve
         for entry in fresh.snapshot.entries { events.push(Event { kind: .EndpointRegistered, peer: name.clone(), endpoint: .Some(endpoint(fresh, entry)) }) }
     }
 }
-/// Only accepted observations alter state. Revisions are comparable solely
+/// Compare entry sets, not registry enumeration order. Neither lower
+/// revisions nor contradictory equal revisions can confirm an old catalog.
+priv fn consistent(previous: Catalog, fresh: Catalog) -> bool {
+    if !same_incarnation(previous, fresh) { return true }
+    if fresh.snapshot.revision < previous.snapshot.revision { return false }
+    if fresh.snapshot.revision > previous.snapshot.revision { return true }
+    if fresh.snapshot.entries.len() != previous.snapshot.entries.len() { return false }
+    for entry in previous.snapshot.entries { if !contains(fresh, entry) { return false } }
+    for entry in fresh.snapshot.entries { if !contains(previous, entry) { return false } }
+    true
+}
+@derive(Copy, std.Eq)
+pub enum ApplyStatus { Accepted, Ignored, InvalidCatalog }
+pub struct Update { pub status: ApplyStatus, pub events: Vec<Event> }
+/// Ignored attempts do not alter state. Contradictions withdraw availability
+/// without replacing or confirming the last-known catalog. Revisions compare solely
 /// within one incarnation. An unreachable peer retains its last-known catalog
 /// for diagnostics and diffing, but never contributes available routes.
-pub fn State.apply<A: std.Clone + std.Eq + std.Portable + std.Storable>(mut s: State<A>, probe: Probe<A>, health: Health, confirmed_at_ns: u64) -> Vec<Event> {
+pub fn State.apply<A: std.Clone + std.Eq + std.Portable + std.Storable>(mut s: State<A>, probe: Probe<A>, health: Health, confirmed_at_ns: u64) -> Update {
     let events = Vec.new<Event>()
-    let .Some(view) = s.at(probe.slot) else { return events }
-    if view.epoch != probe.epoch || probe.sequence <= view.applied || probe.sequence > view.issued || view.peer.name != probe.peer.name { return events }
+    let .Some(view) = s.at(probe.slot) else { return Update { status: .Ignored, events } }
+    if view.epoch != probe.epoch || probe.sequence <= view.applied || probe.sequence > view.issued || view.peer.name != probe.peer.name { return Update { status: .Ignored, events } }
     view.applied = probe.sequence
     let next: Reachability = match health {
         .Observed(fresh) => {
-            if fresh.owner.name != view.peer.name { .WrongIdentity } else {
-                if view.catalog is .Some(previous) && same_incarnation(previous, fresh) && fresh.snapshot.revision < previous.snapshot.revision {
-                    s.slots[probe.slot] = .Some(view)
-                    return events
-                }
+            if fresh.owner.name != view.peer.name { .WrongIdentity }
+            else if view.catalog is .Some(previous) && !consistent(previous, fresh) { .InvalidCatalog }
+            else {
                 view.confirmed_at_ns = .Some(confirmed_at_ns)
                 if view.reachability != .Reachable { events.push(Event { kind: .NodeObserved, peer: view.peer.name.clone(), current: .Some(fresh.owner.incarnation) }) }
                 if view.catalog is .Some(previous) && same_incarnation(previous, fresh) && fresh.snapshot.revision == previous.snapshot.revision {
@@ -152,15 +165,16 @@ pub fn State.apply<A: std.Clone + std.Eq + std.Portable + std.Storable>(mut s: S
         },
         .Unreachable => .Unreachable,
         .WrongIdentity => .WrongIdentity,
-        .NoCatalog => .NoCatalog
+        .NoCatalog => .NoCatalog,
+        .InvalidCatalog => .InvalidCatalog
     }
     if view.reachability != next && next != .Reachable {
-        let kind: EventKind = match next { .WrongIdentity => EventKind.WrongIdentity, .NoCatalog => .NoCatalog, _ => .NodeUnreachable }
+        let kind: EventKind = match next { .WrongIdentity => EventKind.WrongIdentity, .NoCatalog => .NoCatalog, .InvalidCatalog => .InvalidCatalog, _ => .NodeUnreachable }
         events.push(Event { kind, peer: view.peer.name.clone() })
     }
     view.reachability = next
     s.slots[probe.slot] = .Some(view)
-    events
+    Update { status: if next == .InvalidCatalog { ApplyStatus.InvalidCatalog } else { ApplyStatus.Accepted }, events }
 }
 
 /// Reuse the common route/selection contract. No automatic redirect
@@ -172,11 +186,12 @@ pub fn observations<A: std.Clone + std.Eq + std.Portable + std.Storable>(views: 
             .Reachable => { if view.catalog is .Some(c) { .Observed(c.clone()) } else { .NoCatalog } },
             .WrongIdentity => .WrongIdentity,
             .NoCatalog => .NoCatalog,
+            .InvalidCatalog => .InvalidCatalog,
             _ => .Unreachable
         }
-        out.push(Observation<A> { peer: view.peer.clone(), health })
+        out.push(Observation<A> { peer: view.peer.clone(), health, confirmed_at_ns: view.confirmed_at_ns })
     }
     out
 }
-pub fn candidates<A: std.Clone + std.Eq + std.Portable + std.Storable>(views: Vec<View<A>>, service: str) -> Vec<Route<A>> { routes(observations(views), service) }
-pub fn unique<A: std.Clone + std.Eq + std.Portable + std.Storable>(views: Vec<View<A>>, service: str) -> Selection<A> { select_unique(observations(views), service) }
+pub fn candidates<A: std.Clone + std.Eq + std.Portable + std.Storable>(views: Vec<View<A>>, service: str, freshness: Freshness) -> Vec<Route<A>> { routes(observations(views), service, freshness) }
+pub fn unique<A: std.Clone + std.Eq + std.Portable + std.Storable>(views: Vec<View<A>>, service: str, freshness: Freshness) -> Selection<A> { select_unique(observations(views), service, freshness) }

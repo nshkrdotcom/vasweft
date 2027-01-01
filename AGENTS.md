@@ -17,7 +17,14 @@ standard source and dependency implementations before writing abstractions.
 - `vasweft_topology` is optional observation, not authority; generic locators,
   owner-fenced attempts, journal and scoped drivers have no Net/Random/RPC
   dependency. `vasweft_topology_rpc` selects native TCP observation and
-  retry policy. Native RPC must not import topology. Shunt is optional
+  retry policy. Native RPC must not import topology. Require explicit observation freshness policy
+  at route selection; caller-selected monotonic sample, no implicit clock in
+  topology and no age-generated lifecycle events. Equal-revision entry sets
+  must agree regardless of enumeration order; newly observed contradictions
+  or regressions withdraw routes without confirming the last good snapshot.
+  Ignored stale attempts never withdraw current routes. One-shot catalog uses
+  the owned sequential exchange, and directory refresh and selected invocation
+  share the original deadline. Shunt is optional
   Erlang interoperability. Keep the native and Shunt projections independent in
   lifetime; do not embed either in worker logic.
 - `vendor/pulse` is the audited optional upstream snapshot. Preserve provenance

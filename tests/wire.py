@@ -1743,6 +1743,102 @@ class RuntimeEnvelope(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, err)
                 self.assertEqual(out, b"unknown \nunknown \n" if partial else b"ok one\nunknown \n")
 
+    def test_reconnected_contradictory_catalog_withdraws_route(self):
+        # A catalog from the same incarnation at the same revision cannot
+        # contradict its previously confirmed entry set. The exact same
+        # bytes in a different enumeration order are fine. All three
+        # connections below come from a real continuous observer.
+        listener = self.oracle_listener()
+        addr = f"127.0.0.1:{listener.getsockname()[1]}"
+        proc = subprocess.Popen([str(BIN / "cluster-example"), "host-services", "router",
+                                 "127.0.0.1:0", "route", "oracle-node", addr],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(stop, proc)
+        import select
+        original = b"VW\x02\x08" + u64(2) + u16(2) + u16(4) + b"echo" + u64(1) + u16(5) + b"other" + u64(2)
+        contradictory = b"VW\x02\x08" + u64(2) + u16(1) + u16(5) + b"other" + u64(2)
+        reordered = b"VW\x02\x08" + u64(2) + u16(2) + u16(5) + b"other" + u64(2) + u16(4) + b"echo" + u64(1)
+        with self.oracle_session(listener) as first:
+            req = recv_frame(first, 4)
+            self.assertEqual(req[:4], b"VW\x02\x07")
+            self.oracle_reply(first, req, payload=original)
+            watch = recv_frame(first, 4)
+            self.assertEqual(watch[:4], b"VW\x02\x09")
+            self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
+            port = int(proc.stdout.readline().split(b":", 1)[1])
+            self.oracle_reply(first, watch, status=4)
+            assert_socket_closed(self, first)
+        with self.oracle_session(listener) as bad:
+            req = recv_frame(bad, 4)
+            self.assertEqual(req[:4], b"VW\x02\x07")
+            self.oracle_reply(bad, req, payload=contradictory)
+            # A contradicted observation must retire the observing stream,
+            # not publish reachability and start a watch on the new contents.
+            assert_socket_closed(self, bad)
+        # Hold the next reconnect before its catalog response. This gates the
+        # unavailable interval; no racing sleep or assumed retry duration.
+        with self.oracle_session(listener) as repaired, connect(port) as caller:
+            req = recv_frame(repaired, 4)
+            self.assertEqual(req[:4], b"VW\x02\x07")
+            inc = self.runtime_hello(caller, b"router")
+            gen = self.runtime_resolve(caller, inc, 1, b"route")
+            caller.sendall(self.runtime_request(inc, 4, 2, b"route", gen, b"echo no", budget=1000))
+            response = recv_frame(caller, 4)
+            self.assertEqual(response, b"VW\x02\x05" + u64(2) + b"\x01" + u64(gen) + b"forward echo route unavailable")
+            self.assertFalse(select.select([listener], [], [], 0)[0], "unavailable route dialed")
+            self.oracle_reply(repaired, req, payload=reordered)
+            watch = recv_frame(repaired, 4)
+            self.assertEqual(watch[:4], b"VW\x02\x09")
+            caller.sendall(self.runtime_request(inc, 4, 3, b"route", gen, b"echo recovered", budget=2000))
+            with self.oracle_session(listener) as call:
+                request = recv_frame(call, 4)
+                self.assertEqual(request[:4], b"VW\x02\x04")
+                self.assertEqual(request[12:36], bytes(range(16)) + u64(1))
+                self.assertTrue(request.endswith(b"echo" + b"recovered"))
+                self.oracle_reply(call, request, generation=1, payload=b"recovered")
+                assert_socket_closed(self, call)
+            self.assertEqual(recv_frame(caller, 4), b"VW\x02\x05" + u64(3) + b"\x00" + u64(gen) + b"recovered")
+
+    def test_one_shot_discovery_is_fenced_and_spends_route_deadline(self):
+        import select
+        catalog = b"VW\x02\x08" + u64(1) + u16(1) + u16(4) + b"echo" + u64(1)
+        for corrupt in (True, False):
+            with self.subTest(corrupt=corrupt):
+                listener = self.oracle_listener()
+                proc = subprocess.Popen([str(BIN / "cluster-example"), "route", "caller", "echo", "payload",
+                                         "oracle-node", f"127.0.0.1:{listener.getsockname()[1]}"],
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                self.addCleanup(stop, proc)
+                with self.oracle_session(listener) as discovery:
+                    req = recv_frame(discovery, 4)
+                    self.assertEqual(req[:12], b"VW\x02\x07" + u64(1))
+                    self.assertLessEqual(int.from_bytes(req[36:44], "big"), 3000)
+                    # This delay consumes the existing discovery cap and the
+                    # overall route budget; it must not grant fresh call time.
+                    if not corrupt:
+                        time.sleep(0.45)
+                    self.oracle_reply(discovery, req, payload=catalog + (b"\x00" if corrupt else b""))
+                    assert_socket_closed(self, discovery)
+                if corrupt:
+                    out, err = proc.communicate(timeout=3)
+                    self.assertEqual(proc.returncode, 0, err)
+                    self.assertEqual(out, b"incomplete\n")
+                    self.assertFalse(select.select([listener], [], [], 0)[0], "invalid catalog caused invocation")
+                else:
+                    with self.oracle_session(listener) as invocation:
+                        req = recv_frame(invocation, 4)
+                        self.assertEqual(req[:12], b"VW\x02\x04" + u64(1))
+                        self.assertEqual(req[12:36], bytes(range(16)) + u64(1))
+                        remaining = int.from_bytes(req[36:44], "big")
+                        self.assertGreater(remaining, 0)
+                        print(f"discovery route budget remaining: {remaining} ms (initial 5000 ms)", flush=True)
+                        self.assertLessEqual(remaining, 4550)
+                        self.oracle_reply(invocation, req, generation=1, payload=b"payload")
+                        assert_socket_closed(self, invocation)
+                    out, err = proc.communicate(timeout=3)
+                    self.assertEqual(proc.returncode, 0, err)
+                    self.assertEqual(out, b"ok payload\n")
+
     def test_observer_backoff_requires_watch_progress(self):
         listener = self.oracle_listener()
         proc = subprocess.Popen([str(BIN / "cluster-example"), "watch", "caller", "oracle-node",

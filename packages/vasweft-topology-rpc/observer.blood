@@ -20,8 +20,7 @@ priv fn valid(l: ObserveLimits) -> bool {
 priv fn report(t: vasweft_topology.Topology<std.sys.SocketAddr>, slot: u64, epoch: u64, health: vasweft_topology.Health) -> bool {
     if std.tasks.scope_cancelled() { return false }
     let .Some(probe) = t.issue(slot, epoch) else { return false }
-    t.apply(probe, health, std.perf.now_ns())
-    true
+    t.apply(probe, health, std.perf.now_ns()) == .Accepted
 }
 /// A successful connection retains its own watch revision. Reconnection must
 /// obtain a full catalog before comparing revisions; a reboot may reset them.
@@ -45,12 +44,12 @@ priv fn watch_session(t: vasweft_topology.Topology<std.sys.SocketAddr>, slot: u6
             .Err(cause) => {
                 // A successful handshake and catalog alone are not healthy
                 // progress. Repeated Busy/drop must retain growing backoff.
-                t.apply(probe, catalog_failure(cause), std.perf.now_ns())
+                let _ = t.apply(probe, catalog_failure(cause), std.perf.now_ns())
                 return healthy
             }
         }
         // Equal revision confirms the same catalog without a journal event.
-        t.apply(probe, .Observed(vasweft_topology.Catalog { owner: owner.clone(), snapshot: confirmed.clone() }), std.perf.now_ns())
+        if t.apply(probe, .Observed(vasweft_topology.Catalog { owner: owner.clone(), snapshot: confirmed.clone() }), std.perf.now_ns()) != .Accepted { return false }
         if std.perf.now_ns() - started >= limits.stable_ms * 1000000 { healthy = true }
     }
     healthy
