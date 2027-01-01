@@ -1140,6 +1140,28 @@ class NativePeer(unittest.TestCase):
         self.assertIn(b"pong: vasweft-native", client.stdout)
         self.assertEqual(listener.wait(timeout=5), 0)
 
+    def test_native_ephemeral_listener_reports_bound_port(self):
+        proc = subprocess.Popen([str(BIN / "peer"), "listen", "0"],
+                                env=self.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(stop, proc)
+        import select
+        self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
+        line = proc.stdout.readline().strip()
+        self.assertTrue(line.startswith(b"ready on loopback:"), line)
+        port = int(line.split(b":")[1])
+        self.assertTrue(0 < port <= 65535)
+        with connect(port) as sock:
+            sock.sendall(frame(b"\x01ephemeral", 4))
+            self.assertEqual(recv_frame(sock, 4), b"\x02ephemeral")
+            assert_socket_closed(self, sock)
+        self.assertEqual(proc.wait(timeout=3), 0)
+
+    def test_native_client_zero_port_rejected(self):
+        proc = subprocess.run([str(BIN / "peer"), "ping", "0"],
+                              env=self.env(), capture_output=True, timeout=3)
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertEqual(proc.stdout, b"")
+
     def test_native_batch_blood_to_blood(self):
         listener, port = self.listener(count=32)
         client = subprocess.run([str(BIN / "peer"), "ping", str(port), "vasweft-native"],

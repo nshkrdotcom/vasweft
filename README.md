@@ -86,7 +86,10 @@ The build script runs `blood check`, `blood test`, `blood lint`, and builds `bui
 `build/native-fixture`. The Blood fixture has no dependency on Vasweft or Shunt:
 it sends literal native-wire transcripts and verifies every received byte,
 including a maximum-length payload. It drives the real peer in both directions
-and tests malformed headers, same-length incorrect replies, and partial EOF.
+and tests 32-exchange batches, representative no-pipelining boundaries, total
+deadlines across completed exchanges, malformed headers, same-length incorrect
+replies, and partial EOF. Both fixture directions use OS-assigned listener
+ports to avoid a reserve-and-release race.
 Its Python launcher only supervises child processes and checks exit status and
 output. The separate wire suite uses independent Python sockets and hashlib;
 neither fixture is a substitute for the live OTP test. `tests/live.py` returns 77 if OTP or Elixir is missing.
@@ -219,7 +222,10 @@ the watcher, without waiting for the total deadline.
 ./build/peer ping 9901 "hello Vasweft"
 ```
 
-Expected: `pong: hello Vasweft`. This path contains no Erlang wire semantics.
+Expected: `pong: hello Vasweft`. To let the OS choose a free loopback port,
+run `./build/peer listen 0` and use the actual port printed by the readiness
+line (`ready on loopback:PORT`). `peer ping` still requires a nonzero port.
+This path contains no Erlang wire semantics.
 The native protocol is intentionally trivial: 4-byte BE length, one-byte
 opcode (`1` request, `2` reply), then uninterpreted bytes. Both roles default
 to one exchange on one connection. Set `VASWEFT_PEER_COUNT=2..32` on both

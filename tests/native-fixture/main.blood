@@ -28,11 +28,22 @@ priv fn expect_closed(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoErr
     if std.tasks.scope_cancelled() || n != 0 { fail .UnexpectedBytes }
 }
 
-priv fn drive_listener(fd: std.os.Fd, scenario: str) needs { std.sys.Net } fails { std.sys.IoError, FixtureError } {
+priv fn drive_listener(fd: std.os.Fd, scenario: str) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, FixtureError, std.tasks.Cancelled } {
     if scenario == "batch" {
         std.sys.Net.send(fd, [0u8, 0])?
         std.sys.Net.send(fd, [0u8, 3, 1, 0, 255, 0, 0, 0, 1, 1, 0, 0, 0, 5, 1, 108, 97, 115, 116])?
         expect_bytes(fd, [0u8, 0, 0, 3, 2, 0, 255, 0, 0, 0, 1, 2, 0, 0, 0, 5, 2, 108, 97, 115, 116])?
+    } else if scenario == "batch32" {
+        // Distinct payloads, coalesced in a single write, independently check
+        // ordering and the exact 32-exchange termination boundary.
+        let requests = std.bytes.Bytes.new()
+        let replies = std.bytes.Bytes.new()
+        for i in 0..32 {
+            requests.push_bytes([0u8, 0, 0, 3, 1, i.to_u8(), 255 - i.to_u8()])
+            replies.push_bytes([0u8, 0, 0, 3, 2, i.to_u8(), 255 - i.to_u8()])
+        }
+        std.sys.Net.send(fd, requests.view_of())?
+        expect_bytes(fd, replies.view_of())?
     } else if scenario == "maximum" {
         // 0x00100000 payload bytes, including the opcode. Independently
         // construct the body and compare all echoed bytes, not only length.
@@ -45,10 +56,14 @@ priv fn drive_listener(fd: std.os.Fd, scenario: str) needs { std.sys.Net } fails
         reply.push_bytes(wire.view_of()[5..wire.len()])
         expect_bytes(fd, reply.view_of())?
     } else {
+        // A complete exchange near the middle of the subject's 3s budget
+        // must not grant another 3s. Then leave the next body incomplete.
+        if scenario == "deadline" { std.tasks.sleep(std.time.millis(1800))? }
         std.sys.Net.send(fd, [0u8, 0, 0, 3, 1, 111, 107])?
         expect_bytes(fd, [0u8, 0, 0, 3, 2, 111, 107])?
         match scenario {
             "empty" => std.sys.Net.send(fd, [0u8, 0, 0, 0, 0, 0, 0, 1, 1])?,
+            "deadline" => std.sys.Net.send(fd, [0u8, 0, 0, 3, 1])?,
             "oversize" => std.sys.Net.send(fd, [0u8, 16, 0, 1])?,
             "opcode" => std.sys.Net.send(fd, [0u8, 0, 0, 1, 2, 0, 0, 0, 1, 1])?,
             "eof-header" => {
@@ -74,8 +89,23 @@ priv fn send_reply(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError 
     std.sys.Net.send(fd, [110u8, 97, 116, 105, 118, 101])?
 }
 
-priv fn drive_client(fd: std.os.Fd, scenario: str) needs { std.sys.Net } fails { std.sys.IoError, FixtureError } {
+priv fn drive_client(fd: std.os.Fd, scenario: str) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, FixtureError, std.tasks.Cancelled } {
+    if scenario == "batch32" {
+        for i in 0..32 {
+            expect_request(fd)?
+            // Withhold the reply at representative boundaries. A pipelined
+            // next request is a protocol violation, not a valid transcript.
+            if i == 0 || i == 15 || i == 31 {
+                std.tasks.sleep(std.time.millis(100))?
+                if std.sys.Net.readable(fd)? != 0 { fail .UnexpectedBytes }
+            }
+            send_reply(fd)?
+        }
+        expect_closed(fd)?
+        return
+    }
     expect_request(fd)?
+    if scenario == "deadline" { std.tasks.sleep(std.time.millis(1800))? }
     send_reply(fd)?
     expect_request(fd)?
     match scenario {
@@ -84,7 +114,15 @@ priv fn drive_client(fd: std.os.Fd, scenario: str) needs { std.sys.Net } fails {
             expect_request(fd)?
             send_reply(fd)?
         },
+        "deadline" => std.sys.Net.send(fd, [0u8, 0, 0, 7, 2])?,
         "length" => std.sys.Net.send(fd, [0u8, 0, 0, 8])?,
+        "short-length" => std.sys.Net.send(fd, [0u8, 0, 0, 6])?,
+        "empty-length" => std.sys.Net.send(fd, [0u8, 0, 0, 0])?,
+        "oversize-length" => std.sys.Net.send(fd, [0u8, 16, 0, 1])?,
+        "eof-header" => {
+            std.sys.Net.send(fd, [0u8, 0])?
+            std.sys.Net.shutdown_write(fd)?
+        },
         "payload" => std.sys.Net.send(fd, [0u8, 0, 0, 7, 2, 110, 97, 116, 105, 118, 102])?,
         "opcode" => std.sys.Net.send(fd, [0u8, 0, 0, 7, 1, 110, 97, 116, 105, 118, 101])?,
         "eof-body" => {
@@ -96,7 +134,7 @@ priv fn drive_client(fd: std.os.Fd, scenario: str) needs { std.sys.Net } fails {
     expect_closed(fd)?
 }
 
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, FixtureError, std.tasks.Timeout } {
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, FixtureError, std.tasks.Timeout, std.tasks.Cancelled } {
     let args = std.os.args()
     if args.len() != 3 { return 2 }
     let mode = args[0]
@@ -106,8 +144,9 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Env, std.sys.Stdio } fails { st
     if mode == "dial" {
         if port == 0 { return 2 }
     } else if mode != "listen" { return 2 }
-    // Fixture deadline is shorter than the subject's 15s budget, so a peer
-    // that waits for an impossible body until its own deadline cannot pass.
+    // For malformed lengths the subject has 15s, for deadline cases 3s.
+    // This 4s bound rejects waiting for invalid bodies and resetting the
+    // subject deadline after the deliberately delayed first exchange.
     provide { std.tasks.PoolTasks } {
         with_timeout(std.time.millis(4000)) {
             if mode == "dial" {
