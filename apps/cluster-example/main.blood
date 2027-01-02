@@ -61,11 +61,26 @@ priv fn host(name: str, address: Ingress, move peers: Vec<vasweft_topology.Peer<
     defer vasweft_topology.Topology.close(move topology)
     for peer in peers { topology.configure(peer)? }
     let has_peers = isolated || !peers.is_empty()
+    let has_feed = false
+    for service in services { if service == "feed-offer" { has_feed = true } }
+    // The owner keeps the channel until the server scope joins and all
+    // registrations are retired. Each admitted operation retains only its end.
+    let feed: Option<std.sync.Channel<std.bytes.Bytes>> = if has_feed { .Some(std.sync.Channel.new<std.bytes.Bytes>(16)) } else { .None }
+    defer { if (move feed) is .Some(channel) { std.sync.Channel.release(move channel) } }
     let leases = Vec.new<vasweft_service.EndpointLease<cluster_example.services.Binding>>()
     defer std.Vec.drain_with(move leases, |move lease| { let _ = vasweft_service.EndpointLease.retire(move lease) })
+    if feed is .Some(channel) {
+        let offer = cluster_example.services.offer_binding(channel.sink())
+        defer vasweft_service.Binding.release(move offer)
+        let next = channel.with_receiver { receiver => cluster_example.services.next_binding(receiver.share()) }
+        defer vasweft_service.Binding.release(move next)
+        leases.push(n.register("feed-offer", offer, .Bounded(4))?)
+        leases.push(n.register("feed-next", next, .Bounded(4))?)
+    }
     let has_ledger = false
     for service in services {
         if service == "ledger" { has_ledger = true; continue }
+        if service == "feed-offer" || service == "feed-next" { continue }
         let binding = if isolated && service == "analyze" { cluster_example.services.isolated_binding() } else { cluster_example.services.direct_binding() }
         defer vasweft_service.Binding.release(move binding)
         let admission = if service == "limited-wait" { vasweft_service.Admission.Bounded(1) } else { vasweft_service.Admission.Global }

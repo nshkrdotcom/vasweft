@@ -339,3 +339,30 @@ test "owner reaps a failed analyzer process and replaces it without restarting s
         assert gone.is_none()
     }
 }
+
+@tag("cluster_socket")
+@timeout(ms: 45000)
+test "selected feed bounds queued values and joins the owner" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        let host = std.sys.spawn_io(node_command(["host-drain", "feed", "127.0.0.1:0", "feed-offer,feed-next", "100"]), std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move host)
+        let output = std.bytes.Bytes.new()
+        let port = ready(mut host, "ready:", mut output)?
+        let address = "127.0.0.1:$port"
+        // Four at a time, with each group completed before the next. Each
+        // endpoint has an independent four-call admission bound.
+        for _batch in 0..4 {
+            assert node_result(["call", "producer", "feed", address.clone(), "feed-offer", "event", "feed-offer", "event", "feed-offer", "event", "feed-offer", "event"])? == "ok queued\nok queued\nok queued\nok queued\n"
+        }
+        assert node_result(["call", "producer", "feed", address.clone(), "feed-offer", "overflow"])? == "application-error feed full\n"
+        for _batch in 0..4 {
+            assert node_result(["call", "consumer", "feed", address.clone(), "feed-next", "", "feed-next", "", "feed-next", "", "feed-next", ""])? == "ok event\nok event\nok event\nok event\n"
+        }
+        assert node_result(["call", "consumer", "feed", address.clone(), "feed-next", ""])? == "application-error feed empty\n"
+        // Owner teardown also releases backlog that was not consumed.
+        assert node_result(["call", "producer", "feed", address, "feed-offer", "remaining"])? == "ok queued\n"
+        host.write_all(std.bytes.of_str("quiesce\nstop\n").view_of())?
+        host.close_stdin()
+        assert finish(mut host, mut output, 0, 8000000000, "feed owner")? == "quiescing\ndrained\nstopped\n"
+    }
+}

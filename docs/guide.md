@@ -376,6 +376,29 @@ native Windows retains TCP because that layer does not support Unix sockets.
 This is local filesystem-mediated access, not TLS, remote caller authentication,
 or an authenticated logical identity. No generic transport interface was added.
 
+For independently paced transient events, explicitly select both feed endpoints
+on one host (ordinary TCP on both platforms):
+
+```sh
+./build/cluster-example host-services feed 127.0.0.1:19006 feed-offer,feed-next
+# In separate client shells; the pull can precede the offer.
+./build/native-call call consumer feed 127.0.0.1:19006 feed-next ''
+./build/native-call call producer feed 127.0.0.1:19006 feed-offer event
+```
+
+The application owns one Blood bounded `Channel<Bytes>` only when selected.
+Producer and consumer bindings retain independent `Sink` and `Receiver` handles;
+each endpoint admits at most four concurrent calls. Offers accept 1–4096 opaque
+bytes, return `queued` only on enqueue, and refuse a full 16-item backlog with
+`feed full`. An empty-payload pull removes one item or waits up to one second
+within its original call deadline (`feed empty` on an ordinary empty timeout).
+Use separate producer and consumer sessions, and pace offers from confirmed
+outcomes. Competing consumers take items, not broadcast copies. A successful
+enqueue is not confirmation of processing; loss of an enqueue/dequeue reply
+is uncertain and must not be replayed automatically. Owner shutdown releases
+unconsumed items; there is no durability, acknowledgement/redelivery protocol,
+or delivery promise. Existing unary RPC suffices; no wire streaming layer.
+
 The topology application enables the catalog service; `watch` and `discover`
 select `vasweft_topology_rpc` to observe configured TCP peers.
 The same generic observation state, journal, selection and driver are usable

@@ -1,7 +1,7 @@
 namespace cluster_example.discovery
 
 pub fn known_service(name: str) -> bool {
-    name == "echo" || name == "analyze" || name == "ledger" || name == "wait" || name == "relay" || name == "job" || name == "route" || name == "limited-wait"
+    name == "echo" || name == "analyze" || name == "ledger" || name == "wait" || name == "relay" || name == "job" || name == "route" || name == "limited-wait" || name == "feed-offer" || name == "feed-next"
 }
 pub fn service_list(text: str) -> Option<Vec<str>> {
     let names = std.text.split(text, ",")
@@ -11,6 +11,7 @@ pub fn service_list(text: str) -> Option<Vec<str>> {
         if !known_service(name) || seen.contains_str(name) { return .None }
         seen.insert_str_view(name, true)
     }
+    if seen.contains_str("feed-offer") != seen.contains_str("feed-next") { return .None }
     .Some(names)
 }
 pub fn peers(args: Vec<str>, first: u64) -> Option<Vec<vasweft_topology.Peer<std.sys.SocketAddr>>> {

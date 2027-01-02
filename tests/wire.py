@@ -1354,6 +1354,50 @@ class RuntimeEnvelope(unittest.TestCase):
         self.assertTrue(ready.startswith(b"ready:"), ready)
         return proc, int(ready.split(b":", 1)[1])
 
+    def test_bounded_live_feed_with_separate_producer_and_consumer(self):
+        import select
+        _, port = self.runtime_host("cluster-example", "host-services", "feed", "127.0.0.1:0",
+                                    "feed-offer,feed-next")
+        with socket.create_connection(("127.0.0.1", port), timeout=4) as producer, \
+             socket.create_connection(("127.0.0.1", port), timeout=4) as consumer:
+            owner = self.runtime_hello(producer, b"feed")
+            self.assertEqual(self.runtime_hello(consumer, b"feed"), owner)
+            offer = self.runtime_resolve(producer, owner, 1, b"feed-offer")
+            pull = self.runtime_resolve(consumer, owner, 1, b"feed-next")
+
+            def send(sock, ident, name, generation, data):
+                sock.sendall(self.runtime_request(owner, 4, ident, name, generation, data))
+
+            def expect(sock, ident, status, generation, data):
+                self.assertEqual(recv_frame(sock, 4), b"VW\x02\x05" + u64(ident) + bytes([status]) +
+                                 u64(generation) + data)
+
+            # Consumer pulls before data exists. An independent producer
+            # supplies it without opening another connection or polling.
+            send(consumer, 2, b"feed-next", pull, b"")
+            self.assertFalse(select.select([consumer], [], [], 0.1)[0])
+            send(producer, 2, b"feed-offer", offer, b"\x00\xff\x01")
+            expect(producer, 2, 0, offer, b"queued")
+            expect(consumer, 2, 0, pull, b"\x00\xff\x01")
+            # Producer can run ahead, but only by the selected channel capacity.
+            for i in range(16):
+                send(producer, i + 3, b"feed-offer", offer, bytes([i]) * 4096)
+                expect(producer, i + 3, 0, offer, b"queued")
+            send(producer, 19, b"feed-offer", offer, b"overflow")
+            expect(producer, 19, 1, offer, b"feed full")
+            for i in range(16):
+                send(consumer, i + 3, b"feed-next", pull, b"")
+                expect(consumer, i + 3, 0, pull, bytes([i]) * 4096)
+            send(consumer, 19, b"feed-next", pull, b"")
+            expect(consumer, 19, 1, pull, b"feed empty")
+            send(producer, 20, b"feed-offer", offer, b"x" * 4097)
+            expect(producer, 20, 1, offer, b"invalid feed value")
+            # The same sessions continue after full and empty observations.
+            send(producer, 21, b"feed-offer", offer, b"again")
+            expect(producer, 21, 0, offer, b"queued")
+            send(consumer, 20, b"feed-next", pull, b"")
+            expect(consumer, 20, 0, pull, b"again")
+
     def test_local_socket_pipeline_with_tcp_workers(self):
         import select
         import stat

@@ -31,15 +31,28 @@ priv fn forward_rejected(service: str, stage: str, cause: vasweft_service.Reject
 
 /// Only this application chooses to host direct services and workers in one
 /// registry. The shared worker projection is not aware of this enum.
-pub linear enum Binding { Direct, Isolated, Worker(worker_projection.WorkerBinding) }
+pub linear enum Binding {
+    Direct, Isolated, Worker(worker_projection.WorkerBinding),
+    Offer(std.sync.Sink<std.bytes.Bytes>), Next(std.sync.Receiver<std.bytes.Bytes>)
+}
 impl vasweft_service.Binding for Binding {
     fn retain(value: Binding) -> Binding {
-        match value { .Direct => .Direct, .Isolated => .Isolated, .Worker(worker) => .Worker(vasweft_service.Binding.retain(worker)) }
+        match value {
+            .Direct => .Direct, .Isolated => .Isolated,
+            .Worker(worker) => .Worker(vasweft_service.Binding.retain(worker)),
+            .Offer(sink) => .Offer(sink.share()), .Next(receiver) => .Next(receiver.share())
+        }
     }
     fn release(move value: Binding) {
-        match move value { .Direct | .Isolated => {}, .Worker(worker) => vasweft_service.Binding.release(move worker) }
+        match move value {
+            .Direct | .Isolated => {}, .Worker(worker) => vasweft_service.Binding.release(move worker),
+            .Offer(sink) => std.sync.Sink.release(move sink), .Next(receiver) => std.sync.Receiver.release(move receiver)
+        }
     }
 }
+
+pub fn offer_binding(move sink: std.sync.Sink<std.bytes.Bytes>) -> Binding { .Offer(move sink) }
+pub fn next_binding(move receiver: std.sync.Receiver<std.bytes.Bytes>) -> Binding { .Next(move receiver) }
 
 pub fn direct_binding() -> Binding { .Direct }
 pub fn isolated_binding() -> Binding { .Isolated }
@@ -59,7 +72,9 @@ pub layer Services(n: vasweft_service.Node<Binding>, managed: bool, move local: 
                     let result = cluster_example.discovery.route(routes, local, topology, name, data, deadline)
                     if result is .RejectedBeforeAdmission { cause } { forward_rejected(name, "isolated", cause) } else { result }
                 },
-                .Worker(worker) => worker.invoke(managed, data, deadline)
+                .Worker(worker) => worker.invoke(managed, data, deadline),
+                .Offer(sink) => offer(sink, data, deadline),
+                .Next(receiver) => next(receiver, data, deadline)
             }
         })
     }
@@ -109,4 +124,33 @@ priv fn direct(local: vasweft_identity.reference.Identity, peers: Vec<vasweft_to
         return stats
     }
     worker_projection.bad("no handler")
+}
+
+// This application chooses a transient competing-consumer queue, not a
+// subscription or delivery guarantee. The channel owns only bounded bytes.
+priv fn offer(sink: std.sync.Sink<std.bytes.Bytes>, payload: [u8], deadline: vasweft_service.Deadline) -> vasweft_service.Outcome {
+    if payload.len() == 0 || payload.len() > 4096 { return worker_projection.bad("invalid feed value") }
+    let item = std.bytes.Bytes.new()
+    item.push_bytes(payload)
+    if std.tasks.scope_cancelled() { return vasweft_service.uncertain(.Interrupted) }
+    if deadline.remaining_ns(std.perf.now_ns()) == 0 { return vasweft_service.uncertain(.Deadline) }
+    match move sink.try_send(move item) {
+        .Ok(_) => vasweft_service.completed(worker_projection.bytes("queued")),
+        .Err(.Full { item: _ }) => worker_projection.bad("feed full"),
+        .Err(.Closed { item: _ }) => worker_projection.bad("feed closed")
+    }
+}
+
+// Bounded long pull; each request selects its own original deadline. Empty
+// is a completed observation, not a reason to replay an uncertain dequeue.
+priv fn next(receiver: std.sync.Receiver<std.bytes.Bytes>, payload: [u8], deadline: vasweft_service.Deadline) -> vasweft_service.Outcome {
+    if payload.len() != 0 { return worker_projection.bad("invalid feed pull") }
+    if std.tasks.scope_cancelled() { return vasweft_service.uncertain(.Interrupted) }
+    let wait = std.num.min(1000000000u64, deadline.remaining_ns(std.perf.now_ns()))
+    if wait == 0 { return vasweft_service.uncertain(.Deadline) }
+    match receiver.recv_timeout(wait) {
+        .Ok(item) => vasweft_service.completed(item.clone()),
+        .Err(.Timeout) => worker_projection.bad("feed empty"),
+        .Err(.Closed) => if std.tasks.scope_cancelled() { vasweft_service.uncertain(.Interrupted) } else { worker_projection.bad("feed closed") }
+    }
 }
