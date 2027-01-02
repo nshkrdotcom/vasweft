@@ -315,6 +315,33 @@ unary chunk composition, not a bidirectional streaming API or a transactional
 pipeline. Each gateway route uses the application's current freshness policy;
 there is no promise of a single downstream snapshot across the entire input.
 
+For process isolation of the analyzer, select the existing workload's worker
+and ledger together in an application-owned host, with a separate gateway:
+
+```sh
+./build/cluster-example host-isolated alpha 127.0.0.1:19003
+./build/cluster-example host-services gamma 127.0.0.1:19005 route alpha 127.0.0.1:19003
+./build/cluster-example process caller gamma 127.0.0.1:19005 sample < input.bin
+./build/native-call call caller alpha 127.0.0.1:19003 ledger 'get sample'
+```
+
+The owner starts the same executable as a loopback-only analyzer child, at an
+OS-assigned port. A local stderr line `analyzer:PID PORT` announces child
+readiness and its configured locator, not a completed topology observation.
+The public `analyze` binding forwards through the existing observer-owned
+session and exact child endpoint; the owner retains its own ledger and echo
+bindings. On an abnormal child exit the application may select **one** fresh
+process after reaping the old one. The topology configuration is withdrawn and
+established again; old child references cannot redirect to the replacement.
+The owner's own service references remain stable. A call encountering the
+transition can fail or be uncertain; the owner never replays uncertain calls.
+Normal exit, startup or wait failure, and cancellation do not select a
+replacement. Quiescence closes the owner's admission as before; the policy
+does not start a replacement after observing withdrawal. Use the owner's
+existing stdin `stop` (or EOF) to join and reclaim the child before `stopped`.
+This is a selected process lifetime, not a general OS supervisor, hard-crash
+cleanup promise, security sandbox, or remote management service.
+
 For a local producer, the gateway can instead select a Unix-domain socket
 using Blood's `Unix.listen_with_mode`, with no TCP listener on that gateway.
 Keep alpha and beta running as above. In a shell that owns a fresh, private

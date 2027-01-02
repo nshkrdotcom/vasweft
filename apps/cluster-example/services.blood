@@ -31,17 +31,18 @@ priv fn forward_rejected(service: str, stage: str, cause: vasweft_service.Reject
 
 /// Only this application chooses to host direct services and workers in one
 /// registry. The shared worker projection is not aware of this enum.
-pub linear enum Binding { Direct, Worker(worker_projection.WorkerBinding) }
+pub linear enum Binding { Direct, Isolated, Worker(worker_projection.WorkerBinding) }
 impl vasweft_service.Binding for Binding {
     fn retain(value: Binding) -> Binding {
-        match value { .Direct => .Direct, .Worker(worker) => .Worker(vasweft_service.Binding.retain(worker)) }
+        match value { .Direct => .Direct, .Isolated => .Isolated, .Worker(worker) => .Worker(vasweft_service.Binding.retain(worker)) }
     }
     fn release(move value: Binding) {
-        match move value { .Direct => {}, .Worker(worker) => vasweft_service.Binding.release(move worker) }
+        match move value { .Direct | .Isolated => {}, .Worker(worker) => vasweft_service.Binding.release(move worker) }
     }
 }
 
 pub fn direct_binding() -> Binding { .Direct }
+pub fn isolated_binding() -> Binding { .Isolated }
 pub fn worker_binding(move worker: worker_projection.WorkerBinding) -> Binding { .Worker(move worker) }
 
 /// The handler selects independent execution policies. The runtime has no
@@ -54,6 +55,10 @@ pub layer Services(n: vasweft_service.Node<Binding>, managed: bool, move local: 
         n.invoke(endpoint, payload, { binding, name, _generation, data =>
             match binding {
                 .Direct => direct(local, peers, topology, routes, name, data, deadline),
+                .Isolated => {
+                    let result = cluster_example.discovery.route(routes, local, topology, name, data, deadline)
+                    if result is .RejectedBeforeAdmission { cause } { forward_rejected(name, "isolated", cause) } else { result }
+                },
                 .Worker(worker) => worker.invoke(managed, data, deadline)
             }
         })

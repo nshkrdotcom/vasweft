@@ -259,3 +259,83 @@ test "local owner replaces a pooled generation without restarting the native pro
         assert std.text.contains(result, "shunt-stopped\nnative-stopped\nstopped\n")
     }
 }
+
+// The application, not this fixture, owns spawning, reaping, selecting a
+// replacement and retargeting observation. Only inject an actual OS exit.
+priv fn analyzer_event(mut host: std.sys.IoChild, mut diagnostics: std.bytes.Bytes, ordinal: u64) -> (u64, u64) fails { std.sys.IoError, std.Malformed, std.Overflow, std.NotFound, Error } {
+    let until = std.perf.now_ns() + 8000000000
+    loop {
+        let lines = std.text.split(diagnostics.to_str()?, "\n")
+        let found = 0u64
+        for i in 0..(lines.len() - 1) {
+            let line = std.text.trim(lines[i])
+            if !std.text.starts_with(line, "analyzer:") { continue }
+            if found == ordinal {
+                let fields = std.text.split(line.strip_prefix("analyzer:")?, " ")
+                if fields.len() != 2 { fail .BadReadiness }
+                let pid = std.num.parse_u64(fields[0])?
+                let port = std.num.parse_u64(fields[1])?
+                if pid == 0 || port == 0 || port > 65535 { fail .BadReadiness }
+                return (pid, port)
+            }
+            found += 1
+        }
+        let now = std.perf.now_ns()
+        if now >= until || diagnostics.len() > 4096 { fail .BadReadiness }
+        if host.read_stderr_within(mut diagnostics, until - now)? == 0 { fail .BadReadiness }
+    }
+}
+
+priv fn isolated_batch(address: str, key: str, input: [u8], summary: str) needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed, Error } {
+    let pipeline = std.sys.spawn_io(node_command(["process", "caller", "gamma", address.clone(), key.clone()]), std.sys.SpawnOptions.piped())?
+    defer std.sys.IoChild.abort(move pipeline)
+    pipeline.write_all(input)?
+    pipeline.close_stdin()
+    let out = std.bytes.Bytes.new()
+    assert finish(mut pipeline, mut out, 0, 8000000000, "isolated pipeline")? == "processed $summary\nok $summary\n"
+}
+
+@tag("cluster_socket")
+@timeout(ms: 45000)
+test "owner reaps a failed analyzer process and replaces it without restarting sibling work" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        let owner = std.sys.spawn_io(node_command(["host-isolated", "alpha", "127.0.0.1:0"]), std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move owner)
+        let out = std.bytes.Bytes.new()
+        let port = ready(mut owner, "ready:", mut out)?
+        let address = "127.0.0.1:$port"
+        let diagnostics = std.bytes.Bytes.new()
+        let (pid, child_port) = analyzer_event(mut owner, mut diagnostics, 0)?
+        let child_address = "127.0.0.1:$child_port"
+        let old = std.text.splitn(std.text.trim(node_result(["ref", "caller", "analyzer", child_address, "analyze"])?), " ", 3)
+        assert old.len() == 3
+        let facade = node_result(["ref", "caller", "alpha", address.clone(), "analyze"])?
+        let ledger = node_result(["ref", "caller", "alpha", address.clone(), "ledger"])?
+        let gateway = std.sys.spawn_io(node_command(["host-services", "gamma", "127.0.0.1:0", "route", "alpha", address.clone()]), std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move gateway)
+        let gout = std.bytes.Bytes.new()
+        let gp = ready(mut gateway, "ready:", mut gout)?
+        let ga = "127.0.0.1:$gp"
+        isolated_batch(ga, "before", [0u8, 1u8, 255u8], "bytes=3 sum=256 zeros=1")?
+        std.sys.Process.kill(pid, 9)?
+        let (replacement, next_port) = analyzer_event(mut owner, mut diagnostics, 1)?
+        assert replacement != pid
+        let next = "127.0.0.1:$next_port"
+        assert node_result(["invoke-ref", "caller", "analyzer", next, "analyze", old[0].clone(), old[1].clone(), old[2].clone(), "old"])? == "stale \n"
+        // A fresh observation is asynchronous. Probe only a read-only
+        // operation within a finite window, never replay a pipeline or put.
+        let until = std.perf.now_ns() + 8000000000
+        loop {
+            if node_result(["call", "caller", "alpha", address.clone(), "analyze", "fresh"])? == "ok bytes=5 sum=536 zeros=0\n" { break }
+            if std.perf.now_ns() >= until { fail Error.BadReadiness }
+        }
+        assert node_result(["ref", "caller", "alpha", address.clone(), "analyze"])? == facade
+        assert node_result(["ref", "caller", "alpha", address.clone(), "ledger"])? == ledger
+        isolated_batch(ga, "after", [2u8, 3u8], "bytes=2 sum=5 zeros=0")?
+        assert node_result(["call", "caller", "alpha", address, "ledger", "get before", "ledger", "get after", "echo", "sibling"])? == "ok bytes=3 sum=256 zeros=1\nok bytes=2 sum=5 zeros=0\nok sibling\n"
+        owner.write_all(std.bytes.of_str("stop\n").view_of())?
+        assert finish(mut owner, mut out, 0, 8000000000, "isolated owner")? == "stopped\n"
+        let gone: Option<()> = try std.sys.Process.kill(replacement, 0)
+        assert gone.is_none()
+    }
+}

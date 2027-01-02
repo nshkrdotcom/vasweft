@@ -53,20 +53,20 @@ priv fn run_ledger(n: vasweft_service.Node<cluster_example.services.Binding>, re
 // TCP listener. Discovery and remote workers continue to use TCP locators.
 priv enum Ingress { Tcp(std.sys.SocketAddr), Local(str) }
 
-priv fn host(name: str, address: Ingress, move peers: Vec<vasweft_topology.Peer<std.sys.SocketAddr>>, services: Vec<str>, managed: bool, drain_ms: Option<u32>) needs { std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { vasweft_service.Error, vasweft_rpc.Error, vasweft_topology.Error, vasweft_identity.endpoint.Error, std.os.Errno, std.sys.IoError } {
+priv fn host(name: str, address: Ingress, move peers: Vec<vasweft_topology.Peer<std.sys.SocketAddr>>, services: Vec<str>, managed: bool, drain_ms: Option<u32>, isolated: bool) needs { std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { vasweft_service.Error, vasweft_rpc.Error, vasweft_topology.Error, vasweft_identity.endpoint.Error, std.os.Errno, std.sys.IoError } {
     let identity = vasweft_identity.reference.identity_from_entropy(name, std.sys.Random.bytes(16)?.view_of()) ?? { fail vasweft_service.Error.Configuration }
     let n = vasweft_service.node<cluster_example.services.Binding>(identity, 32)?
     defer vasweft_service.Node.close(move n)
-    let topology = vasweft_topology.topology<std.sys.SocketAddr>(std.num.max(1u64, peers.len()))?
+    let topology = vasweft_topology.topology<std.sys.SocketAddr>(std.num.max(1u64, peers.len() + (if isolated { 1u64 } else { 0u64 })))?
     defer vasweft_topology.Topology.close(move topology)
     for peer in peers { topology.configure(peer)? }
-    let has_peers = !peers.is_empty()
+    let has_peers = isolated || !peers.is_empty()
     let leases = Vec.new<vasweft_service.EndpointLease<cluster_example.services.Binding>>()
     defer std.Vec.drain_with(move leases, |move lease| { let _ = vasweft_service.EndpointLease.retire(move lease) })
     let has_ledger = false
     for service in services {
         if service == "ledger" { has_ledger = true; continue }
-        let binding = cluster_example.services.direct_binding()
+        let binding = if isolated && service == "analyze" { cluster_example.services.isolated_binding() } else { cluster_example.services.direct_binding() }
         defer vasweft_service.Binding.release(move binding)
         let admission = if service == "limited-wait" { vasweft_service.Admission.Bounded(1) } else { vasweft_service.Admission.Global }
         let lease = n.register(service, binding, admission)?
@@ -83,14 +83,23 @@ priv fn host(name: str, address: Ingress, move peers: Vec<vasweft_topology.Peer<
     }
     let routes = vasweft_topology_rpc.sessions(has_peers)
     defer vasweft_topology_rpc.Sessions.close(move routes)
-    serve_host(n, topology, routes, listener, ready_address, move peers, has_peers, has_ledger, managed, drain_ms)?
+    if isolated {
+        let ready = std.sync.Channel.new<bool>(1)
+        defer { ready.close(); std.sync.Channel.release(move ready) }
+        scope {
+            let analyzer = fork { cluster_example.isolated.run(n, topology, ready) }
+            defer std.tasks.Task.cancel(move analyzer)
+            if ready.recv_timeout(5000000000) != .Ok(true) { fail vasweft_service.Error.Configuration }
+            serve_host(n, topology, routes, listener, ready_address, move peers, has_peers, has_ledger, managed, drain_ms)?
+        }
+    } else { serve_host(n, topology, routes, listener, ready_address, move peers, has_peers, has_ledger, managed, drain_ms)? }
 }
 
 priv fn serve_host(n: vasweft_service.Node<cluster_example.services.Binding>, topology: vasweft_topology.Topology<std.sys.SocketAddr>, routes: vasweft_topology_rpc.Sessions, listener: std.os.Fd, ready_address: str, move peers: Vec<vasweft_topology.Peer<std.sys.SocketAddr>>, has_peers: bool, has_ledger: bool, managed: bool, drain_ms: Option<u32>) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { vasweft_service.Error, vasweft_rpc.Error, std.sys.IoError } {
     let local = n.identity()
     let carriers = std.tasks.Tasks.carrier_limit()
     let width = std.tasks.Tasks.width()
-    let count = peers.len()
+    let count = topology.snapshot().len()
     std.sys.Stdio.write_err_bytes(std.bytes.of_str("host ${local.name}: carriers=$carriers width=$width configured-peers=$count\n").view_of())?
     let ready = std.sync.Channel.new<bool>(1)
     defer { ready.close(); std.sync.Channel.release(move ready) }
@@ -144,7 +153,7 @@ pub fn status_name(status: vasweft_rpc.message.Status) -> str {
     match status { .Completed => "ok", .ApplicationError => "application-error", .Rejected => "rejected", .Stale => "stale", .Busy => "busy", .Unknown => "unknown", .Deadline => "deadline" }
 }
 
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.os.Errno, vasweft_service.Error, vasweft_rpc.Error, vasweft_topology.Error, vasweft_identity.endpoint.Error } {
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.os.Errno, vasweft_service.Error, vasweft_rpc.Error, vasweft_topology.Error, vasweft_identity.endpoint.Error } {
     let args = std.os.args()
     if args.len() == 0 { return 2 }
     let mode = args[0]
@@ -159,6 +168,14 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.S
     if mode == "discover" || mode == "route" {
         if (mode == "discover" && args.len() < 4) || (mode == "route" && args.len() < 6) { return 2 }
         provide { std.tasks.PoolTasks } { return cluster_example.discovery.inspect(args)? }
+    }
+    if mode == "host-isolated" {
+        if args.len() != 3 || args[1] == "analyzer" { return 2 }
+        let addr = std.sys.SocketAddr.parse(args[2])?
+        if addr.ip().text() != "127.0.0.1" { return 2 }
+        provide { std.tasks.PoolTasks } { host(args[1], Ingress.Tcp(addr), [], ["echo", "ledger", "analyze"], false, .Some(50u32), true)? }
+        std.sys.Stdio.write_out("stopped\n")?
+        return 0
     }
     if mode == "host" || mode == "host-services" || mode == "host-managed" || mode == "host-drain" {
         let first_peer = if mode == "host" { 3u64 } else if mode == "host-drain" { 5u64 } else { 4u64 }
@@ -181,7 +198,7 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.S
             if wait == 0 || wait > vasweft_service.MAX_WATCH_MS.to_u64() { return 2 }
             .Some(wait.to_u32())
         } else { .None }
-        provide { std.tasks.PoolTasks } { host(args[1], address, move peers, services, mode == "host-managed", drain_ms)? }
+        provide { std.tasks.PoolTasks } { host(args[1], address, move peers, services, mode == "host-managed", drain_ms, false)? }
         if drain_ms.is_some() { std.sys.Stdio.write_out("stopped\n")? }
         return 0
     }

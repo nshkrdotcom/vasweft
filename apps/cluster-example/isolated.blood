@@ -1,0 +1,68 @@
+namespace cluster_example.isolated
+
+// An application-owned child, not a scheduler or a remote lifecycle service.
+// The child is the same executable with its existing controlled host mode.
+@derive(Copy)
+priv enum Failure { Setup, Wait, Process(std.sys.Exit) }
+
+priv fn ready_port(mut child: std.sys.IoChild) -> u16 fails { std.sys.IoError, std.Malformed, std.Overflow, std.NotFound } {
+    let bytes = std.bytes.Bytes.new()
+    let until = std.perf.now_ns() + 4000000000
+    loop {
+        if bytes.len() > 128 { fail std.Malformed { at: 0 } }
+        for i in 0..bytes.len() {
+            if bytes.byte(i) == 10 {
+                let end = if i > 0 && bytes.byte(i - 1) == 13 { i - 1 } else { i }
+                let port = std.num.parse_u64(bytes.to_str_range(0, end)?.strip_prefix("ready:")?)?
+                if port == 0 || port > 65535 { fail std.Malformed { at: 0 } }
+                return port.to_u16()
+            }
+        }
+        let now = std.perf.now_ns()
+        if now >= until { fail std.Malformed { at: 0 } }
+        if child.read_stdout_within(mut bytes, until - now)? == 0 { fail std.Malformed { at: 0 } }
+    }
+}
+
+priv fn incarnation(topology: vasweft_topology.Topology<std.sys.SocketAddr>, ready: std.sync.Channel<bool>, first: bool) -> vasweft_execution.Exit<Failure> needs { std.sys.Process, std.sys.Stdio } {
+    let program: Option<str> = try std.sys.Process.self_path()
+    let .Some(path) = program else { return .Failed(.Setup) }
+    let cmd = std.sys.command(path)
+    cmd.args = ["host-drain", "analyzer", "127.0.0.1:0", "analyze", "50"]
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Inherit
+    let started: Option<std.sys.IoChild> = try std.sys.spawn_io(cmd, options)
+    let .Some(child) = move started else { return .Failed(.Setup) }
+    let port: Option<u16> = try ready_port(mut child)
+    let .Some(p) = port else { child.abort(); return .Failed(.Setup) }
+    let addr: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse("127.0.0.1:$p")
+    let .Some(locator) = addr else { child.abort(); return .Failed(.Setup) }
+    let configured: Option<()> = try topology.configure(vasweft_topology.Peer<std.sys.SocketAddr> { name: "analyzer", locator })
+    if configured.is_none() { child.abort(); return .Failed(.Setup) }
+    defer { let _ = topology.remove("analyzer") }
+    // Local diagnostic only. No remotely callable signal/replace mechanism.
+    let announced: Option<()> = try std.sys.Stdio.write_err_bytes(std.bytes.of_str("analyzer:${child.pid()} $p\n").view_of())
+    if announced.is_none() { child.abort(); return .Failed(.Setup) }
+    if first { let _ = ready.try_send(true) }
+    // The consuming wait discards output, and kills/reaps on scope cancellation.
+    // Replacement is selected only after the previous process is reaped.
+    let status: Option<std.sys.Exit> = try std.sys.IoChild.wait(move child)
+    if std.tasks.scope_cancelled() { return .Cancelled }
+    match status {
+        .Some(.Code { code: 0 }) => .Stopped,
+        .Some(exit) => .Failed(.Process(exit)),
+        .None => .Failed(.Wait)
+    }
+}
+
+pub fn run(n: vasweft_service.Node<cluster_example.services.Binding>, topology: vasweft_topology.Topology<std.sys.SocketAddr>, ready: std.sync.Channel<bool>) needs { std.sys.Process, std.sys.Stdio } {
+    let first = true
+    let _ = vasweft_execution.supervise<Failure>(1, || {
+        if n.resolve("analyze").is_none() { return vasweft_execution.Exit<Failure>.Stopped }
+        let announce = first
+        first = false
+        let exit = incarnation(topology, ready, announce)
+        if announce && exit is .Failed(.Setup) { let _ = ready.try_send(false) }
+        exit
+    }, { exit, _ => if exit is .Failed(.Process(_)) && n.resolve("analyze").is_some() { .Restart } else { .Stop } })
+}
