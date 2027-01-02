@@ -10,8 +10,8 @@ case ${1:-} in
 esac
 BLOOD=$(command -v "${BLOOD:-blood}")
 BLOOD=$(realpath "$BLOOD")
-if ! "$BLOOD" --version | grep -q '^blood 0\.0\.29\b'; then
-    echo 'This experiment is pinned to Blood 0.0.29.' >&2
+if ! "$BLOOD" --version | grep -q '^blood 0\.0\.30\b'; then
+    echo 'This experiment is pinned to Blood 0.0.30.' >&2
     exit 1
 fi
 VASWEFT_BIN_DIR=$(realpath -e "${VASWEFT_BIN_DIR:-build}")

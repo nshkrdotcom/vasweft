@@ -44,8 +44,8 @@ priv fn valid_health(limits: HealthLimits) -> bool {
 priv struct Outgoing { id: u64, packet: std.bytes.Bytes, deadline: vasweft_service.Deadline }
 pub fn deadline(ms: i64) -> vasweft_service.Deadline { vasweft_service.deadline_at(std.perf.now_ns(), ms) }
 
-/// Borrowed by callers inside Connection.with_running. The only owner is the
-/// scoped connection runner; applications cannot independently start a pump.
+/// Borrowed through a SessionRef. Only the scoped connection runner owns
+/// the pump; a retained reference cannot keep the transport alive.
 @sealed pub struct Session {
     priv remote: vasweft_identity.reference.Identity,
     priv state: std.sync.Mutex<State>,
@@ -54,6 +54,17 @@ pub fn deadline(ms: i64) -> vasweft_service.Deadline { vasweft_service.deadline_
     priv health: HealthLimits,
     priv capacity: u64
 }
+
+/// Explicitly retained access to a session's bounded request state. The
+/// runner always stops admission and joins its transport before returning.
+/// A retained reference to a retired session can only reject new requests.
+@sealed pub struct SessionRef { priv shared: std.sync.Shared<Session> }
+pub fn SessionRef.retain(r: SessionRef) -> SessionRef { SessionRef { shared: r.shared.share() } }
+pub fn SessionRef.release(move r: SessionRef) {
+    let SessionRef { shared } = move r
+    std.sync.Shared.release_with(move shared, close_session)
+}
+pub fn SessionRef.with<T: ?Discard>(r: SessionRef, body: Session -> T from { body }) -> T { r.shared.with(body) }
 
 priv fn valid_connection(local: vasweft_identity.reference.Identity, expected: str, until: vasweft_service.Deadline, capacity: u64, health: HealthLimits) -> bool {
     valid_health(health) && until.valid() && vasweft_identity.reference.valid_name(expected) && vasweft_identity.reference.valid_name(local.name) && capacity > 0 && capacity <= vasweft_rpc.message.MAX_IN_FLIGHT
@@ -101,6 +112,7 @@ pub fn Connection.close(move c: Connection) needs { std.sys.Net } {
 
 /// Exact claimed routing identity learned during the handshake, not a
 /// certificate identity or proof of caller authentication.
+pub fn Connection.peer_claim(c: Connection) -> vasweft_identity.reference.Identity { c.remote.clone() }
 pub fn Session.peer_claim(s: Session) -> vasweft_identity.reference.Identity { s.remote.clone() }
 
 priv fn finish(move entry: Pending, move response: Completion) {
@@ -307,23 +319,25 @@ priv fn new_session(move remote: vasweft_identity.reference.Identity, capacity: 
 /// Join the pump before closing the descriptor. The callback borrows the
 /// session and must finish or transfer its own tickets before returning.
 /// Express a callback failure as a result; it is not a remote rollback.
-pub fn Connection.with_running<T: ?Discard>(move c: Connection, body: Session -> T from { body }) -> T needs { std.sys.Net, std.tasks.Tasks } {
+pub fn Connection.with_running<T: ?Discard>(move c: Connection, body: SessionRef -> T from { body }) -> T needs { std.sys.Net, std.tasks.Tasks } {
     let Connection { fd, remote, capacity, health } = move c
-    let s = new_session(move remote, capacity, health)
-    defer close_session(move s)
+    let s = SessionRef { shared: std.sync.Shared.new(new_session(move remote, capacity, health)) }
+    defer { s.with(stop_session); SessionRef.release(move s) }
     // Blood's linear transfer, not a shared or copied descriptor. If the
     // pump never starts, the owner drains the single slot after joining it.
     let transfer = std.sync.Channel.new<std.os.Fd>(1)
     defer close_transfer(move transfer)
     match move transfer.try_send(move fd) {
         .Ok(_) => {},
-        .Err(.Full { item }) | .Err(.Closed { item }) => { std.sys.Net.close_quiet(move item); stop_session(s) }
+        .Err(.Full { item }) | .Err(.Closed { item }) => { std.sys.Net.close_quiet(move item); s.with(stop_session) }
     }
     scope {
         let pump = fork {
-            match move transfer.try_recv() {
-                .Ok(owned) => run(move owned, s),
-                .Err(_) => stop_session(s)
+            s.with { running =>
+                match move transfer.try_recv() {
+                    .Ok(owned) => run(move owned, running),
+                    .Err(_) => stop_session(running)
+                }
             }
         }
         defer std.tasks.Task.cancel(move pump)

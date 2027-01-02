@@ -1,4 +1,4 @@
 Workspace {
     members: ["apps/stateless-service", "apps/native-call", "packages/vasweft", "packages/vasweft-identity", "packages/vasweft-service", "packages/vasweft-rpc"],
-    toolchain: "0.0.29"
+    toolchain: "0.0.30"
 }

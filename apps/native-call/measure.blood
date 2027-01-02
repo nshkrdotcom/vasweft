@@ -45,14 +45,16 @@ pub fn run(args: Vec<str>, health: vasweft_rpc.client.HealthLimits, budget_ms: i
     } else {
         let start_session = std.perf.now_ns()
         let connection = match move peer.connect(local, vasweft_rpc.client.deadline(budget_ms), vasweft_rpc.message.MAX_IN_FLIGHT, health) { .Ok(c) => move c, .Err(_) => { return 3 } }
-        let (results, elapsed, ready_ns) = vasweft_rpc.client.Connection.with_running(move connection) { session =>
-            let started = std.perf.now_ns()
-            let results = std.tasks.for_n_bounded(n, w, |_| {
-                let begin = std.perf.now_ns()
-                let result = session.invoke(endpoint, payload.clone(), vasweft_rpc.client.deadline(budget_ms))
-                sample(begin, result, payload)
-            })
-            (results, std.perf.now_ns() - started, started - start_session)
+        let (results, elapsed, ready_ns) = vasweft_rpc.client.Connection.with_running(move connection) { retained =>
+            retained.with { session =>
+                let started = std.perf.now_ns()
+                let results = std.tasks.for_n_bounded(n, w, |_| {
+                    let begin = std.perf.now_ns()
+                    let result = session.invoke(endpoint, payload.clone(), vasweft_rpc.client.deadline(budget_ms))
+                    sample(begin, result, payload)
+                })
+                (results, std.perf.now_ns() - started, started - start_session)
+            }
         }
         setup_ns = resolve_ns + ready_ns
         wall_ns = elapsed

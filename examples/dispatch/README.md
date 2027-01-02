@@ -8,7 +8,7 @@ rejected by the application (job size or exhausted budget), independently of
 mailbox admission and caller cancellation. The application selects one fresh
 replacement on exhaustion; no jobs are replayed.
 
-Blood 0.0.29 requires `.Path` dependencies to resolve to members of a common
+Blood 0.0.30 requires `.Path` dependencies to resolve to members of a common
 workspace. To consume the exact source packages from a Vasweft checkout, copy
 only the selected packages into a fresh workspace. From the checkout root:
 
@@ -20,7 +20,7 @@ cp -a vendor/pulse packages/vasweft-execution "$consumer/deps/"
 (cd "$consumer" && blood check && blood build dispatch.main -o dispatch && ./dispatch)
 ```
 
-`workspace.blood` pins 0.0.29 and declares the three members. The application
+`workspace.blood` pins 0.0.30 and declares the three members. The application
 manifest grants Scheduler to each dependency and Stdio only to the application.
 This works offline using the installed pinned toolchain. It is source-based
 consumption; no package registry publication or remote Git dependency has been

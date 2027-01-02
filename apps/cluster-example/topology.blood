@@ -24,8 +24,10 @@ pub fn watch(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Random, std.sys.
     defer vasweft_topology.Subscription.close(move sub)
     for peer in peers { t.configure(peer)? }
     let local = vasweft_identity.reference.identity_from_entropy(args[1], std.sys.Random.bytes(16)?.view_of()) ?? { return 2 }
+    let routes = vasweft_topology_rpc.sessions(false)
+    defer vasweft_topology_rpc.Sessions.close(move routes)
     scope {
-        let observer = fork { vasweft_topology_rpc.run(t, local)? }
+        let observer = fork { vasweft_topology_rpc.run(t, local, routes)? }
         defer std.tasks.Task.cancel(move observer)
         std.sys.Stdio.write_out("watch-ready\n")?
         while !std.tasks.scope_cancelled() {

@@ -205,16 +205,23 @@ priv fn run_overlap(n: vasweft_service.Node<vasweft_service.Direct>, entered: st
             let until = deadline(2000)
             let stream = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
             let c = connect_on(move stream, local, "server", until, 2)?
-            let transferred: Option<Ticket> = Connection.with_running(move c) { s =>
-                let checked: Option<bool> = try exercise(s, entered, first, second)
-                if !(checked ?? false) { return .None }
-                pending_at_exit(s, ref, entered)
+            let transferred: Option<(Ticket, SessionRef)> = Connection.with_running(move c) { retained =>
+                retained.with { s =>
+                    let checked: Option<bool> = try exercise(s, entered, first, second)
+                    if !(checked ?? false) { return .None }
+                    let pending = pending_at_exit(s, ref, entered)
+                    let .Some(ticket) = move pending else { return .None }
+                    .Some((move ticket, retained.retain()))
+                }
             }
-            let .Some(ticket) = move transferred else { return false }
-            // The admitted caller outlives the connection owner only as an
-            // independent completion. Shutdown must deliver uncertainty.
+            let .Some((ticket, retained)) = move transferred else { return false }
+            defer SessionRef.release(move retained)
+            // Retaining request state must not retain the transport owner.
+            // Already-started work remains uncertain; new calls cannot enter.
             let response = ticket.wait(2000000000)
-            response is .Uncertain { cause: .Interrupted } && stopped.recv_timeout(2000000000) is .Ok(.Read(.Closed))
+            let closed = stopped.recv_timeout(2000000000) is .Ok(.Read(.Closed))
+            let refused = retained.with(|s| s.invoke(ref, std.bytes.Bytes.new(), deadline(2000)))
+            response is .Uncertain { cause: .Interrupted } && closed && refused is .RejectedBeforeAdmission { cause: .Closed }
         }
     }
 }
@@ -373,7 +380,7 @@ priv fn full_pressure() -> bool needs { std.sys.Net, std.tasks.Tasks } fails { s
         let peer = fork { let _result: Option<()> = try pressure_peer(listener, owner, full, release, closed) }
         defer std.tasks.Task.cancel(move peer)
         let c = connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), local, "oracle", deadline(2000))?
-        Connection.with_running(move c) { s => let result: Option<bool> = try pressure_body(s, full, release, closed); result ?? false }
+        Connection.with_running(move c) { retained => retained.with { s => let result: Option<bool> = try pressure_body(s, full, release, closed); result ?? false } }
     }
 }
 @tag("rpc_contract")
@@ -447,30 +454,32 @@ priv fn blocked_client_writer() -> bool needs { std.sys.Net, std.tasks.Tasks } f
     if !(filled ?? false) { std.sys.Net.close_quiet(move sender); return false }
     let owner = vasweft_identity.reference.Identity { name: "oracle", incarnation: vasweft_identity.reference.Incarnation { high: 4, low: 5 } }
     let c = Connection { fd: move sender, remote: owner.clone(), capacity: 2, health: HealthLimits { read_ms: 10000, write_ms: 300, in_flight_ms: 10000 } }
-    Connection.with_running(move c) { s =>
-        let result: Option<bool> = try {
-            let ref = vasweft_identity.reference.Endpoint { node: owner.clone(), name: "work", generation: 1 }
-            let data = std.bytes.Bytes.new()
-            data.resize(vasweft_service.MAX_PAYLOAD, 23u8)
-            let start = std.perf.now_ns()
-            let ticket = require_ticket(s, Call { endpoint: ref, payload: data }, deadline(8000))?
-            let interrupted = ticket.wait(2000000000) is .Uncertain { cause: .Interrupted }
-            let elapsed = std.perf.now_ns() - start
-            let retired = s.state.with { mut state => state.closed && state.pending.is_empty_linear() }
-            if !interrupted || !retired || elapsed < 150000000 || elapsed >= 2000000000 { false } else {
-                // The callback is still live. Drain only after writer-driven
-                // retirement; the peer must see EOF without callback exit.
-                let eof = with_timeout(std.time.millis(2000)) {
-                    let buffer = std.bytes.Bytes.new()
-                    loop {
-                        buffer.clear()
-                        if std.sys.Net.recv_upto(peer, mut buffer, 65536)? == 0 { break true }
+    Connection.with_running(move c) { retained =>
+        retained.with { s =>
+            let result: Option<bool> = try {
+                let ref = vasweft_identity.reference.Endpoint { node: owner.clone(), name: "work", generation: 1 }
+                let data = std.bytes.Bytes.new()
+                data.resize(vasweft_service.MAX_PAYLOAD, 23u8)
+                let start = std.perf.now_ns()
+                let ticket = require_ticket(s, Call { endpoint: ref, payload: data }, deadline(8000))?
+                let interrupted = ticket.wait(2000000000) is .Uncertain { cause: .Interrupted }
+                let elapsed = std.perf.now_ns() - start
+                let retired = s.state.with { mut state => state.closed && state.pending.is_empty_linear() }
+                if !interrupted || !retired || elapsed < 150000000 || elapsed >= 2000000000 { false } else {
+                    // The callback is still live. Drain only after writer-driven
+                    // retirement; the peer must see EOF without callback exit.
+                    let eof = with_timeout(std.time.millis(2000)) {
+                        let buffer = std.bytes.Bytes.new()
+                        loop {
+                            buffer.clear()
+                            if std.sys.Net.recv_upto(peer, mut buffer, 65536)? == 0 { break true }
+                        }
                     }
+                    eof && !std.tasks.scope_cancelled()
                 }
-                eof && !std.tasks.scope_cancelled()
             }
+            result ?? false
         }
-        result ?? false
     }
 }
 @tag("rpc_contract")

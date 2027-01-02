@@ -2,7 +2,7 @@
 
 Build independently selectable Blood-native runtime mechanisms, not a universal
 actor engine, RPC-only framework, BEAM clone or distributed database. Pin Blood
-0.0.29: Linux #60aab0c7, Windows #1d5852f2, store #0a10e4f8. Consult actual guide,
+0.0.30: Linux #b47e811c, Windows #29ac5249, store #0a10e4f8. Consult actual guide,
 standard source and dependency implementations before writing abstractions.
 
 - Keep `vasweft_identity` capability-free, including exact reference values
@@ -24,7 +24,11 @@ standard source and dependency implementations before writing abstractions.
   or regressions withdraw routes without confirming the last good snapshot.
   Ignored stale attempts never withdraw current routes. One-shot catalog uses
   the owned sequential exchange, and directory refresh and selected invocation
-  share the original deadline. Shunt is optional
+  share the original deadline. Optional observer session publication shares
+  request state, not transport ownership. Join the observer and callers before
+  closing the table. Recover at most once from locally proven-unsent Closed
+  within the original deadline and exact identity; never replay uncertainty.
+  Shunt is optional
   Erlang interoperability. Keep the native and Shunt projections independent in
   lifetime; do not embed either in worker logic.
 - `vendor/pulse` is the audited optional upstream snapshot. Preserve provenance
@@ -43,7 +47,7 @@ bindings under synchronization, release owned handles, bound admissions and
 join task scopes. Select optional nonblocking per-registration admission in
 addition to the node-wide permit; keep permits through retained-binding cleanup
 and allocate a fresh bound for a replacement generation. Avoid preallocating
-idle application tasks and unused observer slots: Blood 0.0.29 has a finite
+idle application tasks and unused observer slots: Blood has a finite
 carrier-thread ceiling distinct from runnable width, affected by PID limits.
 Use `Tasks.carrier_limit()` for diagnosis and actual constrained process tests,
 not fixed worker overrides or a new scheduler. Cancellation observed before selection or enqueue rejects

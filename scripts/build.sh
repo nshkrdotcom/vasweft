@@ -2,8 +2,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BLOOD=${BLOOD:-blood}
-if ! "$BLOOD" --version | grep -q '^blood 0\.0\.29\b'; then
-  echo 'This experiment is pinned to Blood 0.0.29.' >&2
+if ! "$BLOOD" --version | grep -q '^blood 0\.0\.30\b'; then
+  echo 'This experiment is pinned to Blood 0.0.30.' >&2
   exit 1
 fi
 mkdir -p build

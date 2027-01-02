@@ -29,7 +29,7 @@ The [package boundary diagram and detailed contracts](docs/guide.md#architecture
 
 ## Build and check
 
-Use the pinned Blood toolchain (0.0.29, Linux #60aab0c7 / Windows #1d5852f2, store #0a10e4f8), Clang and the repository's existing scripts. Run from the repository root:
+Use the pinned Blood toolchain (0.0.30, Linux #b47e811c / Windows #29ac5249, store #0a10e4f8), Clang and the repository's existing scripts. Run from the repository root:
 
 ```sh
 bash scripts/build.sh

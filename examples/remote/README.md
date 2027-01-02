@@ -37,7 +37,9 @@ consuming exchange or a borrowed reusable session. Within
 
 ```blood
 let until = vasweft_rpc.client.deadline(2000)
-let named = session.invoke_named("analyze", [97u8, 98, 99], until)
+let named = retained.with { session =>
+    session.invoke_named("analyze", [97u8, 98, 99], until)
+}
 ```
 
 For separately awaited calls, resolve an exact reference first; submit the

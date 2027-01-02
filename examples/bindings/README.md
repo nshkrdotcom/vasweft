@@ -11,7 +11,7 @@ closed admission and completed drain without adding network or clock effects.
 
 ## Local source workspace
 
-From the Vasweft checkout, with pinned Blood 0.0.29:
+From the Vasweft checkout, with pinned Blood 0.0.30:
 
 ```sh
 consumer=$(mktemp -d)
@@ -31,7 +31,7 @@ same accessible repository URL and full published source revision:
 ```blood
 Package {
     name: "bindings", version: "0.1.0", entry: "bindings.main",
-    toolchain: "0.0.29", caps: [.Scheduler, .Stdio],
+    toolchain: "0.0.30", caps: [.Scheduler, .Stdio],
     deps: [
         Dep { name: "vasweft_identity", source: .Git { url: "REPOSITORY_URL", rev: "PUBLISHED_COMMIT", path: "packages/vasweft-identity" }, caps: [] },
         Dep { name: "vasweft_service", source: .Git { url: "REPOSITORY_URL", rev: "PUBLISHED_COMMIT", path: "packages/vasweft-service" }, caps: [.Scheduler] }

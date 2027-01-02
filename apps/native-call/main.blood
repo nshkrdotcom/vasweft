@@ -44,9 +44,11 @@ priv fn run_calls(args: Vec<str>, health: vasweft_rpc.client.HealthLimits, budge
         return 0
     }
     let session = vasweft_rpc.client.connect(address, local, args[2], until, vasweft_rpc.message.MAX_IN_FLIGHT, health)?
-    let result = vasweft_rpc.client.Connection.with_running(move session) { running =>
-        let completed: Option<u8> = try call_session(running, args, until)
-        completed
+    let result = vasweft_rpc.client.Connection.with_running(move session) { retained =>
+        retained.with { running =>
+            let completed: Option<u8> = try call_session(running, args, until)
+            completed
+        }
     }
     if result.is_none() { std.sys.Stdio.write_err_bytes(std.bytes.of_str("native call failed\n").view_of())? }
     result ?? 1u8

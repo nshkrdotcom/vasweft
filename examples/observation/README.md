@@ -8,7 +8,7 @@ then observes the replacement. The old reference is invalidated and a delayed
 observation cannot restore it. There is no transport, service host, actor
 engine, filesystem or Random capability in this composition.
 
-With pinned Blood 0.0.29, from the Vasweft checkout:
+With pinned Blood 0.0.30, from the Vasweft checkout:
 
 ```sh
 consumer=$(mktemp -d)
@@ -25,7 +25,7 @@ full published commit (identical for both dependencies):
 ```blood
 Package {
     name: "observation", version: "0.1.0", entry: "observation.main",
-    toolchain: "0.0.29", caps: [.Scheduler, .Stdio],
+    toolchain: "0.0.30", caps: [.Scheduler, .Stdio],
     deps: [
         Dep { name: "vasweft_identity", source: .Git { url: "REPOSITORY_URL", rev: "PUBLISHED_COMMIT", path: "packages/vasweft-identity" }, caps: [] },
         Dep { name: "vasweft_topology", source: .Git { url: "REPOSITORY_URL", rev: "PUBLISHED_COMMIT", path: "packages/vasweft-topology" }, caps: [.Scheduler] }

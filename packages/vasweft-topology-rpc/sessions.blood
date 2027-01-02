@@ -1,0 +1,151 @@
+namespace vasweft_topology_rpc
+
+/// Optional publication of the observer's already-owned sessions. No extra
+/// connection owners, tasks, heartbeats or network work under the table lock.
+/// The application joins its observer and callers before closing this table.
+priv linear struct Published {
+    slot: u64,
+    peer: vasweft_topology.Peer<std.sys.SocketAddr>,
+    session: vasweft_rpc.client.SessionRef
+}
+@sealed pub struct Sessions {
+    priv enabled: bool,
+    priv entries: std.sync.Mutex<Vec<Published>>,
+    priv driver: std.sync.Semaphore
+}
+pub fn sessions(enabled: bool = true) -> Sessions {
+    Sessions { enabled, entries: std.sync.Mutex.new(Vec.new<Published>()), driver: std.sync.Semaphore.new(1) }
+}
+priv fn release_entry(move entry: Published) {
+    let Published { slot: _, peer: _, session } = move entry
+    vasweft_rpc.client.SessionRef.release(move session)
+}
+pub fn Sessions.close(move s: Sessions) {
+    let Sessions { enabled: _, entries, driver: _ } = move s
+    std.Vec.drain_with(std.sync.Mutex.into_inner(move entries), release_entry)
+}
+/// Only the single running observer publishes; its joined slot owns removal.
+priv fn publish(s: Sessions, slot: u64, peer: vasweft_topology.Peer<std.sys.SocketAddr>, session: vasweft_rpc.client.SessionRef) {
+    if !s.enabled { return }
+    s.entries.with { mut entries => entries.push(Published { slot, peer: peer.clone(), session: session.retain() }) }
+}
+priv fn withdraw(s: Sessions, slot: u64) {
+    let retired: Option<Published> = s.entries.with { mut entries =>
+        let .Some(i) = entries.find_index(|e| e.slot == slot) else { return .None }
+        try entries.swap_remove(i)
+    }
+    if (move retired) is .Some(entry) { release_entry(move entry) }
+}
+priv fn lookup(s: Sessions, peer: vasweft_topology.Peer<std.sys.SocketAddr>) -> Option<vasweft_rpc.client.SessionRef> {
+    s.entries.with { mut entries =>
+        for i in 0..entries.len_linear() {
+            if entries[i].peer.name == peer.name && entries[i].peer.locator == peer.locator { return .Some(entries[i].session.retain()) }
+        }
+        .None
+    }
+}
+/// Only Closed from an application call is proof that its writer never
+/// started. A peer-completed rejection, timeout, uncertainty or changed
+/// incarnation is NOT replay permission. The one-shot fallback still checks
+/// the original exact endpoint and consumes the original deadline.
+priv fn invoke_retained(session: vasweft_rpc.client.SessionRef, peer: vasweft_topology.Peer<std.sys.SocketAddr>, local: vasweft_identity.reference.Identity, endpoint: vasweft_identity.reference.Endpoint, payload: [u8], until: vasweft_service.Deadline) -> vasweft_service.Outcome needs { std.sys.Net, std.tasks.Tasks } {
+    let result = session.with { running =>
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_bytes(payload)
+        running.invoke(endpoint, move bytes, until)
+    }
+    if !(result is .RejectedBeforeAdmission { cause: .Closed }) { return result }
+    vasweft_rpc.client.invoke_exact(native_peer(peer), local, endpoint, payload, until)
+}
+/// Exact calls use an observed session or one fresh sequential exchange.
+pub fn Sessions.invoke(s: Sessions, r: vasweft_topology.Route<std.sys.SocketAddr>, local: vasweft_identity.reference.Identity, payload: [u8], until: vasweft_service.Deadline) -> vasweft_service.Outcome needs { std.sys.Net, std.tasks.Tasks } {
+    let retained = lookup(s, r.peer)
+    if (move retained) is .Some(session) {
+        defer vasweft_rpc.client.SessionRef.release(move session)
+        return invoke_retained(session, r.peer, local, r.endpoint, payload, until)
+    }
+    invoke(r, local, payload, until)
+}
+/// Explicit peer selection need not depend on catalog availability. Preserve
+/// connect/resolve/invoke stage distinctions for the forwarding application.
+/// After resolution, even a proven-unsent call keeps the selected generation.
+pub fn Sessions.call_named(s: Sessions, peer: vasweft_topology.Peer<std.sys.SocketAddr>, local: vasweft_identity.reference.Identity, name: str, payload: [u8], until: vasweft_service.Deadline) -> std.Result<vasweft_rpc.client.NamedResult, vasweft_service.Rejection> needs { std.sys.Net, std.tasks.Tasks } {
+    if payload.len() > vasweft_service.MAX_PAYLOAD { return .Ok(.NotResolved(.Invalid)) }
+    let retained = lookup(s, peer)
+    let owner: Option<vasweft_identity.reference.Identity> = .None
+    if (move retained) is .Some(session) {
+        defer vasweft_rpc.client.SessionRef.release(move session)
+        owner = .Some(session.with(|running| running.peer_claim()))
+        match session.with(|running| running.resolve_endpoint(name, until)) {
+            .Ok(endpoint) => { return .Ok(.Invoked(invoke_retained(session, peer, local, endpoint, payload, until))) },
+            .Err(.Closed) => {}, // Only read-only resolution was attempted.
+            .Err(cause) => { return .Ok(.NotResolved(cause)) }
+        }
+    }
+    let connection = native_peer(peer).connect(local, until)?
+    if owner is .Some(expected) && connection.peer_claim() != expected {
+        connection.close()
+        return .Err(.Stale)
+    }
+    .Ok(connection.call_named(name, payload, until))
+}
+
+priv layer RecoveryEcho(n: vasweft_service.Node<vasweft_service.Direct>): vasweft_service.Remote {
+    fn identity() -> vasweft_identity.reference.Identity { n.identity() }
+    fn resolve(name: str) -> Option<vasweft_identity.reference.Endpoint> { n.resolve(name) }
+    fn invoke(endpoint: vasweft_identity.reference.Endpoint, payload: [u8], _until: vasweft_service.Deadline) -> vasweft_service.Outcome {
+        n.invoke(endpoint, payload, { _binding, _name, _generation, data =>
+            let bytes = std.bytes.Bytes.new()
+            bytes.push_bytes(data)
+            vasweft_service.completed(move bytes)
+        })
+    }
+}
+priv fn recovery_peer(n: vasweft_service.Node<vasweft_service.Direct>, listener: std.os.Fd, count: u64) needs { std.sys.Net, std.tasks.Tasks } {
+    provide { RecoveryEcho(n), vasweft_service.Catalog.Disabled } {
+        for _ in 0..count {
+            let accepted: Option<std.os.Fd> = try std.sys.Net.accept(listener)
+            if (move accepted) is .Some(fd) {
+                let _result: Option<vasweft_rpc.SessionEnd> = try vasweft_rpc.serve_connection(move fd, .Expected("caller"), vasweft_rpc.Limits {})
+            }
+        }
+    }
+}
+@tag("rpc_contract")
+@timeout(ms: 15000)
+test "retired observed session recovers only unsent work with original identity" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let first = vasweft_identity.reference.Identity { name: "server", incarnation: vasweft_identity.reference.Incarnation { high: 1, low: 1 } }
+        let second = vasweft_identity.reference.Identity { name: "server", incarnation: vasweft_identity.reference.Incarnation { high: 1, low: 2 } }
+        let local = vasweft_identity.reference.Identity { name: "caller", incarnation: vasweft_identity.reference.Incarnation { high: 1, low: 3 } }
+        let a = vasweft_service.node<vasweft_service.Direct>(first, 1, vasweft_service.Limits { executions: 1, watchers: 0 })?
+        defer vasweft_service.Node.close(move a)
+        let al = a.register("echo", vasweft_service.Direct {})?
+        defer vasweft_service.EndpointLease.retire(move al)
+        let b = vasweft_service.node<vasweft_service.Direct>(second, 1, vasweft_service.Limits { executions: 1, watchers: 0 })?
+        defer vasweft_service.Node.close(move b)
+        let bl = b.register("echo", vasweft_service.Direct {})?
+        defer vasweft_service.EndpointLease.retire(move bl)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let peer = vasweft_topology.Peer<std.sys.SocketAddr> { name: "server", locator: std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?) }
+        let routes = sessions()
+        defer Sessions.close(move routes)
+        let .Some(endpoint) = a.resolve("echo") else { assert false; return }
+        let route = vasweft_topology.Route<std.sys.SocketAddr> { peer: peer.clone(), endpoint }
+        scope {
+            let server = fork { recovery_peer(a, listener, 3); recovery_peer(b, listener, 2) }
+            defer std.tasks.Task.cancel(move server)
+            let c = vasweft_rpc.client.connect(peer.locator, local, peer.name, vasweft_rpc.client.deadline(2000))?
+            // Deliberately retain the retired publication to exercise the
+            // race between transport shutdown and observer withdrawal.
+            vasweft_rpc.client.Connection.with_running(move c) { retained => publish(routes, 0, peer, retained) }
+            let exact = routes.invoke(route, local, [42u8], vasweft_rpc.client.deadline(2000))
+            assert exact is .Confirmed { payload } && payload.view_of() == [42u8]
+            let named = routes.call_named(peer, local, "echo", [43u8], vasweft_rpc.client.deadline(2000))
+            assert named is .Ok(.Invoked(.Confirmed { payload })) && payload.view_of() == [43u8]
+            assert routes.call_named(peer, local, "echo", [], vasweft_rpc.client.deadline(2000)) is .Err(.Stale)
+            assert routes.invoke(route, local, [], vasweft_rpc.client.deadline(2000)) is .RejectedBeforeAdmission { cause: .Stale }
+        }
+    }
+}

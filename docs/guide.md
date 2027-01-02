@@ -46,7 +46,7 @@ native RPC. Only the actual network adapters select transport.
 
 ## Build and acceptance
 
-Pin Blood 0.0.29 (Linux #60aab0c7, Windows #1d5852f2, store #0a10e4f8).
+Pin Blood 0.0.30 (Linux #b47e811c, Windows #29ac5249, store #0a10e4f8).
 From the workspace root, with Clang and the installed toolchain:
 
 ```sh
@@ -124,7 +124,7 @@ and `vasweft_execution` APIs, no Vasweft application code. It distinguishes
 application rejection from admission rejection, selects one fresh replacement
 on exhausted budget, and never replays work. The build lane constructs and
 runs this consumer from a fresh source workspace, with Scheduler and application
-Stdio only. See the recipe for Blood 0.0.29's local path dependency constraints.
+Stdio only. See the recipe for Blood 0.0.30's local path dependency constraints.
 
 [`examples/bindings`](../examples/bindings/README.md) is an independent, network-
 and actor-free consumer of `vasweft_identity` and `vasweft_service`. It uses
@@ -292,7 +292,17 @@ The topology application enables the catalog service; `watch` and `discover`
 select `vasweft_topology_rpc` to observe configured TCP peers.
 The same generic observation state, journal, selection and driver are usable
 with local or other application-defined locators. The adapter owns TCP
-connection classification, catalog watches and retry policy.
+connection classification, catalog watches and retry policy. A host may select
+`Sessions` to publish its continuous observer's existing multiplexed sessions
+after accepted catalog observation. Calls share those sessions; no second pool
+or heartbeat is started. Exact route calls still fence the selected incarnation
+and generation. When a retained session proves a call was unsent (`Closed`),
+one fresh direct exchange may attempt the same endpoint within the original
+deadline. Named forwarding can repeat read-only resolution on a fresh stream
+only against the same claimed incarnation while recovering a closed session.
+Uncertain invocations are never replayed. Unavailable publications select the
+existing one-shot path; the observer owns reconnect and withdrawal. Join the
+observer and callers before closing `Sessions`.
 `Topology.issue`/`apply` fence attempts to their originating owner,
 configuration epoch and issuance order. `with_driver` and `drive_slot` scope
 one driver and one active callback per slot; retarget cancels and joins before
@@ -501,14 +511,18 @@ owned socket/session cleanup and before accept-slot reuse; keep it bounded
 because it executes synchronously. `serve` selects `Quiet`. No additional
 observer task, queue, peer text or application outcome is implied.
 For multiplexing consume the client connection using
-`vasweft_rpc.client.Connection.with_running(move connection) { running => ... }`,
+`vasweft_rpc.client.Connection.with_running(move connection) { retained => ... }`,
 which transfers the linear socket to a single pump. Reader, writer and
 oldest-in-flight monitor share its scope; retirement closes admission, completes
 started unresolved tickets as interruption, rejects unstarted reservations
 as locally not sent, discards queued frames and joins pump tasks
 before the owner closes the socket, even if the borrowing callback continues.
-The enclosing scope joins the pump before disposing session state. The callback borrows the sealed `Session`; `peer_claim()` returns
-a value copy of the unauthenticated logical routing identity. Pump start, stop and session disposal are private. An unused
+The callback borrows a sealed `SessionRef`; `retained.with { running => ... }`
+borrows the underlying `Session`. Explicit `retain` and `release` share only
+request state, not the connection owner. The scope always joins and stops the
+pump before returning; a retained retired session rejects new admissions.
+`peer_claim()` returns a value copy of the unauthenticated logical routing
+identity. Pump start, stop and final state disposal remain private. An unused
 connection can be consumed by `Connection.close`. The callback must consume or
 transfer its independently owned tickets and return failures as values. A
 pending transferred ticket returns uncertainty after possible write start,

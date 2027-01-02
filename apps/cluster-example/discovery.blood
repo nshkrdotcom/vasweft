@@ -35,11 +35,11 @@ pub fn peers(args: Vec<str>, first: u64) -> Option<Vec<vasweft_topology.Peer<std
 priv fn freshness() -> vasweft_topology.Freshness {
     .Within { now_ns: std.perf.now_ns(), max_age_ns: 3000000000u64 }
 }
-pub fn route(local: vasweft_identity.reference.Identity, topology: vasweft_topology.Topology<std.sys.SocketAddr>, service: str, payload: [u8], deadline: vasweft_service.Deadline) -> vasweft_service.Outcome needs { std.sys.Net, std.tasks.Tasks } {
+pub fn route(routes: vasweft_topology_rpc.Sessions, local: vasweft_identity.reference.Identity, topology: vasweft_topology.Topology<std.sys.SocketAddr>, service: str, payload: [u8], deadline: vasweft_service.Deadline) -> vasweft_service.Outcome needs { std.sys.Net, std.tasks.Tasks } {
     if !vasweft_identity.reference.valid_name(service) || service == "route" || service == "job" || service == "relay" { return vasweft_service.rejected(.Invalid) }
     let views = topology.snapshot()
     match vasweft_topology.unique(views, service, freshness()) {
-        .Unique(found) => vasweft_topology_rpc.invoke(found, local, payload, deadline),
+        .Unique(found) => routes.invoke(found, local, payload, deadline),
         .Missing => vasweft_service.rejected(.Missing),
         .Ambiguous => vasweft_service.application_error(worker_projection.bytes("ambiguous service")),
         .Incomplete => vasweft_service.rejected(.Unavailable)

@@ -1772,16 +1772,37 @@ class RuntimeEnvelope(unittest.TestCase):
                 # Explicit watch progress just before submission; the entire
                 # 2400ms call now fits within the next 3000ms watch budget.
                 confirm_watch()
-                sock.sendall(self.runtime_request(inc, 4, 2, b"relay", gen, b"route echo value", budget=2400))
-                with self.oracle_session(listener, delay=0.35) as last:
-                    req = recv_frame(last, 4)
-                    self.assertEqual(req[:36] + req[44:], b"VW\x02\x04" + u64(1) + bytes(range(16)) + u64(7) + u16(4) + b"echo" + b"value")
+                # Repeated routed calls share the already-observed stream;
+                # watches and calls retain their own correlation IDs.
+                for outer_id, payload in ((2, b"value"), (3, b"next"), (4, b"lost")):
+                    sock.sendall(self.runtime_request(inc, 4, outer_id, b"relay", gen, b"route echo " + payload, budget=2400))
+                    while True:
+                        readable = select.select([observation, listener], [], [], 4)[0]
+                        self.assertTrue(readable, "forwarded call did not arrive")
+                        self.assertNotIn(listener, readable, "forwarding dialed instead of reusing observation")
+                        req = recv_frame(observation, 4)
+                        if req[:4] == b"VW\x02\x09":
+                            self.oracle_reply(observation, req, payload=b"VW\x02\x0a" + u64(7))
+                            continue
+                        break
+                    self.assertEqual(req[:4] + req[12:36] + req[44:], b"VW\x02\x04" + bytes(range(16)) + u64(7) + u16(4) + b"echo" + payload)
+                    self.assertGreater(int.from_bytes(req[4:12], "big"), 1)
                     remaining = int.from_bytes(req[36:44], "big")
-                    self.assertTrue(0 < remaining <= 2100, remaining)
-                    self.oracle_reply(last, req, generation=7, payload=b"value")
-                    assert_socket_closed(self, last)
-                self.assertEqual(recv_frame(sock, 4), b"VW\x02\x05" + u64(2) + b"\x00" + u64(gen) + b"value")
-                print(f"forwarded remaining duration: 2400 -> {remaining} ms", flush=True)
+                    self.assertTrue(0 < remaining <= 2400, remaining)
+                    if payload == b"lost":
+                        # The oracle received an invocation. EOF cannot prove
+                        # it did not execute. A replacement may observe but
+                        # must not replay this request.
+                        observation.shutdown(socket.SHUT_RDWR)
+                        self.assertEqual(recv_frame(sock, 4), b"VW\x02\x05" + u64(outer_id) + b"\x05" + u64(0))
+                        with self.oracle_session(listener) as replacement:
+                            request = recv_frame(replacement, 4)
+                            self.assertEqual(request[:4], b"VW\x02\x07")
+                        break
+                    self.oracle_reply(observation, req, generation=7, payload=payload)
+                    self.assertEqual(recv_frame(sock, 4), b"VW\x02\x05" + u64(outer_id) + b"\x00" + u64(gen) + payload)
+                    self.assertFalse(select.select([listener], [], [], 0)[0])
+                print(f"forwarded remaining duration: 2400 -> {remaining} ms; retained observation stream", flush=True)
 
     def test_client_retires_lost_reply_and_partial_frame(self):
         for partial in (False, True):
@@ -1863,13 +1884,12 @@ class RuntimeEnvelope(unittest.TestCase):
             watch = recv_frame(repaired, 4)
             self.assertEqual(watch[:4], b"VW\x02\x09")
             caller.sendall(self.runtime_request(inc, 4, 3, b"route", gen, b"echo recovered", budget=2000))
-            with self.oracle_session(listener) as call:
-                request = recv_frame(call, 4)
-                self.assertEqual(request[:4], b"VW\x02\x04")
-                self.assertEqual(request[12:36], bytes(range(16)) + u64(1))
-                self.assertTrue(request.endswith(b"echo" + b"recovered"))
-                self.oracle_reply(call, request, generation=1, payload=b"recovered")
-                assert_socket_closed(self, call)
+            request = recv_frame(repaired, 4)
+            self.assertEqual(request[:4], b"VW\x02\x04")
+            self.assertEqual(request[12:36], bytes(range(16)) + u64(1))
+            self.assertTrue(request.endswith(b"echo" + b"recovered"))
+            self.oracle_reply(repaired, request, generation=1, payload=b"recovered")
+            self.assertFalse(select.select([listener], [], [], 0)[0], "repaired route opened a separate stream")
             self.assertEqual(recv_frame(caller, 4), b"VW\x02\x05" + u64(3) + b"\x00" + u64(gen) + b"recovered")
 
     def test_one_shot_discovery_is_fenced_and_spends_route_deadline(self):

@@ -13,8 +13,8 @@
   "license": "MIT",
   "icon": "https://raw.githubusercontent.com/nshkrdotcom/vasweft/main/assets/vasweft-icon.png",
   "blood": {
-    "testedVersions": ["0.0.29"],
-    "notes": "Workspace pins Blood 0.0.29; other compiler versions are not established. Tested on Linux x86-64 (Ubuntu WSL2)."
+    "testedVersions": ["0.0.30"],
+    "notes": "Workspace pins Blood 0.0.30; other compiler versions are not established. Tested on Linux x86-64 (Ubuntu WSL2)."
   },
   "platforms": ["linux"],
   "maturity": "experimental",
@@ -30,7 +30,7 @@
   ],
   "maintainers": [{ "github": "nshkrdotcom" }],
   "usage": {
-    "summary": "From the workspace root on Linux, install Blood 0.0.29 and Clang 16 or newer. Python 3 runs the independent wire tests; live acceptance additionally needs Erlang/OTP and Elixir.",
+    "summary": "From the workspace root on Linux, install Blood 0.0.30 and Clang 16 or newer. Python 3 runs the independent wire tests; live acceptance additionally needs Erlang/OTP and Elixir.",
     "commands": [
       { "label": "Build, check, test and lint", "command": "bash scripts/build.sh" },
       { "label": "Independent socket tests", "command": "python3 tests/wire.py" },

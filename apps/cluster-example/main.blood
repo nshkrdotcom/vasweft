@@ -71,10 +71,12 @@ priv fn host(name: str, address: std.sys.SocketAddr, move peers: Vec<vasweft_top
     let listener = std.sys.Net.listen(address, std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener)?
-    serve_host(n, topology, listener, port, move peers, has_peers, has_ledger, managed, drain_ms)?
+    let routes = vasweft_topology_rpc.sessions(has_peers)
+    defer vasweft_topology_rpc.Sessions.close(move routes)
+    serve_host(n, topology, routes, listener, port, move peers, has_peers, has_ledger, managed, drain_ms)?
 }
 
-priv fn serve_host(n: vasweft_service.Node<cluster_example.services.Binding>, topology: vasweft_topology.Topology<std.sys.SocketAddr>, listener: std.os.Fd, port: u16, move peers: Vec<vasweft_topology.Peer<std.sys.SocketAddr>>, has_peers: bool, has_ledger: bool, managed: bool, drain_ms: Option<u32>) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { vasweft_service.Error, vasweft_rpc.Error, std.sys.IoError } {
+priv fn serve_host(n: vasweft_service.Node<cluster_example.services.Binding>, topology: vasweft_topology.Topology<std.sys.SocketAddr>, routes: vasweft_topology_rpc.Sessions, listener: std.os.Fd, port: u16, move peers: Vec<vasweft_topology.Peer<std.sys.SocketAddr>>, has_peers: bool, has_ledger: bool, managed: bool, drain_ms: Option<u32>) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { vasweft_service.Error, vasweft_rpc.Error, std.sys.IoError } {
     let local = n.identity()
     let carriers = std.tasks.Tasks.carrier_limit()
     let width = std.tasks.Tasks.width()
@@ -82,7 +84,7 @@ priv fn serve_host(n: vasweft_service.Node<cluster_example.services.Binding>, to
     std.sys.Stdio.write_err_bytes(std.bytes.of_str("host ${local.name}: carriers=$carriers width=$width configured-peers=$count\n").view_of())?
     let ready = std.sync.Channel.new<bool>(1)
     defer { ready.close(); std.sync.Channel.release(move ready) }
-    provide { cluster_example.services.Services(n, managed, move local, move peers, topology), Catalog(n) } {
+    provide { cluster_example.services.Services(n, managed, move local, move peers, topology, routes), Catalog(n) } {
         scope {
             let worker = fork { if has_ledger { run_ledger(n, ready, managed) } }
             defer std.tasks.Task.cancel(move worker)
@@ -90,7 +92,7 @@ priv fn serve_host(n: vasweft_service.Node<cluster_example.services.Binding>, to
                 let result = ready.recv_timeout(5000000000)
                 if !result.is_ok() || !(result is .Ok(true)) { fail vasweft_service.Error.Configuration }
             }
-            let observer = fork { if has_peers { vasweft_topology_rpc.run(topology, n.identity())? } }
+            let observer = fork { if has_peers { vasweft_topology_rpc.run(topology, n.identity(), routes)? } }
             defer std.tasks.Task.cancel(move observer)
             if has_peers { let _ = topology.await_initial(5000) }
             std.sys.Stdio.write_out("ready:$port\n")?
