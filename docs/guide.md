@@ -432,11 +432,18 @@ writer-proven expiry or retirement before transmission is
 transmission or while proof is absent remains `Uncertain { cause: Deadline/Interrupted }`.
 A received `Unknown` maps to `Uncertain { cause: Remote }`. Raw operation,
 correlation ID and wire-response access are private to the client. Grouped
-`Session.invoke_arrivals` consumes an owned vector of exact `Call` values and
-reports typed outcomes with original input indices, in arrival order followed
-by unresolved entries. A group rejected before enqueue sends nothing. Exact
-reference, payload and deadline checks are shared by direct, individual and
-grouped paths. No synthetic wire response represents a local failure.
+`Session.invoke_arrivals(calls, until, consume)` consumes an owned vector of
+exact `Call` values and calls the consumer with each typed `Arrival` as soon as
+it is available, using the original input index. The caller's task runs the
+consumer outside the session lock; there is no collector task or accumulated
+reply vector. It returns the number delivered. Return `false` from the consumer
+to stop delivery; remaining operations may still execute and retain correlation.
+If collection reaches the original deadline or is interrupted, unresolved
+indices receive conservative `Uncertain` outcomes unless delivery stops early.
+Time spent consuming does not renew the submission deadline. A group rejected
+before enqueue sends nothing and calls no consumer. Exact reference, payload
+and deadline checks are shared by direct, individual and grouped paths. No
+synthetic wire response represents a local failure.
 `Session.resolve_endpoints` internally correlates replies and returns exact
 references in input order only when every resolution succeeds. The sole writer marks each pending ID
 started under the admission lock before its first possible write. A reply

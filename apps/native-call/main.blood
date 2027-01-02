@@ -62,9 +62,16 @@ priv fn call_session(session: vasweft_rpc.client.Session, args: Vec<str>, until:
     if args[0] == "arrivals" {
         let calls = Vec.new<vasweft_rpc.client.Call>()
         for i in 0..count { calls.push(vasweft_rpc.client.Call { endpoint: refs[i].clone(), payload: std.bytes.Bytes.from_vec(std.bytes.of_str(args[5 + 2 * i])) }) }
-        let .Ok(results) = session.invoke_arrivals(move calls, until) else { return 3 }
-        for item in results { std.sys.Stdio.write_out("${item.index} ")?; show(item.outcome)? }
-        return 0
+        let output_ok = true
+        let .Ok(delivered) = session.invoke_arrivals(move calls, until, { item =>
+            let printed: Option<()> = try {
+                std.sys.Stdio.write_out("${item.index} ")?
+                show(item.outcome)?
+            }
+            output_ok = printed.is_some()
+            output_ok
+        }) else { return 3 }
+        return if output_ok && delivered == count { 0 } else { 1 }
     }
     // Independently reserve each call before waiting in input order. The
     // owning session overlaps them without a task and waiter per submission.

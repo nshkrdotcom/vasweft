@@ -61,7 +61,7 @@ priv fn cancelled_caller(s: Session, ref: vasweft_identity.reference.Endpoint) -
         }
         let batch = Vec.new<Call>()
         batch.push(one_byte(ref, 7))
-        let raw = s.invoke_arrivals(move batch, deadline(2000))
+        let raw = s.invoke_arrivals(move batch, deadline(2000), |_| false)
         std.tasks.scope_cancelled() && request is .RejectedBeforeAdmission { cause: .Cancelled } &&
             named is .RejectedBeforeAdmission { cause: .Cancelled } && rejected && raw is .Err(.Cancelled) &&
             s.catalog(deadline(2000)) is .Err(.Cancelled)
@@ -89,7 +89,7 @@ priv fn exercise(s: Session, entered: std.sync.Channel<u8>, first: std.sync.Chan
     let invalid_result = match move s.submit(one_byte(invalid, 7), deadline(2000)) { .Ok(t) => { t.abandon(); false }, .Err(cause) => cause == .Invalid }
     let batch = Vec.new<Call>()
     batch.push(one_byte(ref, 7)); batch.push(one_byte(stale, 7))
-    if !(stale_result && invalid_result && s.invoke_arrivals(move batch, deadline(2000)) is .Err(.Stale)) { return false }
+    if !(stale_result && invalid_result && s.invoke_arrivals(move batch, deadline(2000), |_| false) is .Err(.Stale)) { return false }
     if !(s.state.with { mut state => state.next == before_submit && state.pending.is_empty_linear() }) { return false }
     let expired = vasweft_service.deadline_at(0, 1)
     let before = s.state.with { mut state => state.next }
@@ -135,7 +135,26 @@ priv fn exercise(s: Session, entered: std.sync.Channel<u8>, first: std.sync.Chan
             std.tasks.sleep(std.time.millis(1))?
         }
     } }
-    deadline && retained && reclaimed.is_some()
+    if !(deadline && retained && reclaimed.is_some()) { return false }
+    // Consume the fast completion while the slow handler is still gated.
+    // Stopping delivery must not remove the slow request's correlation.
+    let batch = Vec.new<Call>()
+    batch.push(one_byte(ref, 1)); batch.push(one_byte(ref, 3))
+    let start_id = s.state.with { mut state => state.next }
+    let fast_seen = false
+    let delivered = s.invoke_arrivals(move batch, vasweft_rpc.client.deadline(8000), { item =>
+        fast_seen = item.index == 1 && item.outcome is .Confirmed { payload } && payload.view_of() == [3u8] && entered.recv_timeout(2000000000) is .Ok(1u8)
+        false
+    })
+    let still_pending = s.state.with { mut state => state.pending.find_index(|p| p.id == start_id && p.started).is_some() }
+    let _ = first.try_send(true)
+    let cleared: Option<()> = try { with_timeout(std.time.millis(2000)) {
+        while (s.state.with { mut state => state.pending.find_index(|p| p.id == start_id).is_some() }) {
+            std.tasks.sleep(std.time.millis(1))?
+        }
+    } }
+    delivered is .Ok(1u64) && fast_seen && still_pending && cleared.is_some() &&
+        s.invoke(ref, std.bytes.Bytes.new(), vasweft_rpc.client.deadline(2000)) is .Confirmed { payload: _ }
 }
 
 // Transfer only the independently owned completion, not the session. It

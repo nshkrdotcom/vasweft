@@ -410,47 +410,54 @@ priv fn call_outcome(result: std.Result<vasweft_rpc.message.Response, WaitFailur
         .Err(.Uncertain(cause)) => vasweft_service.uncertain(cause)
     }
 }
-priv struct Group { first: u64, entries: Vec<Completion> }
-/// Reserve the complete group atomically. Return actual completions in
-/// arrival order, then unresolved entries. No extra per-operation tasks.
-priv fn group(s: Session, ops: Vec<Operation>, until: vasweft_service.Deadline) -> std.Result<Group, vasweft_service.Rejection> {
+/// Reserve the complete group atomically, delivering actual completions as
+/// they become available. False stops delivery (not execution). Abandoned
+/// entries retain correlation until a reply, proof of non-send or retirement.
+priv fn group(s: Session, ops: Vec<Operation>, until: vasweft_service.Deadline, consume: (u64, Completion) -> bool from { consume }) -> std.Result<u64, vasweft_service.Rejection> {
     let count = ops.len()
-    let completions = std.sync.Channel.new<Completion>(s.capacity)
+    let completions = std.sync.Channel.new<Completion>(count)
     defer { completions.close(); std.sync.Channel.release(move completions) }
     let first = enqueue(s, ops, completions, until)?
-    let entries = Vec.new<Completion>()
+    let seen = Vec.new<bool>()
+    for _ in 0..count { seen.push(false) }
+    let delivered = 0u64
     let cause = vasweft_service.Uncertainty.Deadline
     for _ in 0..count {
         let received = completions.recv_timeout(until.remaining_ns(std.perf.now_ns()))
         match move received {
-            .Ok(completion) => entries.push(completion.clone()),
+            .Ok(completion) => {
+                let index = completion_id(completion) - first
+                seen[index] = true
+                delivered += 1
+                if !consume(index, completion) { return .Ok(delivered) }
+            },
             .Err(.Timeout) => { if std.tasks.scope_cancelled() { cause = .Interrupted }; break },
             .Err(.Closed) => { cause = .Interrupted; break }
         }
     }
     for i in 0..count {
-        if entries.find_index(|entry| completion_id(entry) == first + i).is_none() {
-            entries.push(Completion.Unresolved(first + i, cause))
+        if !seen[i] {
+            delivered += 1
+            if !consume(i, Completion.Unresolved(first + i, cause)) { return .Ok(delivered) }
         }
     }
-    .Ok(Group { first, entries })
+    .Ok(delivered)
 }
-/// A call outcome with its original input index, in completion arrival order
-/// (unresolved entries follow). Group rejection occurs before any send.
+/// A call outcome with its original input index. The consumer runs on the
+/// calling task, outside the session lock. Return false to stop consuming;
+/// the number returned includes that outcome. No deadline renewal, remote
+/// cancellation or replay. Admission failure calls no consumer.
 pub struct Arrival { pub index: u64, pub outcome: vasweft_service.Outcome }
-pub fn Session.invoke_arrivals(s: Session, move calls: Vec<Call>, until: vasweft_service.Deadline) -> std.Result<Vec<Arrival>, vasweft_service.Rejection> {
+pub fn Session.invoke_arrivals(s: Session, move calls: Vec<Call>, until: vasweft_service.Deadline, consume: Arrival -> bool from { consume }) -> std.Result<u64, vasweft_service.Rejection> {
     if calls.is_empty() || calls.len() > s.capacity { return .Err(.Invalid) }
     let ops = Vec.new<Operation>()
     for request in calls {
         if call_rejection(s.remote, request.endpoint, request.payload.len(), until) is .Some(cause) { return .Err(cause) }
     }
     std.Vec.drain_with(move calls, |move request| { ops.push(call_op(move request)) })
-    let grouped = group(s, ops, until)?
-    let results = Vec.new<Arrival>()
-    for entry in grouped.entries {
-        results.push(Arrival { index: completion_id(entry) - grouped.first, outcome: call_outcome(completion_result(entry)) })
-    }
-    .Ok(results)
+    group(s, ops, until, { index, entry =>
+        consume(Arrival { index, outcome: call_outcome(completion_result(entry)) })
+    })
 }
 
 priv fn endpoint_for(owner: vasweft_identity.reference.Identity, name: str, response: vasweft_rpc.message.Response) -> Option<vasweft_identity.reference.Endpoint> {
@@ -518,13 +525,24 @@ pub fn Session.resolve_endpoints(s: Session, names: Vec<str>, until: vasweft_ser
         if !vasweft_identity.reference.valid_name(name) { return .Err(.Invalid) }
         ops.push(resolve_for(s.remote, name))
     }
-    let grouped = group(s, ops, until)?
+    let resolved = Vec.new<Option<vasweft_identity.reference.Endpoint>>()
+    for _ in 0..names.len() { resolved.push(.None) }
+    let failure: Option<vasweft_service.Rejection> = .None
+    let _ = group(s, ops, until, { index, entry =>
+        match control_result(completion_result(entry)) {
+            .Ok(reply) => {
+                let endpoint = endpoint_for(s.remote, names[index], reply)
+                if endpoint.is_none() { failure = .Some(.InvalidReply); false }
+                else { resolved[index] = endpoint; true }
+            },
+            .Err(cause) => { failure = .Some(cause); false }
+        }
+    })?
+    if failure is .Some(cause) { return .Err(cause) }
     let refs = Vec.new<vasweft_identity.reference.Endpoint>()
-    for i in 0..names.len() {
-        let .Some(j) = grouped.entries.find_index(|entry| completion_id(entry) == grouped.first + i) else { return .Err(.InvalidReply) }
-        let reply = control_result(completion_result(grouped.entries[j]))?
-        let .Some(ref) = endpoint_for(s.remote, names[i], reply) else { return .Err(.InvalidReply) }
-        refs.push(ref)
+    for endpoint in resolved {
+        let .Some(ref) = endpoint else { return .Err(.InvalidReply) }
+        refs.push(ref.clone())
     }
     .Ok(refs)
 }
