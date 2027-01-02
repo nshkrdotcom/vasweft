@@ -88,7 +88,7 @@ priv fn replacement_contract() -> bool needs { std.tasks.Tasks } {
         scope {
             // Always open the handler gate before joining this scope, even
             // if an assertion below fails. The admitted message is real.
-            let active = fork { typed_worker.request(old, typed_worker.Operation.Put { key: "key", value: "old" }, 2000000000) }
+            let active = fork { typed_worker.request(old, typed_worker.Operation.Put { key: "key", value: std.bytes.Bytes.from_vec(std.bytes.of_str("old")) }, 2000000000) }
             let running = entered.recv_timeout(1000000000) is .Ok(true)
             let pending = !(slot.replace(pool, n, "ledger", 20) ?? false)
             let absent = n.resolve("ledger").is_none() && n.admit(reference, |_binding| true) is .Err(.Stale)

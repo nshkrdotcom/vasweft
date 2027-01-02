@@ -1,11 +1,11 @@
 namespace pooled_worker
 
 priv fn store(r: pulse.Ref<typed_worker.Command>, value: str) -> bool {
-    typed_worker.request(r, typed_worker.Operation.Put { key: "key", value: value.clone() }, 2000000000) is .Answer(.Stored)
+    typed_worker.request(r, typed_worker.Operation.Put { key: "key", value: std.bytes.Bytes.from_vec(std.bytes.of_str(value)) }, 2000000000) is .Answer(.Stored)
 }
 priv fn read(r: pulse.Ref<typed_worker.Command>, expected: str) -> bool {
     match typed_worker.request(r, typed_worker.Operation.Read("key"), 2000000000) {
-        .Answer(.Found(v)) => v == expected,
+        .Answer(.Found(v)) => v.view_of() == std.bytes.of_str(expected).view_of(),
         _ => false
     }
 }

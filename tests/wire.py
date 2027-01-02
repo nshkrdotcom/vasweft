@@ -2251,12 +2251,23 @@ class FederatedRuntime(ProjectionFixture):
             self.assertEqual(found, native_reply(1, gen, b""))
             ref = b"VW\x01\x06" + inc + u16(9) + b"federated" + u16(6) + b"ledger" + u64(gen)
             self.assertEqual(projected("resolve", b"a", b"ledger"), projected_reply(b"a", "resolved", ref))
-            self.assertEqual(projected("call", b"b", ref, b"put cross projected"), projected_reply(b"b", "ok", b"stored"))
+            # Exercise opaque binary values (including invalid UTF-8) through
+            # the same typed state, in both projection directions.
+            projected_value = bytes(range(256)) * 16
+            native_value = b"\x00\xff \n\x80native"
+            self.assertEqual(projected("call", b"b", ref, b"put cross " + projected_value), projected_reply(b"b", "ok", b"stored"))
             native.sendall(request(4, 2, gen, b"get cross"))
-            self.assertEqual(recv_frame(native, 4), native_reply(2, gen, b"projected"))
-            native.sendall(request(4, 3, gen, b"put cross native"))
+            self.assertEqual(recv_frame(native, 4), native_reply(2, gen, projected_value))
+            reader = subprocess.run([str(BIN / "native-call"), "call", "reader", "federated",
+                                     f"127.0.0.1:{self.native_port}", "ledger", "get cross"],
+                                    capture_output=True, timeout=8)
+            self.assertEqual(reader.returncode, 0, reader.stderr)
+            self.assertEqual(reader.stdout, b"ok " + projected_value + b"\n")
+            native.sendall(request(4, 3, gen, b"put cross " + native_value))
             self.assertEqual(recv_frame(native, 4), native_reply(3, gen, b"stored"))
-            self.assertEqual(projected("call", b"c", ref, b"get cross"), projected_reply(b"c", "ok", b"native"))
+            self.assertEqual(projected("call", b"c", ref, b"get cross"), projected_reply(b"c", "ok", native_value))
+            self.assertEqual(projected("call", b"oversize", ref, b"put cross " + projected_value + b"x"),
+                             projected_reply(b"oversize", "application_error", b"invalid value"))
             stale = ref[:4] + bytes([ref[4] ^ 1]) + ref[5:]
             self.assertEqual(projected("call", b"d", stale, b"delete cross"), projected_reply(b"d", "stale"))
             self.assertEqual(projected("resolve", b"e", b"absent"), projected_reply(b"e", "rejected"))
@@ -2289,7 +2300,7 @@ class FederatedRuntime(ProjectionFixture):
                     pass
             assert_socket_closed(self, self.registration)
             native.sendall(request(4, 7, gen, b"get cross"))
-            self.assertEqual(recv_frame(native, 4), native_reply(7, gen, b"native"))
+            self.assertEqual(recv_frame(native, 4), native_reply(7, gen, native_value))
             native.sendall(request(4, 8, sibling_gen, b"get cross", b"staging"))
             self.assertEqual(recv_frame(native, 4), native_reply(8, sibling_gen, b"sibling"))
 

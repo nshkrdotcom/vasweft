@@ -1,11 +1,11 @@
 namespace local_worker
 
 priv fn put(r: pulse.Ref<typed_worker.Command>, key: str, value: str) -> bool {
-    typed_worker.tell(r, typed_worker.Operation.Put { key: key.clone(), value: value.clone() })
+    typed_worker.tell(r, typed_worker.Operation.Put { key: key.clone(), value: std.bytes.Bytes.from_vec(std.bytes.of_str(value)) })
 }
 priv fn value(r: pulse.Ref<typed_worker.Command>, key: str) -> str {
     match typed_worker.request(r, typed_worker.Operation.Read(key.clone()), 2000000000) {
-        .Answer(.Found(v)) => v, .Answer(.Missing) => "missing", _ => "unavailable"
+        .Answer(.Found(v)) => v.to_str() ?? "invalid", .Answer(.Missing) => "missing", _ => "unavailable"
     }
 }
 /// The sibling's scope outlives both incarnations of the supervised worker.

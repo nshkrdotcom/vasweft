@@ -4,8 +4,12 @@ pub fn status_name(status: vasweft_rpc.message.Status) -> str {
     match status { .Completed => "ok", .ApplicationError => "application-error", .Rejected => "rejected", .Stale => "stale", .Busy => "busy", .Unknown => "unknown", .Deadline => "deadline" }
 }
 
-priv fn show(result: vasweft_service.Outcome) needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
-    std.sys.Stdio.write_out("${status_name(vasweft_rpc.status(result))} ${result.payload().to_str()?}\n")?
+priv fn show(result: vasweft_service.Outcome) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("${status_name(vasweft_rpc.status(result))} ")
+    out.push_bytes(result.payload().view_of())
+    out.push_str("\n")
+    std.sys.Stdio.write_out(out.view_of())?
 }
 priv fn exact_ref(args: Vec<str>) -> Option<vasweft_identity.reference.Endpoint> {
     let high: Option<u64> = try std.num.parse_u64(args[5])
@@ -54,7 +58,7 @@ priv fn run_calls(args: Vec<str>, health: vasweft_rpc.client.HealthLimits, budge
     result ?? 1u8
 }
 
-priv fn call_session(session: vasweft_rpc.client.Session, args: Vec<str>, until: vasweft_service.Deadline) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+priv fn call_session(session: vasweft_rpc.client.Session, args: Vec<str>, until: vasweft_service.Deadline) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let count = (args.len() - 4) / 2
     let names = Vec.new<str>()
     for i in 0..count { names.push(args[4 + 2 * i].clone()) }

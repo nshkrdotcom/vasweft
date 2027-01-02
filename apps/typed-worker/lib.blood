@@ -1,10 +1,11 @@
 namespace typed_worker
 
-/// Example application operations. No remote identity, bytes or protocol.
+/// Application-selected typed ledger operations. Values are opaque owned
+/// bytes; the worker knows no remote identity, command grammar or protocol.
 @derive(Copy, std.Eq)
 pub enum Termination { Failed, Replace, Retire }
-pub enum Operation { Put { key: str, value: str }, Read(str), Delete(str), End(Termination) }
-pub enum Result { Stored, Found(str), Missing, Deleted, Full, Ending(Termination), Interrupted }
+pub enum Operation { Put { key: str, value: std.bytes.Bytes }, Read(str), Delete(str), End(Termination) }
+pub enum Result { Stored, Found(std.bytes.Bytes), Missing, Deleted, Full, Ending(Termination), Interrupted }
 pub linear enum Command { Tell(Operation), Ask { operation: Operation, reply: pulse.Reply<Result> } }
 
 impl pulse.Message for Command {
@@ -13,8 +14,8 @@ impl pulse.Message for Command {
     }
 }
 
-pub struct State { priv values: Map<str, str>, priv ended: bool = false }
-pub fn fresh() -> State { State { values: Map.new<str, str>() } }
+pub struct State { priv values: Map<str, std.bytes.Bytes>, priv ended: bool = false }
+pub fn fresh() -> State { State { values: Map.new<str, std.bytes.Bytes>() } }
 
 priv fn apply(mut state: State, operation: Operation) -> Result {
     if state.ended { return .Interrupted }
@@ -24,7 +25,7 @@ priv fn apply(mut state: State, operation: Operation) -> Result {
             state.values.insert_str_view(key, value.clone())
             .Stored
         },
-        .Read(key) => match state.values.lookup_str(key) { .Some(v) => .Found(v), .None => .Missing },
+        .Read(key) => match state.values.get_cloned_str(key) { .Some(v) => .Found(v), .None => .Missing },
         .Delete(key) => if state.values.remove(key).is_some() { .Deleted } else { .Missing },
         .End(reason) => { state.ended = true; .Ending(reason) }
     }
@@ -97,14 +98,14 @@ priv fn bounded_contract() -> bool needs { std.tasks.Tasks } {
         let _ = processed.try_send(true)
     }) { worker =>
         defer { let _ = gate.try_send(true) }
-        let pending = request(worker, Operation.Put { key: "first", value: "committed" }, 10000000)
+        let pending = request(worker, Operation.Put { key: "first", value: std.bytes.Bytes.from_vec(std.bytes.of_str("committed")) }, 10000000)
         if !(pending is .Uncertain(.Deadline)) || !(entered.recv_timeout(2000000000) is .Ok(true)) { return false }
-        if !tell(worker, Operation.Put { key: "second", value: "queued" }) { return false }
+        if !tell(worker, Operation.Put { key: "second", value: std.bytes.Bytes.from_vec(std.bytes.of_str("queued")) }) { return false }
         if !(request(worker, Operation.Read("first"), 2000000000) is .Busy) { return false }
         let _ = gate.try_send(true)
         if !(processed.recv_timeout(2000000000) is .Ok(true)) || !(processed.recv_timeout(2000000000) is .Ok(true)) { return false }
         let result = request(worker, Operation.Read("first"), 2000000000)
-        let committed = if result is .Answer(.Found(v)) { v == "committed" } else { false }
+        let committed = if result is .Answer(.Found(v)) { v.view_of() == std.bytes.of_str("committed").view_of() } else { false }
         worker.stop()
         committed && request(worker, Operation.Read("second"), 2000000000) is .Closed
     }

@@ -160,6 +160,11 @@ handler or knowing any other host binding variant. Federation chooses a single
 Pulse pool with two workers and two independent states (`ledger` and `staging`),
 registered before either listener announces readiness. Native TCP and Shunt
 resolve the same exact references and reach the same corresponding state.
+The ledger accepts `put KEY ` followed by up to 4096 opaque bytes; only the
+command and key are text. `get KEY` returns the stored bytes without UTF-8
+conversion. Typed local operations own `std.bytes.Bytes` values directly.
+`native-call` still takes text arguments; its diagnostic output writes the
+status prefix, raw result bytes and a newline, not a binary framing format.
 Each selected listener owns its own socket and Shunt owns its own EPMD
 registration. A shared one-shot start flag enables request processing only
 after both selected listener setups succeed; a failed selected setup closes

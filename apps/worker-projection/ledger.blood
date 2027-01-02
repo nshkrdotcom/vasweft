@@ -11,18 +11,28 @@ pub fn bad(text: str) -> vasweft_service.Outcome { vasweft_service.application_e
 /// Byte conversion belongs only to the application adapter. Both native and
 /// Shunt projections call the same admitted typed worker reference.
 priv fn ledger(worker: pulse.Ref<typed_worker.Command>, managed: bool, payload: [u8], deadline: vasweft_service.Deadline) -> vasweft_service.Outcome {
-    let text: Option<str> = try std.text.from_utf8_slice(payload)
-    let .Some(input) = text else { return bad("invalid text") }
-    let fields = std.text.splitn(input, " ", 3)
-    let operation = if managed && input == "replace" { typed_worker.Operation.End(.Replace) }
-        else if managed && input == "retire" { typed_worker.Operation.End(.Retire) }
+    let operation = if managed && payload == std.bytes.of_str("replace").view_of() { typed_worker.Operation.End(.Replace) }
+        else if managed && payload == std.bytes.of_str("retire").view_of() { typed_worker.Operation.End(.Retire) }
         else {
-            if fields.len() < 2 || !vasweft_identity.reference.valid_name(fields[1]) { return bad("invalid key") }
-            let key = fields[1].clone()
-            match fields[0] {
-                "put" => { if fields.len() != 3 || fields[2].len() > 4096 { return bad("invalid value") }; typed_worker.Operation.Put { key, value: fields[2].clone() } },
-                "get" => { if fields.len() != 2 { return bad("invalid get") }; typed_worker.Operation.Read(key) },
-                "delete" => { if fields.len() != 2 { return bad("invalid delete") }; typed_worker.Operation.Delete(key) },
+            // Only the command and key are text. A put owns the remaining
+            // bytes verbatim, including spaces, NUL and non-UTF-8 values.
+            let split = std.bytes.find(payload, 0, payload.len(), [32u8])
+            if split == payload.len() { return bad("invalid key") }
+            let end = std.bytes.find(payload, split + 1, payload.len(), [32u8])
+            let command: Option<str> = try std.text.from_utf8_slice(payload[0..split])
+            let key: Option<str> = try std.text.from_utf8_slice(payload[(split + 1)..end])
+            let .Some(verb) = command else { return bad("invalid text") }
+            let .Some(name) = key else { return bad("invalid key") }
+            if !vasweft_identity.reference.valid_name(name) { return bad("invalid key") }
+            match verb {
+                "put" => {
+                    if end == payload.len() || payload.len() - end - 1 > 4096 { return bad("invalid value") }
+                    let value = std.bytes.Bytes.new()
+                    value.push_bytes(payload[(end + 1)..payload.len()])
+                    typed_worker.Operation.Put { key: name, value }
+                },
+                "get" => { if end != payload.len() { return bad("invalid get") }; typed_worker.Operation.Read(name) },
+                "delete" => { if end != payload.len() { return bad("invalid delete") }; typed_worker.Operation.Delete(name) },
                 _ => { return bad("invalid ledger operation") }
             }
         }
@@ -36,7 +46,7 @@ priv fn ledger(worker: pulse.Ref<typed_worker.Command>, managed: bool, payload: 
         .Uncertain(.Interrupted) => vasweft_service.uncertain(.Interrupted),
         .Answer(result) => match result {
             .Stored => vasweft_service.completed(bytes("stored")),
-            .Found(value) => vasweft_service.completed(bytes(value)),
+            .Found(value) => vasweft_service.completed(value.clone()),
             .Missing => bad("not found"),
             .Deleted => vasweft_service.completed(bytes("deleted")),
             .Full => bad("ledger full"),

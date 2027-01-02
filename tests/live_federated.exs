@@ -13,8 +13,11 @@ call = fn verb, args ->
   end
 end
 {:resolved, ref} = call.(:resolve, ["ledger"])
-{:ok, "stored"} = call.(:call, [ref, "put otp projected"])
-{"ok projected\n", 0} = System.cmd(bin, ["call", "otp-reader", "federated", address, "ledger", "get otp"])
+# The OTP binary is not UTF-8; the same native call path reads it verbatim.
+projected = <<0, 255, 32, 10, 128, 65>>
+{:ok, "stored"} = call.(:call, [ref, "put otp " <> projected])
+expected = "ok " <> projected <> "\n"
+{^expected, 0} = System.cmd(bin, ["call", "otp-reader", "federated", address, "ledger", "get otp"])
 {"ok stored\n", 0} = System.cmd(bin, ["call", "otp-writer", "federated", address, "ledger", "put otp native"])
 {:ok, "native"} = call.(:call, [ref, "get otp"])
 <<header::binary-size(4), inc, rest::binary>> = ref
