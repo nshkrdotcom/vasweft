@@ -86,15 +86,33 @@ priv fn process(session: vasweft_rpc.client.Session, key: str, until: vasweft_se
     0
 }
 
-pub fn run(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, std.Malformed, vasweft_service.Error } {
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, std.Malformed, vasweft_service.Error } {
     if !vasweft_identity.reference.valid_name(args[4]) { return 2 }
     let local = vasweft_identity.reference.identity_from_entropy(args[1], std.sys.Random.bytes(16)?.view_of()) ?? { fail vasweft_service.Error.Configuration }
-    let peer = vasweft_rpc.client.Peer { name: args[2].clone(), address: std.sys.SocketAddr.parse(args[3])? }
     let until = vasweft_rpc.client.deadline(60000)
-    let connection = match move peer.connect(local, until, vasweft_rpc.message.MAX_IN_FLIGHT, vasweft_rpc.client.HealthLimits {}) { .Ok(c) => move c, .Err(_) => { return 3 } }
+    let path: Option<str> = try args[3].strip_prefix("unix:")
+    if path is .Some(socket_path) {
+        if !(std.os.target() is .Linux | .MacOs) || socket_path.len == 0 { return 2 }
+        // Keep the owned stream inside the timed scope; do not transfer a
+        // linear descriptor through the timeout result. The RPC budget is
+        // still the original deadline for setup, processing and final store.
+        let status: Option<u8> = try { with_timeout(std.time.millis(until.remaining_ms(std.perf.now_ns()))) {
+            let fd = std.sys.Unix.connect(socket_path)?
+            let connection = vasweft_rpc.client.connect_on(move fd, local, args[2], until)?
+            consume(move connection, args[4], until)?
+        } }
+        return status ?? 3u8
+    }
+    let address = std.sys.SocketAddr.parse(args[3])?
+    let connected: Option<vasweft_rpc.client.Connection> = try vasweft_rpc.client.connect(address, local, args[2], until)
+    let .Some(connection) = move connected else { return 3 }
+    consume(move connection, args[4], until)?
+}
+
+priv fn consume(move connection: vasweft_rpc.client.Connection, key: str, until: vasweft_service.Deadline) -> u8 needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let result = vasweft_rpc.client.Connection.with_running(move connection) { retained =>
         retained.with { running =>
-            let status: Option<u8> = try process(running, args[4], until)
+            let status: Option<u8> = try process(running, key, until)
             status
         }
     }

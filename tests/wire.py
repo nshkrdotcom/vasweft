@@ -1354,6 +1354,54 @@ class RuntimeEnvelope(unittest.TestCase):
         self.assertTrue(ready.startswith(b"ready:"), ready)
         return proc, int(ready.split(b":", 1)[1])
 
+    def test_local_socket_pipeline_with_tcp_workers(self):
+        import select
+        import stat
+        import tempfile
+
+        # Real local IPC uses the same RPC framing, session and gateway as
+        # TCP, without a second transport implementation or proxy process.
+        _, ap = self.runtime_host("cluster-example", "host-services", "alpha", "127.0.0.1:0", "analyze")
+        _, bp = self.runtime_host("cluster-example", "host-services", "beta", "127.0.0.1:0", "ledger")
+        directory = tempfile.TemporaryDirectory(prefix="vw-", dir="/tmp")
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "gateway.sock"
+        route = "unix:" + str(path)
+        command = [str(BIN / "cluster-example"), "host-services", "gamma", route, "route",
+                   "alpha", f"127.0.0.1:{ap}", "beta", f"127.0.0.1:{bp}"]
+        gateway = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(stop, gateway)
+        self.assertTrue(select.select([gateway.stdout], [], [], 8)[0])
+        self.assertEqual(gateway.stdout.readline(), f"ready:{route}\n".encode())
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertTrue(stat.S_ISSOCK(path.stat().st_mode))
+
+        # Independent raw-byte client proves the same native envelope and
+        # opaque payload through the Unix socket and the remote TCP analyzer.
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(4)
+            sock.connect(str(path))
+            incarnation = self.runtime_hello(sock, b"gamma")
+            generation = self.runtime_resolve(sock, incarnation, 1, b"route")
+            sock.sendall(self.runtime_request(incarnation, 4, 2, b"route", generation,
+                                              b"analyze \x00\xff\x01"))
+            self.assertEqual(recv_frame(sock, 4), b"VW\x02\x05" + u64(2) + b"\x00" +
+                             u64(generation) + b"bytes=3 sum=256 zeros=1")
+
+        # Native producer crosses the same two transports, over a full batch
+        # and a partial batch, and the independent TCP read confirms storage.
+        payload = bytes(range(256)) * 512 + b"\x00\xff\x01"
+        expected = f"bytes={len(payload)} sum={sum(payload)} zeros={payload.count(0)}"
+        pipeline = subprocess.run([str(BIN / "cluster-example"), "process", "caller", "gamma", route, "local"],
+                                  input=payload, capture_output=True, timeout=15)
+        self.assertEqual(pipeline.returncode, 0, pipeline.stderr)
+        self.assertEqual(pipeline.stdout.decode().splitlines(), [
+            "processed bytes=131072 sum=16711680 zeros=512", "processed " + expected, "ok " + expected])
+        ledger = subprocess.run([str(BIN / "native-call"), "call", "reader", "beta", f"127.0.0.1:{bp}",
+                                 "ledger", "get local"], capture_output=True, timeout=8)
+        self.assertEqual(ledger.returncode, 0, ledger.stderr)
+        self.assertEqual(ledger.stdout.decode(), "ok " + expected + "\n")
+
     def test_dedicated_ingress_checks_claim_before_disclosure_and_reuses_slot(self):
         import select
         env = dict(os.environ, VASWEFT_RPC_EXPECTED_CALLER="oracle")

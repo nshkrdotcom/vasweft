@@ -49,7 +49,11 @@ priv fn run_ledger(n: vasweft_service.Node<cluster_example.services.Binding>, re
     }, { exit, _ => if exit is .ReplacementRequested { vasweft_execution.Decision.Restart } else { vasweft_execution.Decision.Stop } })
 }
 
-priv fn host(name: str, address: std.sys.SocketAddr, move peers: Vec<vasweft_topology.Peer<std.sys.SocketAddr>>, services: Vec<str>, managed: bool, drain_ms: Option<u32>) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { vasweft_service.Error, vasweft_rpc.Error, vasweft_topology.Error, vasweft_identity.endpoint.Error, std.os.Errno, std.sys.IoError } {
+// The local producer may select a filesystem socket instead of exposing a
+// TCP listener. Discovery and remote workers continue to use TCP locators.
+priv enum Ingress { Tcp(std.sys.SocketAddr), Local(str) }
+
+priv fn host(name: str, address: Ingress, move peers: Vec<vasweft_topology.Peer<std.sys.SocketAddr>>, services: Vec<str>, managed: bool, drain_ms: Option<u32>) needs { std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { vasweft_service.Error, vasweft_rpc.Error, vasweft_topology.Error, vasweft_identity.endpoint.Error, std.os.Errno, std.sys.IoError } {
     let identity = vasweft_identity.reference.identity_from_entropy(name, std.sys.Random.bytes(16)?.view_of()) ?? { fail vasweft_service.Error.Configuration }
     let n = vasweft_service.node<cluster_example.services.Binding>(identity, 32)?
     defer vasweft_service.Node.close(move n)
@@ -68,15 +72,21 @@ priv fn host(name: str, address: std.sys.SocketAddr, move peers: Vec<vasweft_top
         let lease = n.register(service, binding, admission)?
         leases.push(move lease)
     }
-    let listener = std.sys.Net.listen(address, std.sys.ListenOptions {})?
+    let listener = match address {
+        .Tcp(addr) => std.sys.Net.listen(addr, std.sys.ListenOptions {})?,
+        .Local(path) => std.sys.Unix.listen_with_mode(path, 32, 384)? // 0600
+    }
     defer std.sys.Net.close_quiet(move listener)
-    let port = std.sys.Net.local_port(listener)?
+    let ready_address = match address {
+        .Tcp(_) => "${std.sys.Net.local_port(listener)?}",
+        .Local(path) => "unix:$path"
+    }
     let routes = vasweft_topology_rpc.sessions(has_peers)
     defer vasweft_topology_rpc.Sessions.close(move routes)
-    serve_host(n, topology, routes, listener, port, move peers, has_peers, has_ledger, managed, drain_ms)?
+    serve_host(n, topology, routes, listener, ready_address, move peers, has_peers, has_ledger, managed, drain_ms)?
 }
 
-priv fn serve_host(n: vasweft_service.Node<cluster_example.services.Binding>, topology: vasweft_topology.Topology<std.sys.SocketAddr>, routes: vasweft_topology_rpc.Sessions, listener: std.os.Fd, port: u16, move peers: Vec<vasweft_topology.Peer<std.sys.SocketAddr>>, has_peers: bool, has_ledger: bool, managed: bool, drain_ms: Option<u32>) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { vasweft_service.Error, vasweft_rpc.Error, std.sys.IoError } {
+priv fn serve_host(n: vasweft_service.Node<cluster_example.services.Binding>, topology: vasweft_topology.Topology<std.sys.SocketAddr>, routes: vasweft_topology_rpc.Sessions, listener: std.os.Fd, ready_address: str, move peers: Vec<vasweft_topology.Peer<std.sys.SocketAddr>>, has_peers: bool, has_ledger: bool, managed: bool, drain_ms: Option<u32>) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { vasweft_service.Error, vasweft_rpc.Error, std.sys.IoError } {
     let local = n.identity()
     let carriers = std.tasks.Tasks.carrier_limit()
     let width = std.tasks.Tasks.width()
@@ -95,7 +105,7 @@ priv fn serve_host(n: vasweft_service.Node<cluster_example.services.Binding>, to
             let observer = fork { if has_peers { vasweft_topology_rpc.run(topology, n.identity(), routes)? } }
             defer std.tasks.Task.cancel(move observer)
             if has_peers { let _ = topology.await_initial(5000) }
-            std.sys.Stdio.write_out("ready:$port\n")?
+            std.sys.Stdio.write_out("ready:$ready_address\n")?
             if drain_ms is .Some(ms) {
                 let server = fork {
                     let result: Option<()> = try vasweft_rpc.serve(listener, .TrustedNetwork, vasweft_rpc.Limits {})
@@ -134,7 +144,7 @@ pub fn status_name(status: vasweft_rpc.message.Status) -> str {
     match status { .Completed => "ok", .ApplicationError => "application-error", .Rejected => "rejected", .Stale => "stale", .Busy => "busy", .Unknown => "unknown", .Deadline => "deadline" }
 }
 
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.os.Errno, vasweft_service.Error, vasweft_rpc.Error, vasweft_topology.Error, vasweft_identity.endpoint.Error } {
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.os.Errno, vasweft_service.Error, vasweft_rpc.Error, vasweft_topology.Error, vasweft_identity.endpoint.Error } {
     let args = std.os.args()
     if args.len() == 0 { return 2 }
     let mode = args[0]
@@ -156,8 +166,15 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.
         let .Some(peers) = cluster_example.discovery.peers(args, first_peer) else { return 2 }
         let names: Option<Vec<str>> = if mode != "host" { cluster_example.discovery.service_list(args[3]) } else { .Some(["echo", "analyze", "ledger", "wait", "relay", "job", "route"]) }
         let .Some(services) = names else { return 2 }
-        let address = std.sys.SocketAddr.parse(args[2])?
-        if (mode == "host-managed" || mode == "host-drain") && address.ip().text() != "127.0.0.1" { return 2 }
+        let local: Option<str> = try args[2].strip_prefix("unix:")
+        let address = if local is .Some(path) {
+            if !(std.os.target() is .Linux | .MacOs) || path.len == 0 || mode == "host-managed" || mode == "host-drain" { return 2 }
+            Ingress.Local(path.clone())
+        } else {
+            let addr = std.sys.SocketAddr.parse(args[2])?
+            if (mode == "host-managed" || mode == "host-drain") && addr.ip().text() != "127.0.0.1" { return 2 }
+            Ingress.Tcp(addr)
+        }
         let drain_ms: Option<u32> = if mode == "host-drain" {
             let ms: Option<u64> = try std.num.parse_u64(args[4])
             let .Some(wait) = ms else { return 2 }

@@ -315,6 +315,35 @@ unary chunk composition, not a bidirectional streaming API or a transactional
 pipeline. Each gateway route uses the application's current freshness policy;
 there is no promise of a single downstream snapshot across the entire input.
 
+For a local producer, the gateway can instead select a Unix-domain socket
+using Blood's `Unix.listen_with_mode`, with no TCP listener on that gateway.
+Keep alpha and beta running as above. In a shell that owns a fresh, private
+socket directory, start the gateway and run the producer:
+
+```sh
+route_dir=$(mktemp -d /tmp/vasweft-local.XXXXXXXX)
+./build/cluster-example host-services gamma "unix:$route_dir/gateway.sock" route alpha 127.0.0.1:19003 beta 127.0.0.1:19004 &
+gateway=$!
+# Wait for ready:unix:... before running the producer.
+./build/cluster-example process caller gamma "unix:$route_dir/gateway.sock" sample < input.bin
+# Stop the gateway, then clean up the owner-selected directory.
+kill "$gateway"
+wait "$gateway" || true
+rm -f -- "$route_dir/gateway.sock"
+rmdir -- "$route_dir"
+```
+
+The local socket is created with mode 0600; use a directory accessible only to
+the application owner. The listener refuses an occupied pathname; the owner
+is responsible for removing the socket file after stopping the process.
+`process` uses `Unix.connect` and the existing consuming `connect_on` with
+its original deadline; the gateway uses the same `serve` and session lanes.
+All downstream locators remain TCP. The mode is available for `host` and
+`host-services` on Blood's Linux/macOS Unix layer (Linux qualified here);
+native Windows retains TCP because that layer does not support Unix sockets.
+This is local filesystem-mediated access, not TLS, remote caller authentication,
+or an authenticated logical identity. No generic transport interface was added.
+
 The topology application enables the catalog service; `watch` and `discover`
 select `vasweft_topology_rpc` to observe configured TCP peers.
 The same generic observation state, journal, selection and driver are usable
