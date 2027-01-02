@@ -16,6 +16,8 @@ An experimental Blood-native framework for constructing independently composed l
 
 ## Select the mechanisms you need
 
+Choose a composition from the [examples](examples/README.md) index. Independent consumers copy only the selected packages; workspace apps are built by `scripts/build.sh`.
+
 | Need | Packages | Working consumer |
 |---|---|---|
 | Typed local admission and exact ownership | `vasweft_identity`, `vasweft_service` | [bindings](examples/bindings/README.md) |
@@ -55,6 +57,7 @@ Expected: `ok bytes=3 sum=294 zeros=0`. `direct` performs a consuming named exch
 
 ## Further use
 
+- [Examples](examples/README.md) — independent consumers and workspace reference apps, with the shortest run commands.
 - [Reference compositions and public contracts](docs/guide.md) — exact API semantics, local and pooled workers, discovery, shared native/OTP state, application-selected quiescence and recovery.
 - [Bounded workload characterization](docs/measurements.md) — reproducible comparison of direct connections and session reuse, not a performance or production-readiness claim.
 - [Engineering constraints](AGENTS.md) — implementation boundaries and acceptance policy.
