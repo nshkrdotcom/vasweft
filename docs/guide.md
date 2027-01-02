@@ -288,6 +288,33 @@ are joined. Drain does not promise reply delivery or forcibly terminate arbitrar
 callbacks; the local owner selects when to stop. No remote shutdown service or
 authentication claim is added. Keep the control pipe under the owner's authority.
 
+For a larger binary workload, select distinct roles on the same three nodes
+(use free loopback ports and keep the three hosts running):
+
+```sh
+./build/cluster-example host-services alpha 127.0.0.1:19003 analyze
+./build/cluster-example host-services beta 127.0.0.1:19004 ledger
+./build/cluster-example host-services gamma 127.0.0.1:19005 route alpha 127.0.0.1:19003 beta 127.0.0.1:19004
+./build/cluster-example process caller gamma 127.0.0.1:19005 sample < input.bin
+./build/native-call call caller beta 127.0.0.1:19004 ledger 'get sample'
+```
+
+`process` reads raw stdin using `Stdio.read_in_max`, with at most four
+32 KiB input chunks per batch. The gateway forwards opaque bytes after the
+service-name prefix, using its existing observed sessions. The client resolves
+one exact gateway endpoint, consumes indexed results into byte-count, byte-sum
+and zero-count totals, and prints cumulative `processed` summaries before
+reading another batch. The final partial batch is accepted. Only after EOF
+and successful analysis does it issue one ledger put; `ok` requires the
+confirmed `stored` response. No automatic replay, per-chunk ledger growth,
+whole-input buffering, or new stream protocol. The application selects a
+60-second RPC deadline including connection setup and all batches; blocking
+stdin is not itself timed, so use finite redirected input or a progressing
+producer. Earlier progress is not a claim of final storage. This is bounded
+unary chunk composition, not a bidirectional streaming API or a transactional
+pipeline. Each gateway route uses the application's current freshness policy;
+there is no promise of a single downstream snapshot across the entire input.
+
 The topology application enables the catalog service; `watch` and `discover`
 select `vasweft_topology_rpc` to observe configured TCP peers.
 The same generic observation state, journal, selection and driver are usable

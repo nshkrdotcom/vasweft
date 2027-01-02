@@ -111,6 +111,21 @@ test "configured nodes discover service catalogs and route without guessing acro
             assert node_result(["route", "caller", "echo", "ambiguous", "alpha", aa.clone(), "beta", ba.clone()])? == "ambiguous\n"
             assert node_result(["route", "caller", "missing", "value", "alpha", aa.clone(), "beta", ba.clone()])? == "missing\n"
             assert node_result(["call", "caller", "gamma", ca.clone(), "route", "analyze abc"])? == "ok bytes=3 sum=294 zeros=0\n"
+            // More than two frames of arbitrary binary input. Keep stdin open
+            // until the first bounded batch is processed, proving consumption
+            // before the producer has finished; then send a partial last chunk.
+            let input = std.bytes.Bytes.new()
+            input.resize(65536, 0u8)
+            input.resize(131072, 255u8)
+            let pipeline = std.sys.spawn_io(node_command(["process", "caller", "gamma", ca.clone(), "binary"]), std.sys.SpawnOptions.piped())?
+            defer std.sys.IoChild.abort(move pipeline)
+            let progress = std.bytes.Bytes.new()
+            pipeline.write_all(input.view_of())?
+            wait_event(mut pipeline, mut progress, "processed bytes=131072 sum=16711680 zeros=65536\n")?
+            pipeline.write_all([0u8, 1u8, 255u8])?
+            pipeline.close_stdin()
+            assert finish(mut pipeline, mut progress, 0, 8000000000, "binary pipeline")? == "processed bytes=131072 sum=16711680 zeros=65536\nprocessed bytes=131075 sum=16711936 zeros=65537\nok bytes=131075 sum=16711936 zeros=65537\n"
+            assert node_result(["call", "caller", "beta", ba.clone(), "ledger", "get binary"])? == "ok bytes=131075 sum=16711936 zeros=65537\n"
             assert node_result(["call", "caller", "gamma", ca, "route", "ledger put job complete"])? == "ok stored\n"
             assert node_result(["route", "caller", "ledger", "get job", "alpha", aa.clone(), "beta", ba.clone()])? == "ok complete\n"
             ba

@@ -1,15 +1,5 @@
 namespace cluster_example.services
 
-priv fn analyze(payload: [u8]) -> vasweft_service.Outcome {
-    let sum = 0u64
-    let zeros = 0u64
-    for value in payload {
-        sum += value.to_u64()
-        if value == 0 { zeros += 1 }
-    }
-    vasweft_service.completed(worker_projection.bytes("bytes=${payload.len()} sum=$sum zeros=$zeros"))
-}
-
 /// Resolve by logical service name, then call the exact incarnation. This is
 /// ordinary client API use from a handler, not a special server-side shortcut.
 priv fn remote(routes: vasweft_topology_rpc.Sessions, local: vasweft_identity.reference.Identity, peer: vasweft_topology.Peer<std.sys.SocketAddr>, service: str, payload: [u8], deadline: vasweft_service.Deadline) -> vasweft_service.Outcome needs { std.sys.Net, std.tasks.Tasks } {
@@ -76,7 +66,7 @@ priv fn direct(local: vasweft_identity.reference.Identity, peers: Vec<vasweft_to
         out.push_bytes(payload)
         return vasweft_service.completed(move out)
     }
-    if name == "analyze" { return analyze(payload) }
+    if name == "analyze" { return vasweft_service.completed(worker_projection.bytes(cluster_example.analysis.summarize(payload).text())) }
     if name == "wait" || name == "limited-wait" {
         let text: Option<str> = try std.text.from_utf8_slice(payload)
         let .Some(input) = text else { return worker_projection.bad("invalid wait") }
@@ -89,25 +79,27 @@ priv fn direct(local: vasweft_identity.reference.Identity, peers: Vec<vasweft_to
         if slept.is_none() { return vasweft_service.uncertain(.Interrupted) }
         return vasweft_service.completed(worker_projection.bytes("waited"))
     }
-    let text: Option<str> = try std.text.from_utf8_slice(payload)
-    let .Some(input) = text else { return worker_projection.bad("invalid text") }
-    let fields = std.text.splitn(input, " ", 2)
-    if fields.len() != 2 { return worker_projection.bad("expected name and data") }
+    // Only the command prefix is text; the forwarded body is opaque bytes.
+    let split = std.bytes.find(payload, 0, payload.len(), [32u8])
+    if split == payload.len() { return worker_projection.bad("expected name and data") }
+    let prefix: Option<str> = try std.text.from_utf8_slice(payload[0..split])
+    let .Some(field) = prefix else { return worker_projection.bad("invalid text") }
+    let data = payload[(split + 1)..payload.len()]
     if name == "route" {
-        let result = cluster_example.discovery.route(routes, local, topology, fields[0], std.bytes.of_str(fields[1]).view_of(), deadline)
-        return if result is .RejectedBeforeAdmission { cause } { forward_rejected(fields[0], "route", cause) } else { result }
+        let result = cluster_example.discovery.route(routes, local, topology, field, data, deadline)
+        return if result is .RejectedBeforeAdmission { cause } { forward_rejected(field, "route", cause) } else { result }
     }
     if name == "relay" {
-        if peers.len() < 1 || fields[0] == "relay" || fields[0] == "job" { return worker_projection.bad("relay unavailable") }
-        return remote(routes, local, peers[0], fields[0], std.bytes.of_str(fields[1]).view_of(), deadline)
+        if peers.len() < 1 || field == "relay" || field == "job" { return worker_projection.bad("relay unavailable") }
+        return remote(routes, local, peers[0], field, data, deadline)
     }
     if name == "job" {
-        if peers.len() < 2 || !vasweft_identity.reference.valid_name(fields[0]) { return worker_projection.bad("job unavailable or invalid key") }
-        let stats = remote(routes, local, peers[0], "analyze", std.bytes.of_str(fields[1]).view_of(), deadline)
+        if peers.len() < 2 || !vasweft_identity.reference.valid_name(field) { return worker_projection.bad("job unavailable or invalid key") }
+        let stats = remote(routes, local, peers[0], "analyze", data, deadline)
         if !(stats is .Confirmed { .. }) { return stats }
         let value: Option<str> = try stats.payload().to_str()
         let .Some(summary) = value else { return worker_projection.bad("invalid analysis") }
-        let stored = remote(routes, local, peers[1], "ledger", std.bytes.of_str("put ${fields[0]} $summary").view_of(), deadline)
+        let stored = remote(routes, local, peers[1], "ledger", std.bytes.of_str("put ${field} $summary").view_of(), deadline)
         if !(stored is .Confirmed { .. }) { return stored }
         return stats
     }

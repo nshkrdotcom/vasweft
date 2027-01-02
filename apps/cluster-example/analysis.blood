@@ -1,0 +1,103 @@
+namespace cluster_example.analysis
+
+// Application-selected reduction; nothing here changes the RPC wire or
+// introduces an independent stream, queue, scheduler or storage mechanism.
+@derive(Copy)
+pub struct Stats { pub bytes: u64, pub sum: u64, pub zeros: u64 }
+pub fn Stats.text(s: Stats) -> str { "bytes=${s.bytes} sum=${s.sum} zeros=${s.zeros}" }
+pub fn summarize(payload: [u8]) -> Stats {
+    let sum = 0u64
+    let zeros = 0u64
+    for value in payload {
+        sum += value.to_u64()
+        if value == 0 { zeros += 1 }
+    }
+    Stats { bytes: payload.len(), sum, zeros }
+}
+priv fn decode(payload: std.bytes.Bytes, expected: u64) -> Stats fails { std.Malformed, std.NotFound, std.Overflow } {
+    let fields = std.text.split(payload.to_str()?, " ")
+    if fields.len() != 3 { fail std.Malformed { at: 0 } }
+    let bytes = std.num.parse_u64(fields[0].strip_prefix("bytes=")?)?
+    let sum = std.num.parse_u64(fields[1].strip_prefix("sum=")?)?
+    let zeros = std.num.parse_u64(fields[2].strip_prefix("zeros=")?)?
+    if bytes != expected || sum > bytes * 255 || zeros > bytes { fail std.Malformed { at: 0 } }
+    Stats { bytes, sum, zeros }
+}
+
+priv const CHUNK: u64 = 32768
+priv const WIDTH: u64 = 4
+
+// Pull at most one bounded batch from stdin, and consume it before reading
+// more. Input can exceed a frame or a batch and need not be UTF-8. The
+// application chooses the total deadline; blocking stdin itself is not timed.
+priv fn process(session: vasweft_rpc.client.Session, key: str, until: vasweft_service.Deadline) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let .Ok(endpoint) = session.resolve_endpoint("route", until) else { return 3 }
+    let total = Stats { bytes: 0, sum: 0, zeros: 0 }
+    let eof = false
+    while !eof {
+        let calls = Vec.new<vasweft_rpc.client.Call>()
+        let lengths = Vec.new<u64>()
+        for _i in 0..WIDTH {
+            if until.remaining_ms(std.perf.now_ns()) == 0 { return 3 }
+            let payload = std.bytes.Bytes.new()
+            payload.push_bytes(std.bytes.of_str("analyze ").view_of())
+            let prefix = payload.len()
+            while payload.len() - prefix < CHUNK {
+                let count = std.sys.Stdio.read_in_max(mut payload, CHUNK - (payload.len() - prefix))?
+                if count == 0 { eof = true; break }
+            }
+            let size = payload.len() - prefix
+            if size > 0 {
+                lengths.push(size)
+                calls.push(vasweft_rpc.client.Call { endpoint: endpoint.clone(), payload: move payload })
+            }
+            if eof { break }
+        }
+        let count = lengths.len()
+        if count == 0 { break }
+        let failure: Option<str> = .None
+        let .Ok(delivered) = session.invoke_arrivals(move calls, until, { item =>
+            if item.outcome is .Confirmed { payload } {
+                let part: Option<Stats> = try decode(payload, lengths[item.index])
+                if part is .Some(stats) && total.bytes <= std.u64.MAX / 255 - stats.bytes {
+                    total = Stats { bytes: total.bytes + stats.bytes, sum: total.sum + stats.sum, zeros: total.zeros + stats.zeros }
+                    return true
+                }
+            }
+            failure = .Some(if item.outcome is .Confirmed { .. } { "invalid-reply" } else { cluster_example.status_name(vasweft_rpc.status(item.outcome)) })
+            false
+        }) else { return 3 }
+        if failure.is_some() || delivered != count {
+            std.sys.Stdio.write_err_bytes(std.bytes.of_str("analyze ${failure ?? "incomplete"}\n").view_of())?
+            return 3
+        }
+        std.sys.Stdio.write_out("processed ${total.text()}\n")?
+    }
+    // Only one final aggregate is stored; no per-chunk ledger growth or
+    // automatic retry of the mutation. Do not claim success on uncertainty.
+    let message = worker_projection.bytes("ledger put $key ${total.text()}")
+    let result = session.invoke(endpoint, move message, until)
+    if !(result is .Confirmed { payload } && payload.view_of() == std.bytes.of_str("stored").view_of()) {
+        let reason = if result is .Confirmed { .. } { "invalid-reply" } else { cluster_example.status_name(vasweft_rpc.status(result)) }
+        std.sys.Stdio.write_err_bytes(std.bytes.of_str("store $reason\n").view_of())?
+        return 3
+    }
+    std.sys.Stdio.write_out("ok ${total.text()}\n")?
+    0
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, std.Malformed, vasweft_service.Error } {
+    if !vasweft_identity.reference.valid_name(args[4]) { return 2 }
+    let local = vasweft_identity.reference.identity_from_entropy(args[1], std.sys.Random.bytes(16)?.view_of()) ?? { fail vasweft_service.Error.Configuration }
+    let peer = vasweft_rpc.client.Peer { name: args[2].clone(), address: std.sys.SocketAddr.parse(args[3])? }
+    let until = vasweft_rpc.client.deadline(60000)
+    let connection = match move peer.connect(local, until, vasweft_rpc.message.MAX_IN_FLIGHT, vasweft_rpc.client.HealthLimits {}) { .Ok(c) => move c, .Err(_) => { return 3 } }
+    let result = vasweft_rpc.client.Connection.with_running(move connection) { retained =>
+        retained.with { running =>
+            let status: Option<u8> = try process(running, args[4], until)
+            status
+        }
+    }
+    if result.is_none() { std.sys.Stdio.write_err_bytes(std.bytes.of_str("pipeline input/output failed\n").view_of())? }
+    result ?? 1u8
+}

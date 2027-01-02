@@ -138,6 +138,10 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.
     let args = std.os.args()
     if args.len() == 0 { return 2 }
     let mode = args[0]
+    if mode == "process" {
+        if args.len() != 5 { return 2 }
+        provide { std.tasks.PoolTasks } { return cluster_example.analysis.run(args)? }
+    }
     if mode == "watch" {
         if args.len() < 4 { return 2 }
         provide { std.tasks.PoolTasks } { return cluster_example.topology.watch(args)? }

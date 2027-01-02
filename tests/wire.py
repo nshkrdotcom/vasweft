@@ -1784,7 +1784,7 @@ class RuntimeEnvelope(unittest.TestCase):
                 confirm_watch()
                 # Repeated routed calls share the already-observed stream;
                 # watches and calls retain their own correlation IDs.
-                for outer_id, payload in ((2, b"value"), (3, b"next"), (4, b"lost")):
+                for outer_id, payload in ((2, b"value"), (3, b"\x00\xffnext \x80"), (4, b"lost")):
                     sock.sendall(self.runtime_request(inc, 4, outer_id, b"relay", gen, b"route echo " + payload, budget=2400))
                     while True:
                         readable = select.select([observation, listener], [], [], 4)[0]
